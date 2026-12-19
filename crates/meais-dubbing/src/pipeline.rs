@@ -1,0 +1,815 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use meais_chat_engine::CancellationToken;
+use meais_core::{
+    mdl::LicenseInfo,
+    provenance::{MediaKind, ProvenanceRecord},
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    config::{DubbingJobConfig, SubtitleFormat},
+    media::{
+        audio_extraction_command, inspect_media, mkv_mux_command, run_command, stem_mix_command,
+        CommandSpec, MediaProbeResult,
+    },
+    segments::{
+        ass_from_aligned, srt_from_aligned, AlignedSegment, DiarizedTranscript, ReferenceClip,
+        ReferenceClipSelector, SpeakerId,
+    },
+    state::{DubbingJobState, DubbingProgressEvent, PipelineStage, StageArtifacts, StageStatus},
+    translate::DubbingTranslator,
+    worker::{
+        AsrDiarizeRequest, DubbingWorkerBridge, StemSeparateRequest, SynthesizeTtsRequest,
+        TimeStretchAlignRequest,
+    },
+    DubbingError, Result,
+};
+
+pub const DEFAULT_CHECKPOINT_FILE: &str = "dubbing-checkpoint.json";
+type ProgressCallback = Arc<dyn Fn(DubbingProgressEvent) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct DubbingPipeline {
+    translator: DubbingTranslator,
+    worker: DubbingWorkerBridge,
+    ffprobe: PathBuf,
+    ffmpeg: PathBuf,
+}
+
+impl DubbingPipeline {
+    pub fn new(translator: DubbingTranslator, worker: DubbingWorkerBridge) -> Self {
+        Self {
+            translator,
+            worker,
+            ffprobe: PathBuf::from("ffprobe"),
+            ffmpeg: PathBuf::from("ffmpeg"),
+        }
+    }
+
+    pub fn with_media_programs(
+        mut self,
+        ffprobe: impl Into<PathBuf>,
+        ffmpeg: impl Into<PathBuf>,
+    ) -> Self {
+        self.ffprobe = ffprobe.into();
+        self.ffmpeg = ffmpeg.into();
+        self
+    }
+
+    pub fn checkpoint_path(config: &DubbingJobConfig) -> PathBuf {
+        config.work_dir.join(DEFAULT_CHECKPOINT_FILE)
+    }
+
+    pub async fn run(
+        &self,
+        config: DubbingJobConfig,
+        cancellation: CancellationToken,
+    ) -> Result<DubbingJobState> {
+        let checkpoint = Self::checkpoint_path(&config);
+        let state = DubbingJobState::new(config)?;
+        self.execute(state, checkpoint, cancellation, None).await
+    }
+
+    pub async fn run_with_progress<F>(
+        &self,
+        config: DubbingJobConfig,
+        cancellation: CancellationToken,
+        progress: F,
+    ) -> Result<DubbingJobState>
+    where
+        F: Fn(DubbingProgressEvent) + Send + Sync + 'static,
+    {
+        let checkpoint = Self::checkpoint_path(&config);
+        let state = DubbingJobState::new(config)?;
+        self.execute(state, checkpoint, cancellation, Some(Arc::new(progress)))
+            .await
+    }
+
+    pub async fn run_with_channel(
+        &self,
+        config: DubbingJobConfig,
+        cancellation: CancellationToken,
+        progress: tokio::sync::mpsc::UnboundedSender<DubbingProgressEvent>,
+    ) -> Result<DubbingJobState> {
+        self.run_with_progress(config, cancellation, move |event| {
+            let _ = progress.send(event);
+        })
+        .await
+    }
+
+    pub async fn resume(
+        &self,
+        checkpoint: impl AsRef<Path>,
+        cancellation: CancellationToken,
+    ) -> Result<DubbingJobState> {
+        let checkpoint = checkpoint.as_ref();
+        let state = DubbingJobState::load(checkpoint)?;
+        self.execute(state, checkpoint.to_path_buf(), cancellation, None)
+            .await
+    }
+
+    pub async fn resume_with_progress<F>(
+        &self,
+        checkpoint: impl AsRef<Path>,
+        cancellation: CancellationToken,
+        progress: F,
+    ) -> Result<DubbingJobState>
+    where
+        F: Fn(DubbingProgressEvent) + Send + Sync + 'static,
+    {
+        let checkpoint = checkpoint.as_ref();
+        let state = DubbingJobState::load(checkpoint)?;
+        self.execute(
+            state,
+            checkpoint.to_path_buf(),
+            cancellation,
+            Some(Arc::new(progress)),
+        )
+        .await
+    }
+
+    pub async fn resume_with_channel(
+        &self,
+        checkpoint: impl AsRef<Path>,
+        cancellation: CancellationToken,
+        progress: tokio::sync::mpsc::UnboundedSender<DubbingProgressEvent>,
+    ) -> Result<DubbingJobState> {
+        self.resume_with_progress(checkpoint, cancellation, move |event| {
+            let _ = progress.send(event);
+        })
+        .await
+    }
+
+    async fn execute(
+        &self,
+        mut state: DubbingJobState,
+        checkpoint: PathBuf,
+        cancellation: CancellationToken,
+        progress: Option<ProgressCallback>,
+    ) -> Result<DubbingJobState> {
+        create_directory(&state.config.work_dir)?;
+        if let Some(parent) = state
+            .config
+            .output_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_directory(parent)?;
+        }
+
+        while let Some(stage) = state.next_pending_stage() {
+            if cancellation.is_cancelled() {
+                state.cancel()?;
+                state.save(&checkpoint)?;
+                emit(progress.as_ref(), state.progress_event());
+                return Err(DubbingError::Cancelled);
+            }
+            state.begin_stage(stage)?;
+            state.save(&checkpoint)?;
+            emit(progress.as_ref(), state.progress_event());
+
+            match self.run_stage(stage, &state, cancellation.clone()).await {
+                Ok(artifacts) => {
+                    state.complete_stage(stage, artifacts)?;
+                    state.save(&checkpoint)?;
+                    let mut event = state.progress_event();
+                    if stage != PipelineStage::MuxMkv {
+                        event.stage = stage;
+                        event.status = StageStatus::Completed;
+                        event.message = None;
+                    }
+                    emit(progress.as_ref(), event);
+                }
+                Err(error) => {
+                    if matches!(error, DubbingError::Cancelled) || cancellation.is_cancelled() {
+                        state.cancel()?;
+                    } else {
+                        state.fail(error.to_string())?;
+                    }
+                    state.save(&checkpoint)?;
+                    emit(progress.as_ref(), state.progress_event());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    async fn run_stage(
+        &self,
+        stage: PipelineStage,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        match stage {
+            PipelineStage::Probe => self.probe(state, cancellation).await,
+            PipelineStage::ExtractAudio => self.extract_audio(state, cancellation).await,
+            PipelineStage::StemSeparation => self.stem_separate(state, cancellation).await,
+            PipelineStage::AsrAndDiarization => self.asr_diarize(state, cancellation).await,
+            PipelineStage::Translation => self.translate(state, cancellation).await,
+            PipelineStage::VoiceClonedTts => self.synthesize(state, cancellation).await,
+            PipelineStage::TimeStretchAlign => self.time_stretch(state, cancellation).await,
+            PipelineStage::MixAudio => self.mix_audio(state, cancellation).await,
+            PipelineStage::MuxMkv => self.mux(state, cancellation).await,
+            PipelineStage::Completed | PipelineStage::Failed | PipelineStage::Cancelled => {
+                Err(DubbingError::InvalidState(format!(
+                    "terminal stage {stage:?} cannot be executed"
+                )))
+            }
+        }
+    }
+
+    async fn probe(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let probe = inspect_media(
+            self.ffprobe.clone(),
+            &state.config.input_path,
+            cancellation,
+        )
+        .await?;
+        probe.validate_for_dubbing()?;
+        probe.selected_audio(&state.config.audio_track)?;
+        Ok(StageArtifacts {
+            probe: Some(probe),
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn extract_audio(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let probe = required_probe(state)?;
+        let selected = probe.selected_audio(&state.config.audio_track)?;
+        let output = state.config.work_dir.join("source-audio.wav");
+        let channels = if selected.channels == 1 { 1 } else { 2 };
+        let command = audio_extraction_command(
+            self.ffmpeg.clone(),
+            &state.config.input_path,
+            selected.index,
+            &output,
+            channels,
+        )?;
+        run_command(command, cancellation).await?;
+        Ok(StageArtifacts {
+            source_audio: Some(output),
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn stem_separate(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let input = required_artifacts(state, PipelineStage::ExtractAudio)?
+            .source_audio
+            .clone()
+            .ok_or_else(|| missing_artifact("extracted source audio"))?;
+        let vocals = state.config.work_dir.join("vocals.wav");
+        let accompaniment = state.config.work_dir.join("accompaniment.wav");
+        let response = self
+            .worker
+            .stem_separate(
+                StemSeparateRequest {
+                    model_id: state.config.models.separation.clone(),
+                    input_audio: input,
+                    vocals_output: vocals,
+                    accompaniment_output: accompaniment,
+                },
+                cancellation,
+            )
+            .await?;
+        Ok(StageArtifacts {
+            vocals: Some(response.vocals_path),
+            accompaniment: Some(response.accompaniment_path),
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn asr_diarize(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let vocals = required_artifacts(state, PipelineStage::StemSeparation)?
+            .vocals
+            .clone()
+            .ok_or_else(|| missing_artifact("vocals stem"))?;
+        let response = self
+            .worker
+            .asr_diarize(
+                AsrDiarizeRequest {
+                    asr_model_id: state.config.models.asr.clone(),
+                    diarization_model_id: state.config.models.diarization.clone(),
+                    vocals_path: vocals,
+                    work_dir: state.config.work_dir.join("reference-clips"),
+                    source_language: state.config.source_language.clone(),
+                },
+                cancellation,
+            )
+            .await?;
+        Ok(StageArtifacts {
+            transcript: Some(response.transcript),
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn translate(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let transcript = required_transcript(state)?;
+        let translated_segments = self
+            .translator
+            .translate(transcript, &state.config.target_language, cancellation)
+            .await?;
+        for segment in &translated_segments {
+            segment.validate()?;
+        }
+        Ok(StageArtifacts {
+            translated_segments,
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn synthesize(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let transcript = required_transcript(state)?;
+        let translated = &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
+        if translated.is_empty() {
+            return Err(missing_artifact("translated segments"));
+        }
+        let output_dir = state.config.work_dir.join("tts");
+        create_directory(&output_dir)?;
+        let mut synthesized_segments = Vec::with_capacity(translated.len());
+        for segment in translated {
+            let reference_clip = select_reference_clip(transcript, &segment.speaker)?;
+            let response = self
+                .worker
+                .synthesize_tts(
+                    SynthesizeTtsRequest {
+                        model_id: state.config.models.tts.clone(),
+                        segment: segment.clone(),
+                        reference_clip,
+                        output_path: output_dir.join(format!("{}.wav", segment.source_segment_id)),
+                        target_language: state.config.target_language.clone(),
+                    },
+                    cancellation.clone(),
+                )
+                .await?;
+            synthesized_segments.push(response.segment);
+        }
+        Ok(StageArtifacts {
+            synthesized_segments,
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn time_stretch(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let translated = &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
+        let synthesized = &required_artifacts(state, PipelineStage::VoiceClonedTts)?
+            .synthesized_segments;
+        let output_dir = state.config.work_dir.join("aligned");
+        create_directory(&output_dir)?;
+        let mut aligned_segments = Vec::with_capacity(translated.len());
+        for translated in translated {
+            let synthesized = synthesized
+                .iter()
+                .find(|segment| segment.source_segment_id == translated.source_segment_id)
+                .ok_or_else(|| {
+                    DubbingError::InvalidState(format!(
+                        "segment {} has no synthesized audio",
+                        translated.source_segment_id
+                    ))
+                })?;
+            let response = self
+                .worker
+                .time_stretch_align(
+                    TimeStretchAlignRequest {
+                        model_id: state.config.models.tts.clone(),
+                        translated: translated.clone(),
+                        synthesized: synthesized.clone(),
+                        output_path: output_dir
+                            .join(format!("{}.wav", translated.source_segment_id)),
+                        time_fit: state.config.time_fit,
+                    },
+                    cancellation.clone(),
+                )
+                .await?;
+            aligned_segments.push(response.segment);
+        }
+        aligned_segments.sort_by_key(|segment| (segment.start_ms, segment.end_ms));
+        Ok(StageArtifacts {
+            aligned_segments,
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn mix_audio(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let accompaniment = required_artifacts(state, PipelineStage::StemSeparation)?
+            .accompaniment
+            .clone()
+            .ok_or_else(|| missing_artifact("accompaniment stem"))?;
+        let aligned = &required_artifacts(state, PipelineStage::TimeStretchAlign)?.aligned_segments;
+        let probe = required_probe(state)?;
+        let dubbed_dialogue = state.config.work_dir.join("dubbed-dialogue.wav");
+        let timeline = dialogue_timeline_command(
+            self.ffmpeg.clone(),
+            aligned,
+            &dubbed_dialogue,
+            probe.duration_ms,
+        )?;
+        run_command(timeline, cancellation.clone()).await?;
+        let mixed_audio = state.config.work_dir.join("mixed-dub.wav");
+        let mix = stem_mix_command(
+            self.ffmpeg.clone(),
+            &dubbed_dialogue,
+            accompaniment,
+            &mixed_audio,
+            state.config.mix,
+        )?;
+        run_command(mix, cancellation).await?;
+        Ok(StageArtifacts {
+            dubbed_dialogue: Some(dubbed_dialogue),
+            mixed_audio: Some(mixed_audio),
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn mux(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let probe = required_probe(state)?;
+        let aligned = &required_artifacts(state, PipelineStage::TimeStretchAlign)?.aligned_segments;
+        let mixed_audio = required_artifacts(state, PipelineStage::MixAudio)?
+            .mixed_audio
+            .clone()
+            .ok_or_else(|| missing_artifact("mixed audio"))?;
+        let subtitles = state.config.work_dir.join(format!(
+            "dubbed.{}",
+            state.config.subtitle_format.extension()
+        ));
+        let subtitle_text = match state.config.subtitle_format {
+            SubtitleFormat::Srt => srt_from_aligned(aligned)?,
+            SubtitleFormat::Ass => ass_from_aligned(aligned)?,
+        };
+        fs::write(&subtitles, subtitle_text).map_err(|error| {
+            DubbingError::io(format!("writing {}", subtitles.display()), error)
+        })?;
+        let command = mkv_mux_command(
+            self.ffmpeg.clone(),
+            &state.config.input_path,
+            mixed_audio,
+            &subtitles,
+            &state.config.output_path,
+            probe,
+            &state.config.target_language,
+            &state.config.dubbed_audio_title,
+            state.config.subtitle_format,
+        )?;
+        run_command(command, cancellation).await?;
+        let provenance = self.write_provenance(state, aligned).await?;
+        Ok(StageArtifacts {
+            subtitles: Some(subtitles),
+            output: Some(state.config.output_path.clone()),
+            provenance: Some(provenance),
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn write_provenance(
+        &self,
+        state: &DubbingJobState,
+        aligned: &[AlignedSegment],
+    ) -> Result<PathBuf> {
+        let input = state.config.input_path.clone();
+        let input_hash = tokio::task::spawn_blocking(move || sha256_file(&input)).await??;
+        let prompt_material = serde_json::to_vec(aligned)?;
+        let prompt_hash = hex::encode(Sha256::digest(&prompt_material));
+        let mut parameters = BTreeMap::new();
+        parameters.insert(
+            "models".into(),
+            serde_json::to_value(&state.config.models)?,
+        );
+        parameters.insert("mix".into(), serde_json::to_value(state.config.mix)?);
+        parameters.insert(
+            "time_fit".into(),
+            serde_json::to_value(state.config.time_fit)?,
+        );
+        parameters.insert(
+            "source_language".into(),
+            serde_json::to_value(&state.config.source_language)?,
+        );
+        parameters.insert(
+            "target_language".into(),
+            Value::String(state.config.target_language.to_string()),
+        );
+        parameters.insert(
+            "audio_track".into(),
+            serde_json::to_value(&state.config.audio_track)?,
+        );
+        parameters.insert(
+            "subtitle_format".into(),
+            serde_json::to_value(state.config.subtitle_format)?,
+        );
+        let mut source_hashes = BTreeMap::new();
+        source_hashes.insert("input".into(), input_hash);
+        let record = ProvenanceRecord::new(
+            env!("CARGO_PKG_VERSION"),
+            "dubbing",
+            MediaKind::Video,
+            &state.config.models.tts,
+            "unavailable",
+            prompt_hash,
+            parameters,
+            source_hashes,
+            LicenseInfo {
+                spdx: "NOASSERTION".into(),
+                name: None,
+                url: None,
+            },
+        );
+        Ok(record.write_sidecar(&state.config.output_path)?)
+    }
+}
+
+fn emit(progress: Option<&ProgressCallback>, event: DubbingProgressEvent) {
+    if let Some(progress) = progress {
+        progress(event);
+    }
+}
+
+fn required_artifacts(
+    state: &DubbingJobState,
+    stage: PipelineStage,
+) -> Result<&StageArtifacts> {
+    let record = state.record(stage).ok_or_else(|| {
+        DubbingError::InvalidState(format!("stage {stage:?} has no state record"))
+    })?;
+    if record.status != StageStatus::Completed {
+        return Err(DubbingError::InvalidState(format!(
+            "stage {stage:?} has not completed"
+        )));
+    }
+    Ok(&record.artifacts)
+}
+
+fn required_probe(state: &DubbingJobState) -> Result<&MediaProbeResult> {
+    required_artifacts(state, PipelineStage::Probe)?
+        .probe
+        .as_ref()
+        .ok_or_else(|| missing_artifact("media probe"))
+}
+
+fn required_transcript(state: &DubbingJobState) -> Result<&DiarizedTranscript> {
+    required_artifacts(state, PipelineStage::AsrAndDiarization)?
+        .transcript
+        .as_ref()
+        .ok_or_else(|| missing_artifact("diarized transcript"))
+}
+
+fn missing_artifact(name: &str) -> DubbingError {
+    DubbingError::InvalidState(format!("the checkpoint is missing {name}"))
+}
+
+fn create_directory(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)
+        .map_err(|error| DubbingError::io(format!("creating {}", path.display()), error))
+}
+
+fn select_reference_clip(
+    transcript: &DiarizedTranscript,
+    speaker: &SpeakerId,
+) -> Result<ReferenceClip> {
+    if let Some(clip) = transcript
+        .speakers
+        .iter()
+        .find(|profile| profile.id == *speaker)
+        .and_then(|profile| {
+            profile
+                .reference_clips
+                .iter()
+                .filter(|clip| clip.duration_ms > 0 && clip.quality_score.is_finite())
+                .max_by(|left, right| left.quality_score.total_cmp(&right.quality_score))
+        })
+    {
+        return Ok(clip.clone());
+    }
+    ReferenceClipSelector::default()
+        .select(speaker, &transcript.segments)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            DubbingError::InvalidState(format!(
+                "speaker {speaker} has no usable voice reference clip"
+            ))
+        })
+}
+
+fn dialogue_timeline_command(
+    program: impl Into<PathBuf>,
+    segments: &[AlignedSegment],
+    output: impl AsRef<Path>,
+    source_duration_ms: u64,
+) -> Result<CommandSpec> {
+    if segments.is_empty() {
+        return Err(DubbingError::invalid_input(
+            "dialogue timeline",
+            "at least one aligned segment is required",
+        ));
+    }
+    for segment in segments {
+        segment.validate()?;
+    }
+    let duration_ms = segments
+        .iter()
+        .map(|segment| segment.end_ms)
+        .max()
+        .unwrap_or(0)
+        .max(source_duration_ms);
+    if duration_ms == 0 {
+        return Err(DubbingError::invalid_input(
+            "dialogue timeline",
+            "the output duration must be positive",
+        ));
+    }
+    let mut command = CommandSpec::new(program);
+    command.argv.extend(["-nostdin".into(), "-y".into()]);
+    for segment in segments {
+        command.argv.push("-i".into());
+        command
+            .argv
+            .push(segment.audio_path.as_os_str().into());
+    }
+    let mut filter = String::new();
+    for (index, segment) in segments.iter().enumerate() {
+        filter.push_str(&format!(
+            "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={}:all=1[a{index}];",
+            segment.start_ms
+        ));
+    }
+    for index in 0..segments.len() {
+        filter.push_str(&format!("[a{index}]"));
+    }
+    filter.push_str(&format!(
+        "amix=inputs={}:duration=longest:normalize=0,atrim=duration={:.3},apad=whole_dur={:.3}[dialogue]",
+        segments.len(),
+        duration_ms as f64 / 1_000.0,
+        duration_ms as f64 / 1_000.0
+    ));
+    command.argv.extend([
+        "-filter_complex".into(),
+        filter.into(),
+        "-map".into(),
+        "[dialogue]".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-c:a".into(),
+        "pcm_s24le".into(),
+        output.as_ref().as_os_str().into(),
+    ]);
+    Ok(command)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .map_err(|error| DubbingError::io(format!("opening {}", path.display()), error))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| DubbingError::io(format!("reading {}", path.display()), error))?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use meais_chat_engine::CancellationToken;
+    use meais_core::{gpu_lock::GpuLock, worker::WorkerSpec};
+    use uuid::Uuid;
+
+    use super::{dialogue_timeline_command, sha256_file, DubbingPipeline, DEFAULT_CHECKPOINT_FILE};
+    use crate::{
+        config::{DubbingJobConfig, LanguageCode},
+        segments::{AlignedSegment, SpeakerId},
+        state::{DubbingJobState, PipelineStage},
+        translate::DubbingTranslator,
+        worker::DubbingWorkerBridge,
+        DubbingError,
+    };
+
+    fn aligned(id: Uuid, start_ms: u64, end_ms: u64) -> AlignedSegment {
+        AlignedSegment {
+            source_segment_id: id,
+            speaker: SpeakerId::new("speaker-a").expect("speaker"),
+            target_start_ms: start_ms,
+            target_end_ms: end_ms,
+            start_ms,
+            end_ms,
+            audio_path: PathBuf::from(format!("{id}.wav")),
+            stretch_rate: 1.0,
+            shift_ms: 0,
+            translated_text: "Translated dialogue".into(),
+        }
+    }
+
+    #[test]
+    fn dialogue_timeline_places_segments_and_pads_to_source_duration() {
+        let segments = vec![
+            aligned(Uuid::new_v4(), 1_000, 2_000),
+            aligned(Uuid::new_v4(), 4_000, 5_500),
+        ];
+        let command = dialogue_timeline_command("ffmpeg", &segments, "dialogue.wav", 8_000)
+            .expect("timeline command");
+        let args: Vec<_> = command
+            .argv
+            .iter()
+            .map(|value| value.to_string_lossy())
+            .collect();
+        let filter = args
+            .windows(2)
+            .find(|pair| pair[0] == "-filter_complex")
+            .expect("filter")[1]
+            .as_ref();
+        assert!(filter.contains("adelay=1000:all=1"));
+        assert!(filter.contains("adelay=4000:all=1"));
+        assert!(filter.contains("amix=inputs=2"));
+        assert!(filter.contains("apad=whole_dur=8.000"));
+        assert_eq!(args.last().map(AsRef::as_ref), Some("dialogue.wav"));
+    }
+
+    #[test]
+    fn source_hash_is_sha256() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("source.bin");
+        std::fs::write(&path, b"source").expect("source file");
+        assert_eq!(
+            sha256_file(&path).expect("hash"),
+            "41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_run_writes_a_resumable_checkpoint() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config = DubbingJobConfig::new(
+            directory.path().join("source.mkv"),
+            directory.path().join("output.mkv"),
+            directory.path().join("work"),
+            LanguageCode::new("ru").expect("language"),
+        );
+        let worker = DubbingWorkerBridge::new(
+            WorkerSpec::new("worker-that-must-not-start"),
+            GpuLock::new(directory.path().join("gpu.lock")),
+        );
+        let pipeline = DubbingPipeline::new(
+            DubbingTranslator::local("http://127.0.0.1:1"),
+            worker,
+        );
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let result = pipeline.run(config, cancellation).await;
+        assert!(matches!(result, Err(DubbingError::Cancelled)));
+        let checkpoint = directory.path().join("work").join(DEFAULT_CHECKPOINT_FILE);
+        let state = DubbingJobState::load(checkpoint).expect("checkpoint");
+        assert_eq!(state.current_stage, PipelineStage::Cancelled);
+        assert_eq!(state.next_pending_stage(), Some(PipelineStage::Probe));
+    }
+}
