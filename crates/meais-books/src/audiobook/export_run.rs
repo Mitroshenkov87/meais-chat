@@ -1,0 +1,478 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::audiobook::assembly::{AssemblyPlanner, AssemblySpec, ChapterMarker};
+use crate::audiobook::audio::{
+    concat_buffers, normalize_loudness, read_wav, silence_ms, write_wav, AudioBuffer,
+};
+use crate::audiobook::model::ExportFormat;
+use crate::{BooksError, Result};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportOptions {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub paragraph_silence_ms: u64,
+    pub chapter_silence_ms: u64,
+    pub normalize: bool,
+    pub loudness_target_lufs: f32,
+    pub use_loudnorm: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            channels: 2,
+            paragraph_silence_ms: 350,
+            chapter_silence_ms: 1_200,
+            normalize: true,
+            loudness_target_lufs: -16.0,
+            use_loudnorm: true,
+        }
+    }
+}
+
+impl ExportOptions {
+    pub fn from_spec(spec: &AssemblySpec) -> Self {
+        Self {
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+            paragraph_silence_ms: spec.paragraph_silence_ms,
+            chapter_silence_ms: spec.chapter_silence_ms,
+            normalize: true,
+            loudness_target_lufs: spec.loudness_target_lufs,
+            use_loudnorm: true,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.sample_rate < 8_000
+            || self.channels == 0
+            || self.channels > 2
+            || !self.loudness_target_lufs.is_finite()
+            || !(-40.0..=-5.0).contains(&self.loudness_target_lufs)
+        {
+            return Err(BooksError::invalid_input(
+                "export options",
+                "sample rate must be at least 8000 Hz, channels one or two, and loudness target between -40 and -5 LUFS",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportChapter {
+    pub title: String,
+    pub wav_files: Vec<PathBuf>,
+}
+
+impl ExportChapter {
+    pub fn new(title: impl Into<String>, wav_files: Vec<PathBuf>) -> Self {
+        Self {
+            title: title.into(),
+            wav_files,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRunResult {
+    pub output_path: PathBuf,
+    pub format: ExportFormat,
+    pub duration_ms: u64,
+    pub bytes_written: u64,
+    pub chapter_count: usize,
+    pub used_ffmpeg: bool,
+}
+
+pub fn discover_ffmpeg() -> Option<PathBuf> {
+    let program = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    if let Some(path) = env::var_os("PATH") {
+        for directory in env::split_paths(&path) {
+            let candidate = directory.join(program);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let common: &[&str] = if cfg!(windows) {
+        &["C:\\ffmpeg\\bin\\ffmpeg.exe"]
+    } else {
+        &[
+            "/usr/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+            "/snap/bin/ffmpeg",
+        ]
+    };
+    common
+        .iter()
+        .map(PathBuf::from)
+        .find(|candidate| candidate.is_file())
+}
+
+pub fn execute_export(spec: &AssemblySpec) -> Result<ExportRunResult> {
+    AssemblyPlanner::plan(spec.clone())?;
+    let mut chapters: Vec<_> = spec.chapters.iter().collect();
+    chapters.sort_by_key(|chapter| chapter.index);
+    let inputs = chapters
+        .into_iter()
+        .map(|chapter| {
+            let wav_files = if let Some(audio) = &chapter.chapter_audio {
+                vec![audio.path.clone()]
+            } else {
+                chapter
+                    .paragraphs
+                    .iter()
+                    .map(|paragraph| paragraph.path.clone())
+                    .collect()
+            };
+            ExportChapter::new(chapter.title.clone(), wav_files)
+        })
+        .collect::<Vec<_>>();
+    execute_chapter_export(
+        &inputs,
+        &spec.output_path,
+        spec.format,
+        ExportOptions::from_spec(spec),
+    )
+}
+
+pub fn execute_chapter_export(
+    chapters: &[ExportChapter],
+    output: impl AsRef<Path>,
+    format: ExportFormat,
+    options: ExportOptions,
+) -> Result<ExportRunResult> {
+    options.validate()?;
+    let output = output.as_ref();
+    if output.as_os_str().is_empty() {
+        return Err(BooksError::invalid_input("audio export", "output path is required"));
+    }
+    if chapters.is_empty() {
+        return Err(BooksError::invalid_input("audio export", "at least one chapter is required"));
+    }
+    let (joined, markers) = assemble_chapters(chapters, &options)?;
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            BooksError::io(format!("creating {}", parent.display()), error)
+        })?;
+    }
+    let used_ffmpeg = format != ExportFormat::Wav;
+    let duration_ms = joined.duration_ms();
+    if format == ExportFormat::Wav {
+        let joined = if options.normalize {
+            normalize_loudness(&joined, options.loudness_target_lufs)
+        } else {
+            joined
+        };
+        write_wav(output, &joined)?;
+    } else {
+        let ffmpeg = discover_ffmpeg().ok_or_else(|| {
+            BooksError::InvalidState(format!(
+                "ffmpeg is required for {} export but was not found on PATH or in common install locations",
+                format.extension()
+            ))
+        })?;
+        run_ffmpeg(
+            &ffmpeg,
+            &joined,
+            &markers,
+            output,
+            format,
+            &options,
+        )?;
+    }
+    let bytes_written = fs::metadata(output)
+        .map_err(|error| BooksError::io(format!("inspecting {}", output.display()), error))?
+        .len();
+    Ok(ExportRunResult {
+        output_path: output.to_path_buf(),
+        format,
+        duration_ms,
+        bytes_written,
+        chapter_count: chapters.len(),
+        used_ffmpeg,
+    })
+}
+
+pub fn execute_wav_files(
+    paths: &[PathBuf],
+    titles: &[String],
+    output: impl AsRef<Path>,
+    format: ExportFormat,
+    mut options: ExportOptions,
+) -> Result<ExportRunResult> {
+    options.paragraph_silence_ms = 0;
+    let chapters = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            ExportChapter::new(
+                titles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Chapter {}", index + 1)),
+                vec![path.clone()],
+            )
+        })
+        .collect::<Vec<_>>();
+    execute_chapter_export(&chapters, output, format, options)
+}
+
+fn assemble_chapters(
+    chapters: &[ExportChapter],
+    options: &ExportOptions,
+) -> Result<(AudioBuffer, Vec<ChapterMarker>)> {
+    let mut output = AudioBuffer::silence(0, options.sample_rate, options.channels);
+    let mut markers = Vec::new();
+    for (chapter_index, chapter) in chapters.iter().enumerate() {
+        if chapter.wav_files.is_empty() {
+            return Err(BooksError::invalid_input(
+                "audio export",
+                format!("chapter `{}` has no audio", chapter.title),
+            ));
+        }
+        let start_ms = output.duration_ms();
+        let mut clips = Vec::with_capacity(chapter.wav_files.len());
+        for path in &chapter.wav_files {
+            if !path.is_file() {
+                return Err(BooksError::NotFound {
+                    kind: "input audio file".into(),
+                    id: path.display().to_string(),
+                });
+            }
+            clips.push(read_wav(path)?);
+        }
+        let gaps = vec![options.paragraph_silence_ms; clips.len().saturating_sub(1)];
+        let chapter_audio = concat_buffers(
+            &clips,
+            &gaps,
+            options.sample_rate,
+            options.channels,
+        )?;
+        output.samples.extend(chapter_audio.samples);
+        markers.push(ChapterMarker {
+            chapter_id: Uuid::new_v4(),
+            title: chapter.title.clone(),
+            start_ms,
+            end_ms: output.duration_ms(),
+        });
+        if chapter_index + 1 < chapters.len() {
+            output.samples.extend(
+                silence_ms(
+                    options.chapter_silence_ms,
+                    options.sample_rate,
+                    options.channels,
+                )
+                .samples,
+            );
+        }
+    }
+    Ok((output, markers))
+}
+
+fn run_ffmpeg(
+    ffmpeg: &Path,
+    joined: &AudioBuffer,
+    markers: &[ChapterMarker],
+    output: &Path,
+    format: ExportFormat,
+    options: &ExportOptions,
+) -> Result<()> {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let token = Uuid::new_v4();
+    let temporary_wav = parent.join(format!(".meais-export-{token}.wav"));
+    let metadata = parent.join(format!(".meais-export-{token}.ffmeta"));
+    write_wav(&temporary_wav, joined)?;
+    fs::write(&metadata, ffmetadata(markers)).map_err(|error| {
+        let _ = fs::remove_file(&temporary_wav);
+        BooksError::io(format!("writing {}", metadata.display()), error)
+    })?;
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&temporary_wav)
+        .args(["-f", "ffmetadata", "-i"])
+        .arg(&metadata)
+        .args(["-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1"]);
+    if options.use_loudnorm {
+        command.arg("-af").arg(format!(
+            "loudnorm=I={}:TP=-1.5:LRA=11",
+            options.loudness_target_lufs
+        ));
+    }
+    match format {
+        ExportFormat::Mp3 => {
+            command.args(["-c:a", "libmp3lame", "-q:a", "2"]);
+        }
+        ExportFormat::Opus => {
+            command.args(["-c:a", "libopus", "-b:a", "96k"]);
+        }
+        ExportFormat::Flac => {
+            command.args(["-c:a", "flac"]);
+        }
+        ExportFormat::M4b => {
+            command.args(["-c:a", "aac", "-b:a", "128k", "-f", "ipod", "-movflags", "+faststart"]);
+        }
+        ExportFormat::Wav => unreachable!("WAV export does not invoke ffmpeg"),
+    }
+    let result = command.arg(output).output();
+    let _ = fs::remove_file(&temporary_wav);
+    let _ = fs::remove_file(&metadata);
+    let process = result.map_err(|error| {
+        BooksError::io(format!("running ffmpeg {}", ffmpeg.display()), error)
+    })?;
+    if !process.status.success() {
+        let _ = fs::remove_file(output);
+        return Err(BooksError::InvalidState(format!(
+            "ffmpeg failed with status {}: {}",
+            process.status,
+            String::from_utf8_lossy(&process.stderr).trim()
+        )));
+    }
+    if !output.is_file() {
+        return Err(BooksError::InvalidState(
+            "ffmpeg completed without creating the output file".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn ffmetadata(markers: &[ChapterMarker]) -> String {
+    let mut output = String::from(";FFMETADATA1\n");
+    for marker in markers {
+        output.push_str("[CHAPTER]\nTIMEBASE=1/1000\n");
+        output.push_str(&format!("START={}\nEND={}\n", marker.start_ms, marker.end_ms));
+        output.push_str(&format!("title={}\n", escape_ffmetadata(&marker.title)));
+    }
+    output
+}
+
+fn escape_ffmetadata(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, '=' | ';' | '#' | '\\' | '\n' | '\r') {
+            output.push('\\');
+        }
+        if !matches!(character, '\n' | '\r') {
+            output.push(character);
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audiobook::assembly::ChapterAssembly;
+    use crate::audiobook::model::AudioSegmentRef;
+
+    fn test_directory(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("meais-export-{name}-{}", Uuid::new_v4()))
+    }
+
+    fn tone(duration_seconds: f32) -> AudioBuffer {
+        let frames = (8_000.0 * duration_seconds) as usize;
+        AudioBuffer::new(
+            (0..frames)
+                .map(|index| (index as f32 * 0.1).sin() * 0.2)
+                .collect(),
+            8_000,
+            1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pure_rust_wav_export_runs_end_to_end() {
+        let directory = test_directory("wav");
+        let first = directory.join("one.wav");
+        let second = directory.join("two.wav");
+        write_wav(&first, &tone(0.25)).unwrap();
+        write_wav(&second, &tone(0.5)).unwrap();
+        let output = directory.join("book.wav");
+        let result = execute_wav_files(
+            &[first, second],
+            &["One = start".into(), "Two".into()],
+            &output,
+            ExportFormat::Wav,
+            ExportOptions {
+                sample_rate: 8_000,
+                channels: 1,
+                chapter_silence_ms: 200,
+                loudness_target_lufs: -20.0,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!result.used_ffmpeg);
+        assert_eq!(result.chapter_count, 2);
+        assert_eq!(result.duration_ms, 950);
+        assert_eq!(result.bytes_written, fs::metadata(&output).unwrap().len());
+        assert!((read_wav(&output).unwrap().duration_seconds() - 0.95).abs() < 0.002);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn assembly_spec_executes_real_paragraph_inputs() {
+        let directory = test_directory("assembly");
+        let clip = directory.join("clip.wav");
+        write_wav(&clip, &tone(0.1)).unwrap();
+        let spec = AssemblySpec {
+            project_id: Uuid::new_v4(),
+            output_path: directory.join("out.wav"),
+            format: ExportFormat::Wav,
+            sample_rate: 8_000,
+            channels: 1,
+            loudness_target_lufs: -16.0,
+            paragraph_silence_ms: 100,
+            chapter_silence_ms: 0,
+            chapters: vec![ChapterAssembly {
+                id: Uuid::new_v4(),
+                title: "One".into(),
+                index: 0,
+                chapter_audio: None,
+                paragraphs: vec![
+                    AudioSegmentRef::new(&clip, 100, 8_000, 1),
+                    AudioSegmentRef::new(&clip, 100, 8_000, 1),
+                ],
+            }],
+        };
+        let result = execute_export(&spec).unwrap();
+        assert_eq!(result.duration_ms, 300);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_input_is_a_clean_error() {
+        let directory = test_directory("missing");
+        let error = execute_wav_files(
+            &[directory.join("missing.wav")],
+            &[],
+            directory.join("out.wav"),
+            ExportFormat::Wav,
+            ExportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("input audio file"));
+    }
+
+    #[test]
+    fn metadata_escapes_special_characters() {
+        let markers = vec![ChapterMarker {
+            chapter_id: Uuid::nil(),
+            title: "a=b;c#d\\e".into(),
+            start_ms: 0,
+            end_ms: 1,
+        }];
+        assert!(ffmetadata(&markers).contains("title=a\\=b\\;c\\#d\\\\e"));
+    }
+}

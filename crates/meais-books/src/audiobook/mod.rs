@@ -1,7 +1,16 @@
 pub mod assembly;
+pub mod audio;
+pub mod chapters;
+pub mod chunking;
+pub mod export_run;
 pub mod ingest;
 pub mod model;
+pub mod narration;
+pub mod pace;
 pub mod playback;
+pub mod recording;
 pub mod russian;
+pub mod tempo;
 pub mod tts_worker;
+pub mod voice_training;
 pub mod voices;

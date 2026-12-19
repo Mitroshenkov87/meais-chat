@@ -1,0 +1,393 @@
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+
+use meais_chat_engine::client::CancellationToken;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::audiobook::audio::{inspect_audio, read_wav, read_wav_bytes, trim_silence_detailed, write_wav, AudioBuffer, TrimConfig};
+use crate::audiobook::chunking::{chunk_paragraphs_with_limits, ChunkLimits, PauseSettings};
+use crate::audiobook::model::Chapter;
+use crate::audiobook::tts_worker::{Qwen3TtsAdapter, TtsSynthesisRequest};
+use crate::{BooksError, Result};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NarrationSettings {
+    pub voice_id: Uuid,
+    pub model_id: String,
+    pub language: String,
+    pub speed: f32,
+    pub sample_rate: u32,
+    pub limits: ChunkLimits,
+    pub pauses: PauseSettings,
+}
+
+impl NarrationSettings {
+    pub fn new(voice_id: Uuid, model_id: impl Into<String>) -> Self {
+        Self {
+            voice_id,
+            model_id: model_id.into(),
+            language: "ru".into(),
+            speed: 1.0,
+            sample_rate: 24_000,
+            limits: ChunkLimits::default(),
+            pauses: PauseSettings::default(),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.limits.validate()?;
+        if self.model_id.trim().is_empty()
+            || !self.speed.is_finite()
+            || !(0.25..=4.0).contains(&self.speed)
+            || self.sample_rate == 0
+        {
+            return Err(BooksError::invalid_input(
+                "narration settings",
+                "model must be populated, speed between 0.25 and 4, and sample rate positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CacheManifest {
+    pub version: u32,
+    pub key: String,
+    pub text_sha256: String,
+    pub voice_id: Uuid,
+    pub model_id: String,
+    pub speed: f32,
+    pub sample_rate: u32,
+    pub wav_sha256: String,
+    pub duration_ms: u64,
+    pub channels: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct NarrationCache {
+    root: PathBuf,
+}
+
+impl NarrationCache {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn key(text: &str, settings: &NarrationSettings) -> String {
+        let mut hasher = Sha256::new();
+        for part in [
+            text.to_owned(),
+            settings.voice_id.to_string(),
+            settings.model_id.clone(),
+            format!("{:.5}", settings.speed),
+            settings.sample_rate.to_string(),
+        ] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    pub fn wav_path(&self, key: &str) -> PathBuf {
+        self.root.join("chunks").join(format!("{key}.wav"))
+    }
+
+    pub fn manifest_path(&self, key: &str) -> PathBuf {
+        self.root.join("manifests").join(format!("{key}.json"))
+    }
+
+    pub fn get(&self, text: &str, settings: &NarrationSettings) -> Option<PathBuf> {
+        let key = Self::key(text, settings);
+        self.valid_entry(&key).map(|_| self.wav_path(&key))
+    }
+
+    pub fn valid_entry(&self, key: &str) -> Option<CacheManifest> {
+        let manifest: CacheManifest =
+            serde_json::from_slice(&fs::read(self.manifest_path(key)).ok()?).ok()?;
+        if manifest.version != 1 || manifest.key != key {
+            return None;
+        }
+        let path = self.wav_path(key);
+        let bytes = fs::read(path).ok()?;
+        if hex::encode(Sha256::digest(&bytes)) != manifest.wav_sha256 {
+            return None;
+        }
+        let audio = read_wav_bytes(&bytes).ok()?;
+        if audio.frame_count() == 0
+            || audio.sample_rate != manifest.sample_rate
+            || audio.channels != manifest.channels
+        {
+            return None;
+        }
+        Some(manifest)
+    }
+
+    pub fn store(&self, text: &str, settings: &NarrationSettings, wav: &Path) -> Result<PathBuf> {
+        let key = Self::key(text, settings);
+        let destination = self.wav_path(&key);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                BooksError::io(format!("creating {}", parent.display()), error)
+            })?;
+        }
+        if wav != destination {
+            fs::copy(wav, &destination).map_err(|error| {
+                BooksError::io(
+                    format!("caching {}", destination.display()),
+                    error,
+                )
+            })?;
+        }
+        let bytes = fs::read(&destination).map_err(|error| {
+            BooksError::io(format!("reading {}", destination.display()), error)
+        })?;
+        let metadata = inspect_audio(&destination)?;
+        let manifest = CacheManifest {
+            version: 1,
+            key: key.clone(),
+            text_sha256: hex::encode(Sha256::digest(text.as_bytes())),
+            voice_id: settings.voice_id,
+            model_id: settings.model_id.clone(),
+            speed: settings.speed,
+            sample_rate: settings.sample_rate,
+            wav_sha256: hex::encode(Sha256::digest(&bytes)),
+            duration_ms: metadata.duration_ms,
+            channels: metadata.channels,
+        };
+        let manifest_path = self.manifest_path(&key);
+        if let Some(parent) = manifest_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                BooksError::io(format!("creating {}", parent.display()), error)
+            })?;
+        }
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?).map_err(|error| {
+            BooksError::io(format!("writing {}", manifest_path.display()), error)
+        })?;
+        Ok(destination)
+    }
+}
+
+pub trait ChunkSynthesizer {
+    fn synthesize(
+        &self,
+        request: TtsSynthesisRequest,
+        cancellation: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+}
+
+impl ChunkSynthesizer for Qwen3TtsAdapter {
+    fn synthesize(
+        &self,
+        request: TtsSynthesisRequest,
+        cancellation: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let output = request.output_path.clone();
+            self.synthesize(&request, cancellation).await?;
+            if !output.is_file() {
+                return Err(BooksError::Worker(format!(
+                    "the worker did not create {}",
+                    output.display()
+                )));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarrationRunResult {
+    pub output_path: PathBuf,
+    pub chunk_count: usize,
+    pub cached_chunks: usize,
+    pub synthesized_chunks: usize,
+    pub duration_ms: u64,
+}
+
+pub async fn narrate_chapter(
+    chapter: &Chapter,
+    cache: &NarrationCache,
+    settings: &NarrationSettings,
+    output: impl AsRef<Path>,
+    adapter: &Qwen3TtsAdapter,
+    cancellation: CancellationToken,
+) -> Result<NarrationRunResult> {
+    narrate_chapter_with(chapter, cache, settings, output, adapter, cancellation).await
+}
+
+pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
+    chapter: &Chapter,
+    cache: &NarrationCache,
+    settings: &NarrationSettings,
+    output: impl AsRef<Path>,
+    synthesizer: &S,
+    cancellation: CancellationToken,
+) -> Result<NarrationRunResult> {
+    settings.validate()?;
+    let text = chapter
+        .paragraphs
+        .iter()
+        .map(|paragraph| paragraph.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let chunks = chunk_paragraphs_with_limits(&text, settings.limits);
+    if chunks.is_empty() {
+        return Err(BooksError::invalid_input("chapter narration", "chapter has no text"));
+    }
+    let mut paths = Vec::with_capacity(chunks.len());
+    let mut cached = 0;
+    for chunk in &chunks {
+        if cancellation.is_cancelled() {
+            return Err(BooksError::Cancelled);
+        }
+        let key = NarrationCache::key(&chunk.text, settings);
+        if cache.valid_entry(&key).is_some() {
+            cached += 1;
+            paths.push(cache.wav_path(&key));
+            continue;
+        }
+        let path = cache.wav_path(&key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                BooksError::io(format!("creating {}", parent.display()), error)
+            })?;
+        }
+        let request = TtsSynthesisRequest {
+            id: Uuid::new_v4(),
+            chapter_id: chapter.id,
+            paragraph_id: chapter.paragraphs.first().map_or(Uuid::nil(), |paragraph| paragraph.id),
+            text: chunk.text.clone(),
+            voice_id: settings.voice_id,
+            reference_audio: Vec::new(),
+            language: settings.language.clone(),
+            speed: settings.speed,
+            sample_rate: settings.sample_rate,
+            output_path: path.clone(),
+            parameters: Default::default(),
+        };
+        request.validate()?;
+        synthesizer.synthesize(request, cancellation.clone()).await?;
+        cache.store(&chunk.text, settings, &path)?;
+        paths.push(path);
+    }
+    let pauses = chunks
+        .iter()
+        .map(|chunk| u64::from(chunk.pause_ms(settings.pauses)))
+        .collect::<Vec<_>>();
+    let joined = join_narration_chunks(&paths, &pauses, output.as_ref())?;
+    Ok(NarrationRunResult {
+        output_path: output.as_ref().to_path_buf(),
+        chunk_count: chunks.len(),
+        cached_chunks: cached,
+        synthesized_chunks: chunks.len() - cached,
+        duration_ms: joined.duration_ms(),
+    })
+}
+
+fn join_narration_chunks(paths: &[PathBuf], pauses: &[u64], output: &Path) -> Result<AudioBuffer> {
+    let first = read_wav(&paths[0])?;
+    let sample_rate = first.sample_rate;
+    let channels = first.channels;
+    let mut output_audio = AudioBuffer::silence(0, sample_rate, channels);
+    let mut trailing_frames = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let trimmed = trim_silence_detailed(&read_wav(path)?, TrimConfig::default())?;
+        if index > 0 {
+            let wanted = (u128::from(sample_rate) * u128::from(pauses[index - 1]) / 1_000) as usize;
+            let missing = wanted.saturating_sub(trailing_frames + trimmed.leading_frames);
+            output_audio
+                .samples
+                .resize(output_audio.samples.len() + missing * usize::from(channels), 0.0);
+        }
+        trailing_frames = trimmed.trailing_frames;
+        output_audio.samples.extend(trimmed.audio.samples);
+    }
+    write_wav(output, &output_audio)?;
+    Ok(output_audio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::audiobook::model::Paragraph;
+
+    struct FakeSynthesizer {
+        calls: AtomicUsize,
+    }
+
+    impl ChunkSynthesizer for FakeSynthesizer {
+        fn synthesize(
+            &self,
+            request: TtsSynthesisRequest,
+            _cancellation: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let frames = request.sample_rate as usize / 10;
+                let audio = AudioBuffer::new(
+                    (0..frames).map(|index| (index as f32 * 0.1).sin() * 0.2).collect(),
+                    request.sample_rate,
+                    1,
+                )?;
+                write_wav(request.output_path, &audio)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_resumes_without_repeating_synthesis() {
+        let directory = std::env::temp_dir().join(format!("meais-narration-{}", Uuid::new_v4()));
+        let cache = NarrationCache::new(directory.join("cache"));
+        let settings = NarrationSettings::new(Uuid::new_v4(), "test-model");
+        let chapter = Chapter::new("One", vec![Paragraph::new("First sentence. Second sentence.")]);
+        let fake = FakeSynthesizer { calls: AtomicUsize::new(0) };
+        let output = directory.join("chapter.wav");
+        let first = narrate_chapter_with(
+            &chapter,
+            &cache,
+            &settings,
+            &output,
+            &fake,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.synthesized_chunks, 1);
+        let calls = fake.calls.load(Ordering::SeqCst);
+        let second = narrate_chapter_with(
+            &chapter,
+            &cache,
+            &settings,
+            &output,
+            &fake,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.cached_chunks, first.chunk_count);
+        assert_eq!(second.synthesized_chunks, 0);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls);
+        assert!(read_wav(&output).unwrap().frame_count() > 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn key_changes_with_every_synthesis_setting() {
+        let settings = NarrationSettings::new(Uuid::new_v4(), "model");
+        let key = NarrationCache::key("text", &settings);
+        assert_eq!(key.len(), 64);
+        let mut changed = settings.clone();
+        changed.speed = 1.1;
+        assert_ne!(key, NarrationCache::key("text", &changed));
+    }
+}

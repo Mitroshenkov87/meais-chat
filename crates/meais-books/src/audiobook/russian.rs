@@ -10,7 +10,100 @@ use uuid::Uuid;
 use crate::audiobook::model::{Paragraph, SpeakerProfile, SpeakerSpan};
 use crate::{BooksError, Result};
 
+pub const STRESS_ACUTE: char = '\u{0301}';
 const RUSSIAN_VOWELS: &str = "аеёиоуыэюяАЕЁИОУЫЭЮЯ";
+
+pub fn to_plus(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut previous = None;
+    for character in text.chars() {
+        if character == STRESS_ACUTE && previous.is_some_and(is_russian_vowel) {
+            output.pop();
+            output.push('+');
+            output.push(previous.expect("a preceding vowel was checked"));
+        } else {
+            output.push(character);
+        }
+        previous = Some(character);
+    }
+    output
+}
+
+pub fn from_plus(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '+' && characters.peek().is_some_and(|next| is_russian_vowel(*next)) {
+            output.push(characters.next().expect("a following vowel was checked"));
+            output.push(STRESS_ACUTE);
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+pub fn strip_stress(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut output = String::with_capacity(text.len());
+    for (index, character) in characters.iter().copied().enumerate() {
+        if character == STRESS_ACUTE {
+            continue;
+        }
+        if character == '+' {
+            let follows_vowel = index > 0 && is_russian_vowel(characters[index - 1]);
+            let precedes_vowel = characters
+                .get(index + 1)
+                .is_some_and(|next| is_russian_vowel(*next));
+            if follows_vowel || precedes_vowel {
+                continue;
+            }
+        }
+        output.push(character);
+    }
+    output
+}
+
+fn is_russian_vowel(character: char) -> bool {
+    RUSSIAN_VOWELS.contains(character)
+}
+
+fn has_stress(token: &str) -> bool {
+    token.contains([STRESS_ACUTE, '+'])
+}
+
+fn token_to_acute(token: &str) -> String {
+    if token.contains(STRESS_ACUTE) {
+        return token.to_owned();
+    }
+    let normalized = normalize_stress_token(token);
+    let mut output = String::with_capacity(normalized.len());
+    let mut characters = normalized.chars().peekable();
+    while let Some(character) = characters.next() {
+        if is_russian_vowel(character) && characters.peek() == Some(&'+') {
+            characters.next();
+            output.push(character);
+            output.push(STRESS_ACUTE);
+        } else if character != '+' {
+            output.push(character);
+        }
+    }
+    output
+}
+
+pub fn preserve_user_stress(original: &str, worker_accentuated: &str) -> String {
+    let marked: BTreeMap<String, String> = map_word_tokens(original, |token| token.to_owned())
+        .split(|character: char| !(character.is_alphanumeric() || matches!(character, STRESS_ACUTE | '+')))
+        .filter(|token| has_stress(token))
+        .map(|token| (strip_stress(token).to_lowercase(), token_to_acute(token)))
+        .collect();
+    map_word_tokens(worker_accentuated, |token| {
+        marked
+            .get(&strip_stress(token).to_lowercase())
+            .cloned()
+            .unwrap_or_else(|| token.to_owned())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StressRule {
@@ -102,6 +195,9 @@ impl StressDictionary {
 
     pub fn apply_stress(&self, text: &str) -> String {
         map_word_tokens(text, |token| {
+            if token.contains(STRESS_ACUTE) {
+                return token.to_owned();
+            }
             if token.contains('+') {
                 return normalize_stress_token(token);
             }
@@ -114,6 +210,9 @@ impl StressDictionary {
 
     pub fn apply_pronunciation(&self, text: &str) -> String {
         map_word_tokens(text, |token| {
+            if token.contains(STRESS_ACUTE) {
+                return token.to_owned();
+            }
             if token.contains('+') {
                 return normalize_stress_token(token);
             }
@@ -385,7 +484,7 @@ fn map_word_tokens(text: &str, mut transform: impl FnMut(&str) -> String) -> Str
     let mut output = String::with_capacity(text.len());
     let mut token = String::new();
     for character in text.chars() {
-        if character.is_alphanumeric() || character == '+' {
+        if character.is_alphanumeric() || matches!(character, STRESS_ACUTE | '+') {
             token.push(character);
         } else {
             if !token.is_empty() {
@@ -465,4 +564,34 @@ fn normalize_speaker_name(name: &str) -> String {
 
 pub fn default_override_path(base: impl Into<PathBuf>) -> PathBuf {
     base.into().join("stress-overrides.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stress_notation_converts_both_ways() {
+        assert_eq!(to_plus("замо\u{301}к и молоко\u{301}"), "зам+ок и молок+о");
+        assert_eq!(from_plus("зам+ок, C++ и +мир"), "замо\u{301}к, C++ и +мир");
+        assert_eq!(strip_stress("за+мо\u{301}к"), "замок");
+        assert_eq!(strip_stress("C++ и +окно"), "C++ и окно");
+    }
+
+    #[test]
+    fn dictionary_preserves_either_user_notation() {
+        let dictionary = StressDictionary::russian_defaults();
+        assert_eq!(dictionary.apply_stress("молоко\u{301} и молоко"), "молоко\u{301} и молоко+");
+        assert_eq!(dictionary.apply_stress("звони+т и звонит"), "звони+т и звони+т");
+    }
+
+    #[test]
+    fn worker_output_keeps_user_stress() {
+        let original = "Он сказал замо\u{301}к, а не замок.";
+        let worker = "О\u{301}н сказа\u{301}л замок, а\u{301} не\u{301} замо\u{301}к.";
+        assert_eq!(
+            preserve_user_stress(original, worker),
+            "О\u{301}н сказа\u{301}л замо\u{301}к, а\u{301} не\u{301} замо\u{301}к."
+        );
+    }
 }
