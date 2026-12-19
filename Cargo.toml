@@ -4,6 +4,7 @@ members = [
     "crates/meais-core",
     "crates/meais-chat-engine",
     "crates/meais-books",
+    "crates/meais-images",
 ]
 
 [workspace.package]
@@ -50,3 +51,4 @@ tempfile = "3.15"
 meais-core = { path = "crates/meais-core" }
 meais-chat-engine = { path = "crates/meais-chat-engine" }
 meais-books = { path = "crates/meais-books" }
+meais-images = { path = "crates/meais-images" }

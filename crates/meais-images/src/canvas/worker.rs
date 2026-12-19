@@ -1,0 +1,310 @@
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use meais_core::gpu_lock::GpuLock;
+use meais_core::worker::{
+    WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerLog, WorkerLogLevel, WorkerMessage,
+    WorkerProgress, WorkerRequest, WorkerSpec, WorkerSupervisor,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::canvas::spec::CanvasJobSpec;
+use crate::policy::{ensure_image_allowed, AdultContext, AgeEstimator};
+use crate::{CancellationToken, ImagesError, Result};
+
+pub const CANVAS_OPERATION: &str = "forgecraft.canvas.generate";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasProgressEvent {
+    pub job_id: Uuid,
+    pub request_id: Uuid,
+    pub fraction: f32,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl CanvasProgressEvent {
+    fn from_worker(job_id: Uuid, request_id: Uuid, progress: WorkerProgress) -> Self {
+        Self {
+            job_id,
+            request_id,
+            fraction: progress.fraction.clamp(0.0, 1.0),
+            stage: progress.stage.unwrap_or_else(|| "generating".into()),
+            message: progress.message,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasJobResult {
+    pub job_id: Uuid,
+    pub request_id: Uuid,
+    pub output: Value,
+    pub artifacts: Vec<PathBuf>,
+}
+
+pub struct CanvasWorkerBridge {
+    supervisor: WorkerSupervisor,
+    model_id: String,
+    age_estimator: Arc<dyn AgeEstimator>,
+}
+
+impl fmt::Debug for CanvasWorkerBridge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CanvasWorkerBridge")
+            .field("model_id", &self.model_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CanvasWorkerBridge {
+    pub fn new(
+        mut spec: WorkerSpec,
+        model_id: impl Into<String>,
+        gpu_lock: GpuLock,
+        age_estimator: Arc<dyn AgeEstimator>,
+    ) -> Self {
+        let model_id = model_id.into();
+        spec.app = "meais-chat".into();
+        spec.tab = "images/canvas".into();
+        spec.model_id = Some(model_id.clone());
+        spec.requires_gpu = true;
+        if spec.vram_mb == 0 {
+            spec.vram_mb = 12_288;
+        }
+        if spec.kill_timeout == Duration::ZERO {
+            spec.kill_timeout = Duration::from_secs(5);
+        }
+        Self {
+            supervisor: WorkerSupervisor::new(spec).with_gpu_lock(gpu_lock),
+            model_id,
+            age_estimator,
+        }
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn worker_request(&self, job: &CanvasJobSpec) -> Result<WorkerRequest> {
+        job.validate()?;
+        Ok(WorkerRequest {
+            operation: CANVAS_OPERATION.into(),
+            model_id: Some(self.model_id.clone()),
+            input: serde_json::to_value(job)?,
+            parameters: job.parameters.clone(),
+        })
+    }
+
+    pub async fn run_job(
+        &self,
+        job: &CanvasJobSpec,
+        progress: Option<mpsc::UnboundedSender<CanvasProgressEvent>>,
+        cancellation: CancellationToken,
+    ) -> Result<CanvasJobResult> {
+        if cancellation.is_cancelled() {
+            return Err(ImagesError::Cancelled);
+        }
+        self.check_job_inputs(job)?;
+        let request = self.worker_request(job)?;
+        let envelope = WorkerEnvelope::request(request);
+        let request_id = envelope.request_id;
+        let mut handle = self.supervisor.spawn(envelope).await?;
+        let mut result = None;
+
+        loop {
+            let event = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    let _ = handle.cancel_and_wait().await?;
+                    return Err(ImagesError::Cancelled);
+                }
+                event = handle.recv() => event,
+            };
+            match event {
+                Some(WorkerEvent::Message(envelope)) => match envelope.message {
+                    WorkerMessage::Progress(worker_progress) => {
+                        send_progress(
+                            &progress,
+                            CanvasProgressEvent::from_worker(job.id, request_id, worker_progress),
+                        );
+                    }
+                    WorkerMessage::Log(log) => emit_log(log),
+                    WorkerMessage::Result(worker_result) => {
+                        result = Some((worker_result.output, worker_result.artifacts));
+                    }
+                    WorkerMessage::Error(error) => {
+                        return Err(ImagesError::Worker(format!(
+                            "{}: {}",
+                            error.code, error.message
+                        )));
+                    }
+                    WorkerMessage::Cancel(cancel) => {
+                        return Err(ImagesError::Worker(
+                            cancel
+                                .reason
+                                .unwrap_or_else(|| "the worker cancelled the request".into()),
+                        ));
+                    }
+                    WorkerMessage::Request(_) => {
+                        return Err(ImagesError::Worker(
+                            "the worker emitted an unexpected request".into(),
+                        ));
+                    }
+                },
+                Some(WorkerEvent::Exited(code)) => match code {
+                    WorkerExitCode::Ok => {
+                        let (output, artifacts) = result.ok_or_else(|| {
+                            ImagesError::Worker("the worker exited without a result".into())
+                        })?;
+                        if artifacts.is_empty() {
+                            return Err(ImagesError::Worker(
+                                "the Canvas worker returned no image artifacts".into(),
+                            ));
+                        }
+                        self.check_images(job.adult_context, &artifacts)?;
+                        return Ok(CanvasJobResult {
+                            job_id: job.id,
+                            request_id,
+                            output,
+                            artifacts,
+                        });
+                    }
+                    WorkerExitCode::Cancelled => return Err(ImagesError::Cancelled),
+                    code => {
+                        return Err(ImagesError::Worker(format!(
+                            "the worker exited with code {}",
+                            code.code()
+                        )));
+                    }
+                },
+                None => {
+                    return Err(ImagesError::Worker(
+                        "the worker event stream ended unexpectedly".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn check_job_inputs(&self, job: &CanvasJobSpec) -> Result<()> {
+        job.validate()?;
+        if !job.adult_context.is_sexual() {
+            return Ok(());
+        }
+        for path in [job.source_image.as_deref(), job.mask_image.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            ensure_image_allowed(job.adult_context, path, self.age_estimator.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn check_images(&self, context: AdultContext, paths: &[PathBuf]) -> Result<()> {
+        if !context.is_sexual() {
+            return Ok(());
+        }
+        for path in paths {
+            ensure_image_allowed(context, path, self.age_estimator.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+fn send_progress(
+    sender: &Option<mpsc::UnboundedSender<CanvasProgressEvent>>,
+    progress: CanvasProgressEvent,
+) {
+    if let Some(sender) = sender {
+        let _ = sender.send(progress);
+    }
+}
+
+fn emit_log(log: WorkerLog) {
+    match log.level {
+        WorkerLogLevel::Trace => tracing::trace!(target: "meais_images::canvas", "{}", log.message),
+        WorkerLogLevel::Debug => tracing::debug!(target: "meais_images::canvas", "{}", log.message),
+        WorkerLogLevel::Info => tracing::info!(target: "meais_images::canvas", "{}", log.message),
+        WorkerLogLevel::Warn => tracing::warn!(target: "meais_images::canvas", "{}", log.message),
+        WorkerLogLevel::Error => tracing::error!(target: "meais_images::canvas", "{}", log.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use meais_core::gpu_lock::GpuLock;
+    use meais_core::worker::{WorkerProgress, WorkerSpec};
+    use uuid::Uuid;
+
+    use super::{CanvasProgressEvent, CanvasWorkerBridge, CANVAS_OPERATION};
+    use crate::canvas::spec::CanvasJobSpec;
+    use crate::policy::{AdultContext, AgeEstimator, ImageAgeAssessment};
+    use crate::Result;
+
+    struct FixedAgeEstimator(f32);
+
+    impl AgeEstimator for FixedAgeEstimator {
+        fn assess_image(&self, _image_path: &Path) -> Result<ImageAgeAssessment> {
+            Ok(ImageAgeAssessment::person(self.0, 0.95))
+        }
+    }
+
+    fn bridge(age: f32) -> CanvasWorkerBridge {
+        CanvasWorkerBridge::new(
+            WorkerSpec::new("canvas-worker"),
+            "z-image-turbo-fp8",
+            GpuLock::new("unused-gpu.lock"),
+            Arc::new(FixedAgeEstimator(age)),
+        )
+    }
+
+    #[test]
+    fn worker_request_uses_the_json_lines_contract() {
+        let job = CanvasJobSpec::new("a portrait");
+        let request = bridge(30.0).worker_request(&job).expect("worker request");
+        assert_eq!(request.operation, CANVAS_OPERATION);
+        assert_eq!(request.model_id.as_deref(), Some("z-image-turbo-fp8"));
+        assert_eq!(request.input["seed"].as_u64(), Some(job.seed));
+    }
+
+    #[test]
+    fn adult_source_images_are_checked_before_dispatch() {
+        let mut job = CanvasJobSpec::new("edit a portrait");
+        job.mode = crate::canvas::spec::GenerationMode::Img2Img;
+        job.source_image = Some(PathBuf::from("source.webp"));
+        job.adult_context = AdultContext::Sexual;
+        bridge(30.0)
+            .check_job_inputs(&job)
+            .expect("adult source accepted");
+        assert!(bridge(17.0).check_job_inputs(&job).is_err());
+    }
+
+    #[test]
+    fn progress_preserves_job_and_request_ids() {
+        let job_id = Uuid::new_v4();
+        let request_id = Uuid::new_v4();
+        let event = CanvasProgressEvent::from_worker(
+            job_id,
+            request_id,
+            WorkerProgress {
+                fraction: 0.5,
+                stage: None,
+                message: Some("halfway".into()),
+            },
+        );
+        assert_eq!(event.job_id, job_id);
+        assert_eq!(event.request_id, request_id);
+        assert_eq!(event.stage, "generating");
+        assert_eq!(event.fraction, 0.5);
+    }
+}

@@ -1,0 +1,482 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use meais_core::mdl::types::validate_model_id;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::policy::AdultContext;
+use crate::{ImagesError, Result};
+
+pub const DEFAULT_BASE_MODEL_ID: &str = "z-image-turbo-fp8";
+pub const ENLARGE_CLI_PROGRAM: &str = "meais-enlarge-cli";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationMode {
+    #[default]
+    TextToImage,
+    Img2Img,
+    Inpaint,
+    RegionRefine,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    #[default]
+    Webp,
+    Jpeg,
+}
+
+impl OutputFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Webp => "webp",
+            Self::Jpeg => "jpg",
+        }
+    }
+
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
+        let extension = path
+            .as_ref()
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "webp" => Ok(Self::Webp),
+            "jpg" | "jpeg" => Ok(Self::Jpeg),
+            _ => Err(ImagesError::invalid_input(
+                "output format",
+                format!("unsupported image extension `{extension}`"),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SamplerConfig {
+    pub steps: u32,
+    pub guidance_scale: f32,
+    pub denoise_strength: f32,
+    pub sampler_name: String,
+    pub scheduler: String,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            steps: 8,
+            guidance_scale: 1.0,
+            denoise_strength: 1.0,
+            sampler_name: "euler".into(),
+            scheduler: "simple".into(),
+        }
+    }
+}
+
+impl SamplerConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.steps == 0 {
+            return Err(ImagesError::invalid_input(
+                "sampler",
+                "steps must be greater than zero",
+            ));
+        }
+        if !self.guidance_scale.is_finite() || self.guidance_scale < 0.0 {
+            return Err(ImagesError::invalid_input(
+                "sampler",
+                "guidance scale must be a finite nonnegative number",
+            ));
+        }
+        if !self.denoise_strength.is_finite()
+            || !(0.0..=1.0).contains(&self.denoise_strength)
+        {
+            return Err(ImagesError::invalid_input(
+                "sampler",
+                "denoise strength must be between zero and one",
+            ));
+        }
+        if self.sampler_name.trim().is_empty() || self.scheduler.trim().is_empty() {
+            return Err(ImagesError::invalid_input(
+                "sampler",
+                "sampler and scheduler names must be populated",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoraStackEntry {
+    pub model_id: String,
+    pub strength: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_record_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_word: Option<String>,
+}
+
+impl LoraStackEntry {
+    pub fn new(model_id: impl Into<String>, strength: f32) -> Self {
+        Self {
+            model_id: model_id.into(),
+            strength,
+            verified_record_path: None,
+            trigger_word: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_model_id(&self.model_id)?;
+        if !self.strength.is_finite() || !(0.0..=2.0).contains(&self.strength) {
+            return Err(ImagesError::invalid_input(
+                "LoRA stack entry",
+                "strength must be between zero and two",
+            ));
+        }
+        if self
+            .verified_record_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(ImagesError::invalid_input(
+                "LoRA stack entry",
+                "the verified record path must not be empty",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegionRefineSpec {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub feather_pixels: u32,
+    pub strength: f32,
+    pub original_image_seed: u64,
+}
+
+impl RegionRefineSpec {
+    pub fn new(
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        original_image_seed: u64,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            feather_pixels: 16,
+            strength: 0.65,
+            original_image_seed,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.width == 0 || self.height == 0 {
+            return Err(ImagesError::invalid_input(
+                "region refinement",
+                "the region dimensions must be greater than zero",
+            ));
+        }
+        if !self.strength.is_finite() || !(0.0..=1.0).contains(&self.strength) {
+            return Err(ImagesError::invalid_input(
+                "region refinement",
+                "strength must be between zero and one",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanvasJobSpec {
+    pub id: Uuid,
+    pub mode: GenerationMode,
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub base_model_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub sampler: SamplerConfig,
+    pub loras: Vec<LoraStackEntry>,
+    pub source_image: Option<PathBuf>,
+    pub mask_image: Option<PathBuf>,
+    pub region_refine: Option<RegionRefineSpec>,
+    pub output_format: OutputFormat,
+    pub metadata: bool,
+    pub adult_context: AdultContext,
+    pub parameters: BTreeMap<String, Value>,
+}
+
+impl Default for CanvasJobSpec {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            mode: GenerationMode::TextToImage,
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            base_model_id: DEFAULT_BASE_MODEL_ID.into(),
+            width: 1024,
+            height: 1024,
+            seed: random_seed(),
+            sampler: SamplerConfig::default(),
+            loras: Vec::new(),
+            source_image: None,
+            mask_image: None,
+            region_refine: None,
+            output_format: OutputFormat::Webp,
+            metadata: false,
+            adult_context: AdultContext::General,
+            parameters: BTreeMap::new(),
+        }
+    }
+}
+
+impl CanvasJobSpec {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_region_refine(prompt: impl Into<String>, region: RegionRefineSpec) -> Self {
+        Self {
+            mode: GenerationMode::RegionRefine,
+            prompt: prompt.into(),
+            seed: region.original_image_seed,
+            region_refine: Some(region),
+            ..Self::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.prompt.trim().is_empty() {
+            return Err(ImagesError::invalid_input(
+                "Canvas job",
+                "the prompt must not be empty",
+            ));
+        }
+        validate_model_id(&self.base_model_id)?;
+        if self.width == 0 || self.height == 0 {
+            return Err(ImagesError::invalid_input(
+                "Canvas job",
+                "image dimensions must be greater than zero",
+            ));
+        }
+        self.sampler.validate()?;
+        for lora in &self.loras {
+            lora.validate()?;
+        }
+        if matches!(
+            self.mode,
+            GenerationMode::Img2Img | GenerationMode::Inpaint | GenerationMode::RegionRefine
+        ) && self.source_image.is_none()
+        {
+            return Err(ImagesError::invalid_input(
+                "Canvas job",
+                "this generation mode requires a source image",
+            ));
+        }
+        if self.mode == GenerationMode::Inpaint && self.mask_image.is_none() {
+            return Err(ImagesError::invalid_input(
+                "Canvas job",
+                "inpainting requires a mask image",
+            ));
+        }
+        if self.mode == GenerationMode::RegionRefine {
+            let region = self.region_refine.as_ref().ok_or_else(|| {
+                ImagesError::invalid_input(
+                    "Canvas job",
+                    "region refinement requires region coordinates",
+                )
+            })?;
+            region.validate()?;
+            if self.seed != region.original_image_seed {
+                return Err(ImagesError::invalid_input(
+                    "Canvas job",
+                    "region refinement must preserve the original image seed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn seed_display(&self) -> String {
+        self.seed.to_string()
+    }
+
+    pub fn output_path(&self, directory: impl AsRef<Path>) -> PathBuf {
+        directory
+            .as_ref()
+            .join(self.id.to_string())
+            .with_extension(self.output_format.extension())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnlargeUpscaleRequest {
+    pub input_path: PathBuf,
+    pub output_path: PathBuf,
+    pub scale: u32,
+    pub output_format: OutputFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+impl EnlargeUpscaleRequest {
+    pub fn new(
+        input_path: impl Into<PathBuf>,
+        output_path: impl Into<PathBuf>,
+        scale: u32,
+    ) -> Self {
+        Self {
+            input_path: input_path.into(),
+            output_path: output_path.into(),
+            scale,
+            output_format: OutputFormat::Webp,
+            model_id: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.input_path.as_os_str().is_empty() || self.output_path.as_os_str().is_empty() {
+            return Err(ImagesError::invalid_input(
+                "upscale request",
+                "input and output paths must be populated",
+            ));
+        }
+        if !(2..=8).contains(&self.scale) {
+            return Err(ImagesError::invalid_input(
+                "upscale request",
+                "scale must be between two and eight",
+            ));
+        }
+        if OutputFormat::from_path(&self.output_path)? != self.output_format {
+            return Err(ImagesError::invalid_input(
+                "upscale request",
+                "the output extension must match the selected format",
+            ));
+        }
+        if let Some(model_id) = &self.model_id {
+            validate_model_id(model_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn cli_args(&self) -> Result<Vec<OsString>> {
+        self.validate()?;
+        let mut args = vec![
+            "--input".into(),
+            self.input_path.as_os_str().into(),
+            "--output".into(),
+            self.output_path.as_os_str().into(),
+            "--scale".into(),
+            self.scale.to_string().into(),
+            "--format".into(),
+            self.output_format.extension().into(),
+        ];
+        if let Some(model_id) = &self.model_id {
+            args.push("--model-id".into());
+            args.push(model_id.into());
+        }
+        Ok(args)
+    }
+}
+
+pub fn random_seed() -> u64 {
+    let uuid = Uuid::new_v4();
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&uuid.as_bytes()[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{
+        CanvasJobSpec, EnlargeUpscaleRequest, GenerationMode, OutputFormat, RegionRefineSpec,
+        DEFAULT_BASE_MODEL_ID,
+    };
+
+    #[test]
+    fn defaults_match_canvas_output_requirements() {
+        let job = CanvasJobSpec::new("a landscape");
+        assert_eq!(job.base_model_id, DEFAULT_BASE_MODEL_ID);
+        assert_eq!(job.output_format, OutputFormat::Webp);
+        assert!(!job.metadata);
+        assert_eq!(job.seed_display(), job.seed.to_string());
+    }
+
+    #[test]
+    fn region_refinement_preserves_the_original_seed() {
+        let region = RegionRefineSpec::new(10, 20, 128, 256, 42);
+        let job = CanvasJobSpec::for_region_refine("refine the detail", region);
+        assert_eq!(job.mode, GenerationMode::RegionRefine);
+        assert_eq!(job.seed, 42);
+        assert!(job.validate().is_err());
+
+        let mut job = job;
+        job.source_image = Some(PathBuf::from("source.webp"));
+        job.validate().expect("valid region refinement");
+        job.seed = 43;
+        assert!(job.validate().is_err());
+    }
+
+    #[test]
+    fn inpaint_requires_a_mask() {
+        let mut job = CanvasJobSpec::new("replace the selected area");
+        job.mode = GenerationMode::Inpaint;
+        job.source_image = Some(PathBuf::from("source.webp"));
+        assert!(job.validate().is_err());
+        job.mask_image = Some(PathBuf::from("mask.webp"));
+        job.validate().expect("valid inpaint job");
+    }
+
+    #[test]
+    fn enlarge_arguments_are_stable() {
+        let request = EnlargeUpscaleRequest::new("input image.webp", "output image.webp", 4);
+        assert_eq!(
+            request.cli_args().expect("valid request"),
+            vec![
+                OsString::from("--input"),
+                OsString::from("input image.webp"),
+                OsString::from("--output"),
+                OsString::from("output image.webp"),
+                OsString::from("--scale"),
+                OsString::from("4"),
+                OsString::from("--format"),
+                OsString::from("webp"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_webp_and_jpeg_are_output_formats() {
+        assert_eq!(
+            OutputFormat::from_path("result.webp").expect("WebP"),
+            OutputFormat::Webp
+        );
+        assert_eq!(
+            OutputFormat::from_path("result.jpeg").expect("JPEG"),
+            OutputFormat::Jpeg
+        );
+        assert!(OutputFormat::from_path("result.png").is_err());
+    }
+}
