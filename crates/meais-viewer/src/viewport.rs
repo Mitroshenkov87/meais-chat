@@ -707,7 +707,19 @@ mod tests {
         viewport
             .zoom_wheel(1_000_000.0, dimensions(100, 100), dimensions(100, 100))
             .expect("wheel zoom");
+        assert!(matches!(viewport.zoom, ZoomMode::Custom(scale) if scale == viewport.zoom_step.powf(10.0) && scale < viewport.max_zoom));
+        for _ in 0..10 {
+            viewport
+                .zoom_wheel(1_000_000.0, dimensions(100, 100), dimensions(100, 100))
+                .expect("wheel zoom");
+        }
         assert!(matches!(viewport.zoom, ZoomMode::Custom(scale) if scale == viewport.max_zoom));
+        for _ in 0..10 {
+            viewport
+                .zoom_wheel(-1_000_000.0, dimensions(100, 100), dimensions(100, 100))
+                .expect("wheel zoom");
+        }
+        assert!(matches!(viewport.zoom, ZoomMode::Custom(scale) if scale == viewport.min_zoom));
         assert!(viewport.pan_by(f32::NAN, 0.0).is_err());
         assert!(viewport.compare.set_split_position(1.1).is_err());
     }

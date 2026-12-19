@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn thumbnail_cache_evicts_the_least_recently_used_item() {
-        let key = |name| ThumbnailCacheKey { digest: name.into() };
+        let key = |name: &str| ThumbnailCacheKey { digest: name.into() };
         let thumbnail = || super::CachedThumbnail {
             width: 1,
             height: 1,
