@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Mitroshenkov87/meais-chat/schemas/worker-protocol-v1.schema.json",
+  "title": "MEAIS JSON-lines worker protocol v1",
+  "description": "One envelope per UTF-8 JSON line over worker standard input and standard output.",
+  "oneOf": [
+    { "$ref": "#/$defs/requestEnvelope" },
+    { "$ref": "#/$defs/progressEnvelope" },
+    { "$ref": "#/$defs/logEnvelope" },
+    { "$ref": "#/$defs/resultEnvelope" },
+    { "$ref": "#/$defs/errorEnvelope" },
+    { "$ref": "#/$defs/cancelEnvelope" }
+  ],
+  "$defs": {
+    "baseProperties": {
+      "type": "object",
+      "required": ["protocol", "request_id", "timestamp", "type", "payload"],
+      "properties": {
+        "protocol": { "const": "meais-worker/1" },
+        "request_id": { "type": "string", "format": "uuid" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "type": { "type": "string" },
+        "payload": { "type": "object" }
+      }
+    },
+    "requestEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/baseProperties" },
+        {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "type": { "const": "request" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["operation", "input", "parameters"],
+              "properties": {
+                "operation": { "type": "string", "minLength": 1 },
+                "model_id": { "type": "string", "minLength": 1 },
+                "input": true,
+                "parameters": { "type": "object", "additionalProperties": true }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "progressEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/baseProperties" },
+        {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "type": { "const": "progress" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["fraction"],
+              "properties": {
+                "fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+                "stage": { "type": "string" },
+                "message": { "type": "string" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "logEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/baseProperties" },
+        {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "type": { "const": "log" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["level", "message"],
+              "properties": {
+                "level": { "type": "string", "enum": ["trace", "debug", "info", "warn", "error"] },
+                "message": { "type": "string" },
+                "target": { "type": "string" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "resultEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/baseProperties" },
+        {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "type": { "const": "result" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["output", "artifacts"],
+              "properties": {
+                "output": true,
+                "artifacts": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "errorEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/baseProperties" },
+        {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "type": { "const": "error" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["code", "message", "retryable"],
+              "properties": {
+                "code": { "type": "string", "minLength": 1 },
+                "message": { "type": "string" },
+                "details": true,
+                "retryable": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "cancelEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/baseProperties" },
+        {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "type": { "const": "cancel" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "reason": { "type": "string" }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

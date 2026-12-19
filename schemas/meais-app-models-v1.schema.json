@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Mitroshenkov87/meais-chat/schemas/meais-app-models-v1.schema.json",
+  "title": "MEAIS application model manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "app", "serial", "generated_at", "requirements"],
+  "properties": {
+    "schema": { "const": "meais-app-models/1" },
+    "app": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "serial": { "type": "integer", "minimum": 0 },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "requirements": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/requirement" }
+    }
+  },
+  "$defs": {
+    "requirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_id", "kind", "required", "min_free_vram_mb"],
+      "properties": {
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "version": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": {
+          "type": "string",
+          "enum": ["llm", "tts", "asr", "diffusion", "upscaler", "video", "embedding", "lora", "other"]
+        },
+        "required": { "type": "boolean" },
+        "min_free_vram_mb": { "type": "integer", "minimum": 0 },
+        "purpose": { "type": "string", "maxLength": 4096 },
+        "descriptor_url": { "type": "string", "format": "uri" }
+      }
+    }
+  }
+}

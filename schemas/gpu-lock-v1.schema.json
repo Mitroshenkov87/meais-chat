@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Mitroshenkov87/meais-chat/schemas/gpu-lock-v1.schema.json",
+  "title": "MEAIS cross-process GPU lock v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "pid",
+    "app",
+    "tab",
+    "model_id",
+    "vram_mb",
+    "priority",
+    "acquired_at",
+    "heartbeat_at",
+    "waiting"
+  ],
+  "properties": {
+    "schema": { "const": "meais-gpu-lock/1" },
+    "pid": { "type": "integer", "minimum": 1 },
+    "app": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "tab": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "model_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "vram_mb": { "type": "integer", "minimum": 0 },
+    "priority": { "type": "integer" },
+    "acquired_at": { "type": "string", "format": "date-time" },
+    "heartbeat_at": { "type": "string", "format": "date-time" },
+    "waiting": {
+      "type": "array",
+      "default": [],
+      "items": { "$ref": "#/$defs/waitingRequest" }
+    }
+  },
+  "$defs": {
+    "waitingRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pid",
+        "app",
+        "tab",
+        "model_id",
+        "vram_mb",
+        "priority",
+        "acquired_at",
+        "heartbeat_at"
+      ],
+      "properties": {
+        "pid": { "type": "integer", "minimum": 1 },
+        "app": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tab": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "model_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "vram_mb": { "type": "integer", "minimum": 0 },
+        "priority": { "type": "integer" },
+        "acquired_at": { "type": "string", "format": "date-time" },
+        "heartbeat_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

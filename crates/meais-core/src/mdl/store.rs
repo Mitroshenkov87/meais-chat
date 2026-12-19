@@ -1,0 +1,369 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+use crate::{MeaisError, Result};
+
+use super::types::{validate_model_id, ModelDescriptor, SignedIndex, MODEL_DESCRIPTOR_FILE};
+use super::verify::{read_verified_index, read_verified_index_with_key};
+
+pub const VIEW_FILE: &str = ".meais-view.json";
+pub const VIEW_SCHEMA: &str = "meais-view/1";
+
+#[derive(Debug, Clone)]
+pub struct ModelCatalog {
+    index: SignedIndex,
+    source: Option<PathBuf>,
+}
+
+impl ModelCatalog {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let index = read_verified_index(path)?;
+        Ok(Self {
+            index,
+            source: Some(path.to_path_buf()),
+        })
+    }
+
+    pub fn open_with_key(
+        path: impl AsRef<Path>,
+        verifying_key: &VerifyingKey,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let index = read_verified_index_with_key(path, verifying_key)?;
+        Ok(Self {
+            index,
+            source: Some(path.to_path_buf()),
+        })
+    }
+
+    pub fn from_index(index: SignedIndex) -> Result<Self> {
+        index.verify()?;
+        Ok(Self {
+            index,
+            source: None,
+        })
+    }
+
+    pub fn index(&self) -> &SignedIndex {
+        &self.index
+    }
+
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.index.serial
+    }
+
+    pub fn generated_at(&self) -> DateTime<Utc> {
+        self.index.generated_at
+    }
+
+    pub fn entries(&self) -> &[ModelDescriptor] {
+        &self.index.entries
+    }
+
+    pub fn find(&self, model_id: &str) -> Option<&ModelDescriptor> {
+        self.index.entry(model_id)
+    }
+
+    pub fn accept_update(&mut self, index: SignedIndex) -> Result<()> {
+        index.verify()?;
+        if index.serial <= self.index.serial {
+            return Err(MeaisError::InvalidIndex(format!(
+                "catalog serial {} does not advance current serial {}",
+                index.serial, self.index.serial
+            )));
+        }
+        self.index = index;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFolderView {
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub model_ids: Vec<String>,
+}
+
+impl ModelFolderView {
+    pub fn new(name: impl Into<String>, model_ids: Vec<String>) -> Result<Self> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(MeaisError::InvalidDescriptor(
+                "folder view name must not be empty".into(),
+            ));
+        }
+        let mut unique = BTreeSet::new();
+        for model_id in &model_ids {
+            validate_model_id(model_id)?;
+            unique.insert(model_id.clone());
+        }
+        Ok(Self {
+            schema: VIEW_SCHEMA.into(),
+            name,
+            model_ids: unique.into_iter().collect(),
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.schema != VIEW_SCHEMA {
+            return Err(MeaisError::InvalidDescriptor(format!(
+                "unsupported folder view schema `{}`",
+                self.schema
+            )));
+        }
+        for model_id in &self.model_ids {
+            validate_model_id(model_id)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledModel {
+    pub root: PathBuf,
+    pub descriptor: ModelDescriptor,
+    pub views: Vec<ModelFolderView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelStore {
+    models_dir: PathBuf,
+}
+
+impl ModelStore {
+    pub fn new(models_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            models_dir: models_dir.into(),
+        }
+    }
+
+    pub fn open(models_dir: impl Into<PathBuf>) -> Result<Self> {
+        let store = Self::new(models_dir);
+        fs::create_dir_all(&store.models_dir).map_err(|error| {
+            MeaisError::io(
+                format!("creating {}", store.models_dir.display()),
+                error,
+            )
+        })?;
+        Ok(store)
+    }
+
+    pub fn models_dir(&self) -> &Path {
+        &self.models_dir
+    }
+
+    pub fn set_models_dir(&mut self, models_dir: impl Into<PathBuf>) -> Result<()> {
+        let models_dir = models_dir.into();
+        fs::create_dir_all(&models_dir).map_err(|error| {
+            MeaisError::io(format!("creating {}", models_dir.display()), error)
+        })?;
+        self.models_dir = models_dir;
+        Ok(())
+    }
+
+    pub fn list_installed(&self) -> Result<Vec<InstalledModel>> {
+        if !self.models_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut installed = Vec::new();
+        for entry in WalkDir::new(&self.models_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| entry.file_name() != ".git")
+        {
+            let entry = entry?;
+            if !entry.file_type().is_file() || entry.file_name() != MODEL_DESCRIPTOR_FILE {
+                continue;
+            }
+            let descriptor = read_descriptor(entry.path())?;
+            let root = entry
+                .path()
+                .parent()
+                .expect("a descriptor path always has a parent")
+                .to_path_buf();
+            let views = self.views_for_path(&root)?;
+            installed.push(InstalledModel {
+                root,
+                descriptor,
+                views,
+            });
+        }
+        installed.sort_by(|left, right| left.descriptor.id.cmp(&right.descriptor.id));
+        Ok(installed)
+    }
+
+    pub fn resolve_model_path(&self, model_id: &str) -> Result<PathBuf> {
+        validate_model_id(model_id)?;
+        let direct = self.models_dir.join(model_id);
+        let direct_descriptor = direct.join(MODEL_DESCRIPTOR_FILE);
+        if direct_descriptor.is_file() {
+            let descriptor = read_descriptor(&direct_descriptor)?;
+            if descriptor.id == model_id {
+                return Ok(direct);
+            }
+        }
+        let mut matches = self
+            .list_installed()?
+            .into_iter()
+            .filter(|installed| installed.descriptor.id == model_id);
+        let first = matches
+            .next()
+            .ok_or_else(|| MeaisError::ModelNotFound(model_id.into()))?;
+        if matches.next().is_some() {
+            return Err(MeaisError::InvalidDescriptor(format!(
+                "model `{model_id}` is installed in more than one directory"
+            )));
+        }
+        Ok(first.root)
+    }
+
+    pub fn read_model(&self, model_id: &str) -> Result<ModelDescriptor> {
+        read_descriptor(self.resolve_model_path(model_id)?.join(MODEL_DESCRIPTOR_FILE))
+    }
+
+    pub fn remove_model(&self, model_id: &str) -> Result<()> {
+        let root = self.resolve_model_path(model_id)?;
+        if root == self.models_dir || !root.starts_with(&self.models_dir) {
+            return Err(MeaisError::InvalidDescriptor(
+                "refusing to remove a directory outside the model store".into(),
+            ));
+        }
+        fs::remove_dir_all(&root)
+            .map_err(|error| MeaisError::io(format!("removing {}", root.display()), error))?;
+        self.remove_from_views(model_id)?;
+        Ok(())
+    }
+
+    pub fn create_view(
+        &self,
+        view_id: &str,
+        name: impl Into<String>,
+        model_ids: Vec<String>,
+    ) -> Result<PathBuf> {
+        validate_model_id(view_id)?;
+        let view = ModelFolderView::new(name, model_ids)?;
+        let directory = self.models_dir.join(view_id);
+        fs::create_dir_all(&directory).map_err(|error| {
+            MeaisError::io(format!("creating {}", directory.display()), error)
+        })?;
+        write_json(&directory.join(VIEW_FILE), &view)?;
+        Ok(directory)
+    }
+
+    pub fn list_views(&self) -> Result<Vec<(PathBuf, ModelFolderView)>> {
+        if !self.models_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut views = Vec::new();
+        for entry in WalkDir::new(&self.models_dir).follow_links(false) {
+            let entry = entry?;
+            if !entry.file_type().is_file() || entry.file_name() != VIEW_FILE {
+                continue;
+            }
+            let view: ModelFolderView = read_json(entry.path())?;
+            view.validate()?;
+            views.push((
+                entry
+                    .path()
+                    .parent()
+                    .expect("a view path always has a parent")
+                    .to_path_buf(),
+                view,
+            ));
+        }
+        views.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(views)
+    }
+
+    pub fn add_to_view(&self, view_id: &str, model_id: &str) -> Result<()> {
+        validate_model_id(view_id)?;
+        validate_model_id(model_id)?;
+        self.resolve_model_path(model_id)?;
+        let marker = self.models_dir.join(view_id).join(VIEW_FILE);
+        let mut view: ModelFolderView = read_json(&marker)?;
+        view.validate()?;
+        if !view.model_ids.iter().any(|item| item == model_id) {
+            view.model_ids.push(model_id.into());
+            view.model_ids.sort();
+        }
+        write_json(&marker, &view)
+    }
+
+    pub fn remove_from_view(&self, view_id: &str, model_id: &str) -> Result<()> {
+        validate_model_id(view_id)?;
+        validate_model_id(model_id)?;
+        let marker = self.models_dir.join(view_id).join(VIEW_FILE);
+        let mut view: ModelFolderView = read_json(&marker)?;
+        view.model_ids.retain(|item| item != model_id);
+        write_json(&marker, &view)
+    }
+
+    fn views_for_path(&self, model_root: &Path) -> Result<Vec<ModelFolderView>> {
+        let mut views = Vec::new();
+        for (directory, view) in self.list_views()? {
+            if model_root.starts_with(directory) {
+                views.push(view);
+            } else if view.model_ids.iter().any(|id| {
+                self.models_dir.join(id) == model_root
+            }) {
+                views.push(view);
+            }
+        }
+        Ok(views)
+    }
+
+    fn remove_from_views(&self, model_id: &str) -> Result<()> {
+        for (_, mut view) in self.list_views()? {
+            let original_len = view.model_ids.len();
+            view.model_ids.retain(|item| item != model_id);
+            if view.model_ids.len() != original_len {
+                let marker = self.find_view_marker(&view)?;
+                if let Some(marker) = marker {
+                    write_json(&marker, &view)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_view_marker(&self, target: &ModelFolderView) -> Result<Option<PathBuf>> {
+        for (directory, view) in self.list_views()? {
+            if view.name == target.name && directory.starts_with(&self.models_dir) {
+                return Ok(Some(directory.join(VIEW_FILE)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn read_descriptor(path: impl AsRef<Path>) -> Result<ModelDescriptor> {
+    let descriptor: ModelDescriptor = read_json(path)?;
+    descriptor.validate()?;
+    Ok(descriptor)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: impl AsRef<Path>) -> Result<T> {
+    let path = path.as_ref();
+    let bytes = fs::read(path)
+        .map_err(|error| MeaisError::io(format!("reading {}", path.display()), error))?;
+    serde_json::from_slice(&bytes).map_err(MeaisError::from)
+}
+
+fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()> {
+    let path = path.as_ref();
+    let bytes = serde_json::to_vec_pretty(value)?;
+    fs::write(path, bytes)
+        .map_err(|error| MeaisError::io(format!("writing {}", path.display()), error))
+}
