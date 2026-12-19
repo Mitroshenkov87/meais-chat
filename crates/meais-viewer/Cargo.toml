@@ -1,0 +1,26 @@
+[package]
+name = "meais-viewer"
+description = "ViewCraft fast image viewing, batch conversion, and restoration worker bridges for MEAIS Chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+image.workspace = true
+meais-chat-engine.workspace = true
+meais-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -6,6 +6,7 @@ members = [
     "crates/meais-books",
     "crates/meais-images",
     "crates/meais-dubbing",
+    "crates/meais-viewer",
 ]
 
 [workspace.package]
@@ -54,3 +55,4 @@ meais-chat-engine = { path = "crates/meais-chat-engine" }
 meais-books = { path = "crates/meais-books" }
 meais-images = { path = "crates/meais-images" }
 meais-dubbing = { path = "crates/meais-dubbing" }
+meais-viewer = { path = "crates/meais-viewer" }
