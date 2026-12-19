@@ -182,7 +182,7 @@ impl ChatStore {
                 ))
             }
         };
-        let mut sessions = Vec::new();
+        let mut sessions: Vec<SessionMetadata> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| {
                 ChatEngineError::io(format!("listing {}", self.root.display()), error)

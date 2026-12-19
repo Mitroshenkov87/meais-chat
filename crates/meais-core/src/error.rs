@@ -60,6 +60,7 @@ pub enum MeaisError {
     #[error("path resolution failed: {0}")]
     PathResolution(String),
     #[error("provenance error: {0}")]
+    Provenance(String),
 }
 
 impl MeaisError {

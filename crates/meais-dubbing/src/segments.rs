@@ -341,7 +341,7 @@ impl AlignedSegment {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReferenceClipSelector {
     pub min_clip_ms: u64,

@@ -138,7 +138,7 @@ impl Default for CancellationToken {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct LocalChatClient {
     http: reqwest::Client,
     base_url: String,
@@ -225,7 +225,7 @@ impl LocalChatClient {
     }
 
     fn request<'a>(
-        &self,
+        &'a self,
         messages: &'a [ChatRequestMessage],
         sampling: &'a SamplingParams,
         stream: bool,

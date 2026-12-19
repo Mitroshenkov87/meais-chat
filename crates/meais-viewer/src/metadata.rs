@@ -573,7 +573,7 @@ fn parse_svg_length(value: &str) -> Option<u32> {
 
 fn icc_description(profile: &[u8]) -> Option<String> {
     let count = read_u32_be(profile, 128)? as usize;
-    let table = 132;
+    let table = 132usize;
     for index in 0..count {
         let entry = table.checked_add(index.checked_mul(12)?)?;
         if profile.get(entry..entry + 4)? != b"desc" {
