@@ -1,0 +1,37 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo lockfile (uncomment if keeping binaries unpinned during early dev)
+# Cargo.lock
+
+# Python workers
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local runtime & model caches
+.meais-cache/
+models/
+*.gguf
+*.safetensors
+*.ckpt
+*.onnx
+*.bin

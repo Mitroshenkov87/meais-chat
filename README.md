@@ -1,0 +1,28 @@
+# MEAIS Chat
+
+**MEAIS** (*making everything ai soft*) **Chat** is a unified, local-first AI desktop combine built in Rust.
+
+> **Status — Active Early Code Migration:** This repository is currently in active early Rust architecture and code construction. There are **no prebuilt binaries, builds, or installers yet**. Modules are being assembled across the workspace before entering the build, testing, and parity verification phase.
+
+## What MEAIS Chat Combines
+
+MEAIS Chat merges five integrated workflows into one desktop application, one shared model store, one cross-process GPU lock, and one unified settings surface:
+
+1. **Chat** — Built-in local LLM chat layer powered by a local `llama-server` sidecar running the uncensored (abliterated) Gemma 4 12B Q4_K_M model from the MEAIS model store, with cross-tab command hooks into every creative workspace.
+2. **Books** *(BookCraft)* — Audiobook production (EPUB/FB2/TXT/DOCX ingestion, Russian stress & speaker-marking hooks, voice cloning & Qwen3-TTS narration, chapter assembly) and Plotweaver (project bible, outline & chapter drafting, continuity tracking, Markdown/EPUB/DOCX export).
+3. **Images** *(ForgeCraft)* — Canvas (text-to-image, img2img, inpaint, region refine, WebP output with embedded provenance) and Model Forge (dataset management, captioning, LoRA training, signed LoRA records, person-likeness presets).
+4. **Dubbing** *(Movie Dubber)* — Full local video dubbing pipeline (media probe, audio extraction, stem separation, ASR + diarization, local Gemma 4 12B translation, voice-cloned TTS, time-stretching alignment, MKV muxing).
+5. **Viewer** *(ViewCraft)* — Native Rust ImageGlass-style media viewer (fast directory/filmstrip index, zoom/pan/rotation, color-profile/EXIF/provenance inspection, batch WebP/PNG/JPEG/AVIF conversion) with integrated Enlarge (AI upscaling) and Clarity (AI video restoration) worker hooks.
+
+## Architecture Overview
+
+- **Rust-first workspace** with integrated `crates/meais-core` (directly absorbing `meais-common` internals: paths, MDL model store & Ed25519 verification, cross-process GPU lock, hardware probing & VRAM budgeting, JSON-lines worker protocol v1, provenance metadata, license gate, and toolkit-agnostic theme tokens).
+- **Isolated Python workers** supervised behind the shared GPU lock over a strict JSON-lines protocol (`schemas/worker-protocol-v1.schema.json`).
+- **Desktop shell** built with `eframe` / `egui` (`crates/meais-app`) plus a unified `clap` CLI (`crates/meais-cli`) with `--json` output mode.
+- **100% local & permissive**: Apache-2.0 licensed, permissive dependencies only, zero cloud telemetry, and zero third-party cloud LLM SDKs.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the workspace crate map and protocol contracts, and [`ATTRIBUTION.md`](ATTRIBUTION.md) for architectural credits and license hygiene.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
