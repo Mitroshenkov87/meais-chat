@@ -228,7 +228,7 @@ fn render_content(ui: &mut egui::Ui, content: &str) {
         if let Some(end) = after.find("```") {
             let block = &after[..end];
             let code = block.split_once('\n').map(|(_, code)| code).unwrap_or(block);
-            egui::Frame::new().fill(Color32::from_rgb(9, 17, 34)).inner_margin(10.0).show(ui, |ui| {
+            egui::Frame::none().fill(Color32::from_rgb(9, 17, 34)).inner_margin(10.0).show(ui, |ui| {
                 ui.add(TextEdit::multiline(&mut code.to_owned()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false));
             });
             rest = &after[end + 3..];

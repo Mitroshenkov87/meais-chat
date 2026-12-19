@@ -4,7 +4,7 @@ use meais_books::plotweaver::continuity::ContinuitySeverity;
 use meais_books::plotweaver::export::ManuscriptFormat;
 
 use crate::state::{BooksMode, BooksViewState};
-use crate::theme::{card_frame, gold_badge, section_header, ERROR, GOLD, SUCCESS, TEXT_SECONDARY, WARNING};
+use crate::theme::{card_frame, gold_badge, section_header, ERROR, SUCCESS, TEXT_SECONDARY, WARNING};
 use crate::views::{format_duration, notice};
 
 pub fn show(ui: &mut egui::Ui, state: &mut BooksViewState) {
@@ -66,12 +66,15 @@ fn audiobook(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<
             gold_badge(ui, &book.metadata.title);
             ui.label(format!("{} chapters · {} · {}", book.chapters.len(), book.metadata.language, book.metadata.authors.join(", ")));
         });
+        let normalized_preview = state.normalized_preview();
+        let queued_jobs = state.narration_queue.len();
+        let selected_chapter = &mut state.selected_chapter;
         ui.columns(2, |columns| {
             ScrollArea::vertical().show(&mut columns[0], |ui| {
                 section_header(ui, "Chapters", None);
                 for (index, chapter) in book.chapters.iter().enumerate() {
-                    if ui.selectable_label(state.selected_chapter == index, format!("{:02}. {}", index + 1, chapter.title)).clicked() {
-                        state.selected_chapter = index;
+                    if ui.selectable_label(*selected_chapter == index, format!("{:02}. {}", index + 1, chapter.title)).clicked() {
+                        *selected_chapter = index;
                     }
                     ui.label(RichText::new(format!("{} paragraphs · {:?}", chapter.paragraphs.len(), chapter.narration)).small().color(TEXT_SECONDARY));
                 }
@@ -79,13 +82,13 @@ fn audiobook(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<
             card_frame().show(&mut columns[1], |ui| {
                 section_header(ui, "Segment preview", Some("Normalization and stress are applied before synthesis"));
                 ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                    ui.label(state.normalized_preview());
+                    ui.label(normalized_preview);
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Queue chapter narration").clicked() {
                         *action = Some(Action::Queue);
                     }
-                    ui.label(format!("{} queued jobs", state.narration_queue.len()));
+                    ui.label(format!("{queued_jobs} queued jobs"));
                 });
             });
         });

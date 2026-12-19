@@ -28,37 +28,37 @@ pub fn apply_orb_core_theme(ctx: &Context) {
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(76, 201, 255, 62);
     visuals.selection.stroke = Stroke::new(1.0, CYAN);
     visuals.window_stroke = Stroke::new(1.0, BORDER);
-    visuals.window_rounding = Rounding::same(12);
+    visuals.window_rounding = Rounding::same(12.0);
 
     visuals.widgets.noninteractive.bg_fill = PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = PANEL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.rounding = Rounding::same(8);
+    visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
 
     visuals.widgets.inactive.bg_fill = PANEL;
     visuals.widgets.inactive.weak_bg_fill = PANEL;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.rounding = Rounding::same(8);
+    visuals.widgets.inactive.rounding = Rounding::same(8.0);
 
     visuals.widgets.hovered.bg_fill = ELEVATED;
     visuals.widgets.hovered.weak_bg_fill = ELEVATED;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, CYAN);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, TEXT_PRIMARY);
-    visuals.widgets.hovered.rounding = Rounding::same(8);
+    visuals.widgets.hovered.rounding = Rounding::same(8.0);
 
     visuals.widgets.active.bg_fill = ELEVATED;
     visuals.widgets.active.weak_bg_fill = ELEVATED;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, GOLD);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
-    visuals.widgets.active.rounding = Rounding::same(8);
+    visuals.widgets.active.rounding = Rounding::same(8.0);
 
     visuals.widgets.open.bg_fill = ELEVATED;
     visuals.widgets.open.weak_bg_fill = ELEVATED;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0, CYAN);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.open.rounding = Rounding::same(8);
+    visuals.widgets.open.rounding = Rounding::same(8.0);
 
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
@@ -67,8 +67,8 @@ pub fn apply_orb_core_theme(ctx: &Context) {
     style.spacing.indent = 20.0;
     style.spacing.scroll.bar_width = 9.0;
     style.spacing.scroll.handle_min_length = 28.0;
-    style.spacing.menu_margin = Margin::same(8);
-    style.spacing.window_margin = Margin::same(16);
+    style.spacing.menu_margin = Margin::same(8.0);
+    style.spacing.window_margin = Margin::same(16.0);
     style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
     style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
     style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
@@ -107,11 +107,11 @@ fn rgba(color: Color32) -> ColorRgba {
 }
 
 pub fn card_frame() -> Frame {
-    Frame::new()
+    Frame::none()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
-        .rounding(Rounding::same(10))
-        .inner_margin(Margin::same(14))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(14.0))
 }
 
 pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
@@ -132,11 +132,11 @@ pub fn cyan_pill(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
 }
 
 fn badge(ui: &mut Ui, text: String, color: Color32) -> egui::Response {
-    Frame::new()
+    Frame::none()
         .fill(color.gamma_multiply(0.12))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.65)))
-        .rounding(Rounding::same(10))
-        .inner_margin(Margin::symmetric(8, 3))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(8.0, 3.0))
         .show(ui, |ui| ui.label(RichText::new(text).size(11.0).strong().color(color)))
         .inner
 }

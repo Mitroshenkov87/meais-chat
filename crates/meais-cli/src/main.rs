@@ -24,19 +24,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    #[command(flatten)]
     Chat(commands::chat::ChatArgs),
-    #[command(flatten)]
     Books(commands::books::BooksArgs),
-    #[command(flatten)]
     Images(commands::images::ImagesArgs),
-    #[command(flatten)]
     Dubbing(commands::dubbing::DubbingArgs),
-    #[command(flatten)]
     Viewer(commands::viewer::ViewerArgs),
-    #[command(flatten)]
     Models(commands::models::ModelsArgs),
-    #[command(flatten)]
     Doctor(commands::doctor::DoctorArgs),
 }
 

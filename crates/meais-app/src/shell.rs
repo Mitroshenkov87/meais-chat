@@ -81,7 +81,7 @@ impl MeaisApp {
         egui::SidePanel::left("orb-navigation")
             .resizable(false)
             .exact_width(210.0)
-            .frame(egui::Frame::new().fill(CANVAS).inner_margin(12.0))
+            .frame(egui::Frame::none().fill(CANVAS).inner_margin(12.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
@@ -156,7 +156,7 @@ impl MeaisApp {
     fn context_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("orb-context")
             .exact_height(54.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(16, 8)))
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(16.0, 8.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -180,7 +180,7 @@ impl MeaisApp {
 
     fn central(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(CANVAS).inner_margin(16.0))
+            .frame(egui::Frame::none().fill(CANVAS).inner_margin(16.0))
             .show(ctx, |ui| match self.state.active_tab {
                 StudioTab::Chat => {
                     let commands = views::chat::show(ui, &mut self.state.chat, &self.state.chat_store);

@@ -38,7 +38,7 @@ use meais_dubbing::{
 };
 use meais_images::canvas::{CanvasJobSpec, DEFAULT_BASE_MODEL_ID};
 use meais_images::forge::{
-    scan_dataset, CaptionQueue, DatasetManifest, DatasetMode, LoraRecord, LoraTrainingConfig,
+    scan_dataset, CaptionQueue, DatasetManifest, LoraRecord, LoraTrainingConfig,
     QualityGateConfig,
 };
 use meais_images::policy::{AdultContext, FailClosedAgeEstimator};
