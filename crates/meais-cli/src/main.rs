@@ -1,0 +1,87 @@
+#![forbid(unsafe_code)]
+
+mod commands;
+mod output;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use meais_core::MeaisPaths;
+
+#[derive(Debug, Parser)]
+#[command(name = "meais", version, about = "MEAIS Chat local studio and service CLI")]
+struct Cli {
+    #[arg(long, global = true, help = "Emit structured JSON")]
+    pub json: bool,
+
+    #[arg(long, global = true, value_name = "PATH", help = "Override the MEAIS data directory")]
+    pub data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    #[command(flatten)]
+    Chat(commands::chat::ChatArgs),
+    #[command(flatten)]
+    Books(commands::books::BooksArgs),
+    #[command(flatten)]
+    Images(commands::images::ImagesArgs),
+    #[command(flatten)]
+    Dubbing(commands::dubbing::DubbingArgs),
+    #[command(flatten)]
+    Viewer(commands::viewer::ViewerArgs),
+    #[command(flatten)]
+    Models(commands::models::ModelsArgs),
+    #[command(flatten)]
+    Doctor(commands::doctor::DoctorArgs),
+}
+
+impl Command {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Chat(_) => "chat",
+            Self::Books(_) => "books",
+            Self::Images(_) => "images",
+            Self::Dubbing(_) => "dubbing",
+            Self::Viewer(_) => "viewer",
+            Self::Models(_) => "models",
+            Self::Doctor(_) => "doctor",
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let json = cli.json;
+    let command = cli.command.name();
+    if let Err(error) = run(cli).await {
+        output::emit_error(json, command, &error);
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let paths = resolve_paths(cli.data_dir.as_ref())?;
+    match cli.command {
+        Command::Chat(args) => commands::chat::run(args, &paths, cli.json).await,
+        Command::Books(args) => commands::books::run(args, &paths, cli.json).await,
+        Command::Images(args) => commands::images::run(args, &paths, cli.json).await,
+        Command::Dubbing(args) => commands::dubbing::run(args, &paths, cli.json).await,
+        Command::Viewer(args) => commands::viewer::run(args, &paths, cli.json).await,
+        Command::Models(args) => commands::models::run(args, &paths, cli.json).await,
+        Command::Doctor(args) => commands::doctor::run(args, &paths, cli.json).await,
+    }
+}
+
+fn resolve_paths(data_dir: Option<&PathBuf>) -> Result<MeaisPaths> {
+    match data_dir {
+        Some(path) if path.as_os_str().is_empty() => anyhow::bail!("--data-dir must not be empty"),
+        Some(path) => Ok(MeaisPaths::from_home(path)),
+        None => MeaisPaths::resolve().context("resolving MEAIS paths"),
+    }
+}

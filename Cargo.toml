@@ -7,6 +7,8 @@ members = [
     "crates/meais-images",
     "crates/meais-dubbing",
     "crates/meais-viewer",
+    "crates/meais-app",
+    "crates/meais-cli",
 ]
 
 [workspace.package]

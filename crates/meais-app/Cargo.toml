@@ -1,0 +1,36 @@
+[package]
+name = "meais-app"
+description = "Unified Orb Core desktop shell for MEAIS Chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "meais_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "meais-app"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+image.workspace = true
+meais-books.workspace = true
+meais-chat-engine.workspace = true
+meais-core.workspace = true
+meais-dubbing.workspace = true
+meais-images.workspace = true
+meais-viewer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

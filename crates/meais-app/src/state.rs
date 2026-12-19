@@ -1,0 +1,1550 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use meais_books::audiobook::assembly::{AssemblyPlan, AssemblyPlanner, AssemblySpec};
+use meais_books::audiobook::ingest::ingest_book;
+use meais_books::audiobook::model::{BookProject, ExportFormat};
+use meais_books::audiobook::playback::{PlaybackState, PlaybackStatus};
+use meais_books::audiobook::russian::{normalize_explicit_stress, StressDictionary};
+use meais_books::audiobook::tts_worker::NarrationQueue;
+use meais_books::audiobook::voices::{VoiceProfile, VoiceRegistry};
+use meais_books::plotweaver::bible::{
+    CharacterSheet, PlotProject, TimelineEvent, WorldEntry,
+};
+use meais_books::plotweaver::continuity::{ContinuityChecker, ContinuityReport};
+use meais_books::plotweaver::export::{
+    ManuscriptExporter, ManuscriptFormat, ManuscriptProvenance,
+};
+use meais_books::plotweaver::workflow::{ChapterDraft, OutlineNode};
+use meais_chat_engine::{
+    CancellationToken, ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter, CrossTabCommand,
+    CrossTabDispatch, CrossTabDispatcher, SamplingParams, SamplingPreset, SidecarConfig,
+    SidecarStatus, StoredMessage, StoredSession, DEFAULT_MODEL_ID,
+};
+use meais_core::gpu_lock::{GpuLock, GpuLockQueueState};
+use meais_core::hardware::HardwareProfile;
+use meais_core::license_gate::LicenseGate;
+use meais_core::mdl::{InstalledModel, ModelCatalog, ModelStore};
+use meais_core::MeaisPaths;
+use meais_dubbing::media::{ffprobe_command, parse_ffprobe_json, CommandSpec, MediaProbeResult};
+use meais_dubbing::segments::{
+    DiarizedTranscript, SpeakerId, TranscriptSegment,
+};
+use meais_dubbing::{
+    DubbingJobConfig, DubbingJobState, DubbingPipeline, LanguageCode, PipelineStage,
+    DEFAULT_CHECKPOINT_FILE, PIPELINE_STAGES,
+};
+use meais_images::canvas::{CanvasJobSpec, DEFAULT_BASE_MODEL_ID};
+use meais_images::forge::{
+    scan_dataset, CaptionQueue, DatasetManifest, DatasetMode, LoraRecord, LoraTrainingConfig,
+    QualityGateConfig,
+};
+use meais_images::policy::{AdultContext, FailClosedAgeEstimator};
+use meais_viewer::browser::{FolderEntry, FolderIndex, FolderScanOptions, SortDirection, SortOrder};
+use meais_viewer::formats::MediaFormat;
+use meais_viewer::handoff::{ViewerHandoffDispatcher, ViewerHandoffEnvelope};
+use meais_viewer::metadata::{Histogram, ImageMetadata, ProvenanceBadge};
+use meais_viewer::{
+    inspect_metadata, read_provenance_badge, BatchConvertConfig, BatchConvertPlan, BatchConverter,
+    ClarityMediaKind, ClarityRequest, EnlargeOutputFormat, EnlargeRequest, EnlargeScale,
+    ViewportState,
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StudioTab {
+    Chat,
+    Books,
+    Images,
+    Dubbing,
+    Viewer,
+}
+
+impl StudioTab {
+    pub const ALL: [Self; 5] = [
+        Self::Chat,
+        Self::Books,
+        Self::Images,
+        Self::Dubbing,
+        Self::Viewer,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Books => "Books",
+            Self::Images => "Images & Forge",
+            Self::Dubbing => "Dubbing",
+            Self::Viewer => "Viewer",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Chat => "Atomic Chat · local conversations",
+            Self::Books => "BookCraft · narration and drafting",
+            Self::Images => "ForgeCraft · canvas and LoRA training",
+            Self::Dubbing => "Movie Dubber · resumable local pipelines",
+            Self::Viewer => "ViewCraft · inspection and restoration",
+        }
+    }
+
+    pub fn shortcut_index(self) -> usize {
+        match self {
+            Self::Chat => 1,
+            Self::Books => 2,
+            Self::Images => 3,
+            Self::Dubbing => 4,
+            Self::Viewer => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    Models,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+pub struct HardwareSnapshot {
+    pub profile: Option<HardwareProfile>,
+    pub error: Option<String>,
+}
+
+impl HardwareSnapshot {
+    pub fn probe() -> Self {
+        match HardwareProfile::probe() {
+            Ok(profile) => Self {
+                profile: Some(profile),
+                error: None,
+            },
+            Err(error) => Self {
+                profile: None,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let Some(profile) = &self.profile else {
+            return "Hardware unavailable".into();
+        };
+        let gpu = profile
+            .gpus
+            .first()
+            .map(|gpu| gpu.name.as_str())
+            .unwrap_or("CPU");
+        format!(
+            "{gpu} · {:.1} GiB RAM free",
+            profile.ram.available_mb as f64 / 1024.0
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuLockSnapshot {
+    pub state: Option<GpuLockQueueState>,
+    pub error: Option<String>,
+    pub inspected_at: DateTime<Utc>,
+}
+
+impl GpuLockSnapshot {
+    pub fn read(paths: &MeaisPaths) -> Self {
+        let (state, error) = match GpuLock::from_paths(paths).state() {
+            Ok(state) => (state, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Self {
+            state,
+            error,
+            inspected_at: Utc::now(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        if self.error.is_some() {
+            return "GPU lock unreadable".into();
+        }
+        self.state
+            .as_ref()
+            .map(|state| {
+                format!(
+                    "{} · {} · {} MiB",
+                    state.holder.tab, state.holder.model_id, state.holder.vram_mb
+                )
+            })
+            .unwrap_or_else(|| "GPU lock free".into())
+    }
+}
+
+#[derive(Debug)]
+pub struct Toast {
+    pub text: String,
+    pub is_error: bool,
+    pub created_at: Instant,
+}
+
+#[derive(Default)]
+pub struct CrossTabQueue {
+    pub dispatcher: CrossTabDispatcher,
+    pub viewer_dispatcher: ViewerHandoffDispatcher,
+    pub dispatched: VecDeque<CrossTabDispatch>,
+    pub viewer_dispatched: VecDeque<ViewerHandoffEnvelope>,
+}
+
+impl CrossTabQueue {
+    pub fn dispatch(&mut self, command: CrossTabCommand) -> Result<(), String> {
+        let dispatch = self.dispatcher.dispatch(command).map_err(|error| error.to_string())?;
+        self.dispatched.push_back(dispatch);
+        Ok(())
+    }
+
+    pub fn remember_viewer(&mut self, envelope: ViewerHandoffEnvelope) {
+        self.viewer_dispatched.push_back(envelope);
+    }
+}
+
+pub struct AppState {
+    pub paths: MeaisPaths,
+    pub active_tab: StudioTab,
+    pub overlay: Option<Overlay>,
+    pub hardware: HardwareSnapshot,
+    pub gpu_lock: GpuLockSnapshot,
+    pub cross_tab: CrossTabQueue,
+    pub chat_store: ChatStore,
+    pub chat: ChatViewState,
+    pub books: BooksViewState,
+    pub images: ImagesViewState,
+    pub dubbing: DubbingViewState,
+    pub viewer: ViewerViewState,
+    pub models: ModelsViewState,
+    pub settings: SettingsViewState,
+    pub toasts: Vec<Toast>,
+}
+
+impl AppState {
+    pub fn new(paths: MeaisPaths) -> Self {
+        let chat_store = ChatStore::new(&paths);
+        let chat = ChatViewState::new(&chat_store);
+        let books = BooksViewState::new(&paths);
+        let models = ModelsViewState::new(&paths);
+        let hardware = HardwareSnapshot::probe();
+        let gpu_lock = GpuLockSnapshot::read(&paths);
+        Self {
+            paths,
+            active_tab: StudioTab::Chat,
+            overlay: None,
+            hardware,
+            gpu_lock,
+            cross_tab: CrossTabQueue::default(),
+            chat_store,
+            chat,
+            books,
+            images: ImagesViewState::default(),
+            dubbing: DubbingViewState::default(),
+            viewer: ViewerViewState::default(),
+            models,
+            settings: SettingsViewState::default(),
+            toasts: Vec::new(),
+        }
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            is_error: false,
+            created_at: Instant::now(),
+        });
+    }
+
+    pub fn error_toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            is_error: true,
+            created_at: Instant::now(),
+        });
+    }
+
+    pub fn refresh_runtime_status(&mut self) {
+        self.hardware = HardwareSnapshot::probe();
+        self.gpu_lock = GpuLockSnapshot::read(&self.paths);
+    }
+
+    pub fn dispatch(&mut self, command: CrossTabCommand) {
+        match self.cross_tab.dispatch(command) {
+            Ok(()) => self.toast("Cross-tab action queued"),
+            Err(error) => self.error_toast(error),
+        }
+    }
+
+    pub fn poll_cross_tab(&mut self) {
+        while let Some(dispatch) = self.cross_tab.dispatcher.try_next() {
+            self.apply_dispatch(dispatch);
+        }
+        while let Some(envelope) = self.cross_tab.viewer_dispatcher.try_next() {
+            self.apply_viewer_handoff(envelope);
+        }
+    }
+
+    fn apply_dispatch(&mut self, dispatch: CrossTabDispatch) {
+        let target_title = dispatch.target_title();
+        match dispatch.command {
+            CrossTabCommand::SendToPlotweaverOutline { text } => {
+                self.books.mode = BooksMode::Plotweaver;
+                self.books.append_outline(&text);
+                self.active_tab = StudioTab::Books;
+            }
+            CrossTabCommand::SendToAudiobookText { text } => {
+                self.books.mode = BooksMode::Audiobook;
+                self.books.incoming_text = text;
+                self.active_tab = StudioTab::Books;
+            }
+            CrossTabCommand::SendToCanvasPrompt {
+                prompt,
+                reference_asset,
+            } => {
+                self.images.mode = ImagesMode::Canvas;
+                self.images.job.prompt = prompt;
+                self.images.job.source_image = reference_asset;
+                self.active_tab = StudioTab::Images;
+            }
+            CrossTabCommand::SendToForgeCaption { caption, asset_path } => {
+                self.images.mode = ImagesMode::Forge;
+                self.images.incoming_caption = Some((caption, asset_path));
+                self.active_tab = StudioTab::Images;
+            }
+            CrossTabCommand::SendToDubbingTranslate {
+                text,
+                source_language,
+                target_language,
+            } => {
+                self.dubbing.source_language = source_language.unwrap_or_default();
+                self.dubbing.target_language = target_language;
+                self.dubbing.apply_incoming_translation(&text);
+                self.active_tab = StudioTab::Dubbing;
+            }
+            CrossTabCommand::OpenInViewer { asset_path } => {
+                self.viewer.open_asset(&asset_path);
+                self.active_tab = StudioTab::Viewer;
+            }
+        }
+        self.toast(format!("Received {target_title} handoff"));
+    }
+
+    fn apply_viewer_handoff(&mut self, envelope: ViewerHandoffEnvelope) {
+        let handoff = envelope.handoff;
+        match envelope.target {
+            meais_viewer::ViewerHandoffTarget::Chat => {
+                self.chat.composer = handoff.message.unwrap_or_default();
+                if !self.chat.composer.is_empty() {
+                    self.chat.composer.push('\n');
+                }
+                self.chat
+                    .composer
+                    .push_str(&format!("Asset: {}", handoff.asset_path.display()));
+                self.active_tab = StudioTab::Chat;
+            }
+            meais_viewer::ViewerHandoffTarget::CanvasImages => {
+                self.images.mode = ImagesMode::Canvas;
+                self.images.job.prompt = handoff.message.unwrap_or_default();
+                self.images.job.source_image = Some(handoff.asset_path);
+                self.active_tab = StudioTab::Images;
+            }
+            meais_viewer::ViewerHandoffTarget::Dubbing => {
+                self.dubbing.input_path = handoff.asset_path.to_string_lossy().into_owned();
+                self.active_tab = StudioTab::Dubbing;
+            }
+        }
+        self.toast("ViewCraft handoff received");
+    }
+}
+
+trait DispatchTargetTitle {
+    fn target_title(&self) -> &'static str;
+}
+
+impl DispatchTargetTitle for CrossTabDispatch {
+    fn target_title(&self) -> &'static str {
+        match self.target {
+            meais_chat_engine::CrossTabTarget::Books => "BookCraft",
+            meais_chat_engine::CrossTabTarget::Images => "ForgeCraft",
+            meais_chat_engine::CrossTabTarget::Dubbing => "Movie Dubber",
+            meais_chat_engine::CrossTabTarget::Viewer => "ViewCraft",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatSendRequest {
+    pub session_id: String,
+    pub user_message_id: String,
+    pub model_id: String,
+    pub messages: Vec<ChatRequestMessage>,
+    pub sampling: SamplingParams,
+    pub preset: SamplingPreset,
+    pub cancellation: CancellationToken,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ChatControl {
+    StartSidecar,
+    StopSidecar,
+}
+
+pub struct ChatViewState {
+    pub sessions: Vec<meais_chat_engine::SessionMetadata>,
+    pub selected_session: Option<String>,
+    pub session: Option<StoredSession>,
+    pub composer: String,
+    pub viewer_asset_path: String,
+    pub new_title: String,
+    pub rename_title: String,
+    pub sampling_preset: SamplingPreset,
+    pub sidecar_config: SidecarConfig,
+    pub sidecar_status: SidecarStatus,
+    pub sidecar_error: Option<String>,
+    pub generating: bool,
+    pub cancellation: Option<CancellationToken>,
+    pub pending_send: Option<ChatSendRequest>,
+    pub pending_control: Option<ChatControl>,
+    pub notice: Option<String>,
+}
+
+impl ChatViewState {
+    pub fn new(store: &ChatStore) -> Self {
+        let sessions = store.list_sessions().unwrap_or_default();
+        let selected_session = sessions.first().map(|session| session.id.clone());
+        let session = selected_session
+            .as_deref()
+            .and_then(|id| store.load_session(id).ok());
+        Self {
+            sessions,
+            selected_session,
+            session,
+            composer: String::new(),
+            viewer_asset_path: String::new(),
+            new_title: String::new(),
+            rename_title: String::new(),
+            sampling_preset: SamplingPreset::Balanced,
+            sidecar_config: SidecarConfig::default(),
+            sidecar_status: SidecarStatus::Stopped,
+            sidecar_error: None,
+            generating: false,
+            cancellation: None,
+            pending_send: None,
+            pending_control: None,
+            notice: None,
+        }
+    }
+
+    pub fn refresh(&mut self, store: &ChatStore) {
+        match store.list_sessions() {
+            Ok(sessions) => self.sessions = sessions,
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn select(&mut self, store: &ChatStore, session_id: &str) {
+        match store.load_session(session_id) {
+            Ok(session) => {
+                self.rename_title = session.metadata.title.clone();
+                self.selected_session = Some(session_id.into());
+                self.session = Some(session);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn create(&mut self, store: &ChatStore) {
+        let title = if self.new_title.trim().is_empty() {
+            "New chat"
+        } else {
+            self.new_title.trim()
+        };
+        match store.create_session(title, DEFAULT_MODEL_ID, None) {
+            Ok(metadata) => {
+                self.new_title.clear();
+                self.refresh(store);
+                self.select(store, &metadata.id);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn rename(&mut self, store: &ChatStore) {
+        let Some(session_id) = self.selected_session.clone() else {
+            return;
+        };
+        match store.rename_session(&session_id, self.rename_title.clone()) {
+            Ok(_) => {
+                self.refresh(store);
+                self.select(store, &session_id);
+                self.notice = Some("Conversation renamed".into());
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn delete(&mut self, store: &ChatStore) {
+        let Some(session_id) = self.selected_session.clone() else {
+            return;
+        };
+        match store.delete_session(&session_id) {
+            Ok(()) => {
+                self.session = None;
+                self.selected_session = None;
+                self.refresh(store);
+                if let Some(first) = self.sessions.first().map(|session| session.id.clone()) {
+                    self.select(store, &first);
+                }
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn active_messages(&self) -> Vec<StoredMessage> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.active_path().ok())
+            .map(|path| path.into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn branch_options(&self) -> Vec<(String, String)> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        let Some(leaf_id) = session.metadata.active_leaf_id.as_deref() else {
+            return Vec::new();
+        };
+        let parent_id = session.message(leaf_id).and_then(|message| message.parent_id.as_deref());
+        session
+            .children(parent_id)
+            .into_iter()
+            .map(|message| {
+                let preview: String = message.content.chars().take(32).collect();
+                (message.id.clone(), format!("{} · {preview}", message.role.as_str()))
+            })
+            .collect()
+    }
+
+    pub fn switch_branch(&mut self, store: &ChatStore, leaf_id: &str) {
+        let Some(session_id) = self.selected_session.clone() else {
+            return;
+        };
+        match store.switch_branch(&session_id, leaf_id) {
+            Ok(_) => self.select(store, &session_id),
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn begin_send(&mut self, store: &ChatStore) {
+        if self.generating || self.pending_send.is_some() {
+            return;
+        }
+        let content = self.composer.trim().to_owned();
+        if content.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.notice = Some("Create or select a conversation first".into());
+            return;
+        };
+        let message = StoredMessage::new(
+            ChatRole::User,
+            content,
+            session.metadata.active_leaf_id.clone(),
+        );
+        let user_message_id = message.id.clone();
+        if let Err(error) = store.append_message(&session.metadata.id, message) {
+            self.notice = Some(error.to_string());
+            return;
+        }
+        self.composer.clear();
+        self.select(store, &session.metadata.id);
+
+        let messages = self
+            .active_messages()
+            .iter()
+            .map(|message| ChatRequestMessage::new(message.role, message.content.clone()))
+            .collect::<Vec<_>>();
+        let sampling = SamplingParams::for_preset(self.sampling_preset);
+        let system_prompt = self
+            .session
+            .as_ref()
+            .and_then(|session| session.metadata.system_prompt.as_deref());
+        let budget = ContextBudgeter::new(self.sidecar_config.ctx_size).prepare(
+            system_prompt,
+            &messages,
+            sampling.max_tokens,
+        );
+        match budget {
+            Ok(prompt) => {
+                let cancellation = CancellationToken::new();
+                self.cancellation = Some(cancellation.clone());
+                self.generating = true;
+                self.pending_send = Some(ChatSendRequest {
+                    session_id: session.metadata.id,
+                    user_message_id,
+                    model_id: session.metadata.model_id,
+                    messages: prompt.messages,
+                    sampling,
+                    preset: self.sampling_preset,
+                    cancellation,
+                });
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.cancel();
+            self.notice = Some("Cancellation requested".into());
+        }
+    }
+
+    pub fn finish_response(
+        &mut self,
+        store: &ChatStore,
+        request: &ChatSendRequest,
+        result: Result<String, String>,
+    ) {
+        self.generating = false;
+        self.cancellation = None;
+        match result {
+            Ok(content) if !content.trim().is_empty() => {
+                let message = StoredMessage::new(
+                    ChatRole::Assistant,
+                    content,
+                    Some(request.user_message_id.clone()),
+                )
+                .with_generation_metadata(
+                    request.model_id.clone(),
+                    request.preset,
+                    None,
+                );
+                if let Err(error) = store.append_message(&request.session_id, message) {
+                    self.notice = Some(error.to_string());
+                }
+            }
+            Ok(_) => self.notice = Some("The local model returned an empty response".into()),
+            Err(error) => self.notice = Some(error),
+        }
+        self.select(store, &request.session_id);
+        self.refresh(store);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BooksMode {
+    Audiobook,
+    Plotweaver,
+}
+
+pub struct BooksViewState {
+    pub mode: BooksMode,
+    pub source_path: String,
+    pub book: Option<BookProject>,
+    pub selected_chapter: usize,
+    pub incoming_text: String,
+    pub voices: Vec<VoiceProfile>,
+    pub selected_voice: Option<Uuid>,
+    pub apply_russian_stress: bool,
+    pub normalize_text: bool,
+    pub narration_queue: NarrationQueue,
+    pub playback: Option<PlaybackState>,
+    pub audiobook_output: String,
+    pub audiobook_format: ExportFormat,
+    pub assembly: Option<AssemblyPlan>,
+    pub plot: Option<PlotProject>,
+    pub plot_path: String,
+    pub plot_title: String,
+    pub plot_premise: String,
+    pub plot_genre: String,
+    pub entity_name: String,
+    pub entity_role: String,
+    pub entity_description: String,
+    pub draft_title: String,
+    pub draft_content: String,
+    pub continuity: Option<ContinuityReport>,
+    pub manuscript_format: ManuscriptFormat,
+    pub manuscript_output: String,
+    pub notice: Option<String>,
+}
+
+impl BooksViewState {
+    pub fn new(paths: &MeaisPaths) -> Self {
+        let voices = VoiceRegistry::load(paths)
+            .map(|registry| registry.list().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let selected_voice = voices.first().map(|voice| voice.id);
+        Self {
+            mode: BooksMode::Audiobook,
+            source_path: String::new(),
+            book: None,
+            selected_chapter: 0,
+            incoming_text: String::new(),
+            voices,
+            selected_voice,
+            apply_russian_stress: true,
+            normalize_text: true,
+            narration_queue: NarrationQueue::new(),
+            playback: None,
+            audiobook_output: "audiobook.m4b".into(),
+            audiobook_format: ExportFormat::M4b,
+            assembly: None,
+            plot: None,
+            plot_path: String::new(),
+            plot_title: "Untitled story".into(),
+            plot_premise: String::new(),
+            plot_genre: String::new(),
+            entity_name: String::new(),
+            entity_role: "Character".into(),
+            entity_description: String::new(),
+            draft_title: String::new(),
+            draft_content: String::new(),
+            continuity: None,
+            manuscript_format: ManuscriptFormat::Markdown,
+            manuscript_output: "manuscript.md".into(),
+            notice: None,
+        }
+    }
+
+    pub fn load_book(&mut self) {
+        match ingest_book(self.source_path.trim()) {
+            Ok(book) => {
+                self.playback = PlaybackState::new(&book).ok();
+                self.book = Some(book);
+                self.selected_chapter = 0;
+                self.narration_queue = NarrationQueue::new();
+                self.assembly = None;
+                self.notice = Some("Book ingested".into());
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn selected_chapter(&self) -> Option<&meais_books::audiobook::model::Chapter> {
+        let book = self.book.as_ref()?;
+        let index = self
+            .selected_chapter
+            .min(book.chapters.len().saturating_sub(1));
+        book.chapters.get(index)
+    }
+
+    pub fn normalized_preview(&self) -> String {
+        let text = self
+            .selected_chapter()
+            .and_then(|chapter| chapter.paragraphs.first())
+            .map(|paragraph| paragraph.text.as_str())
+            .unwrap_or(&self.incoming_text);
+        let text = if self.normalize_text {
+            meais_books::audiobook::ingest::normalize_unicode(text)
+        } else {
+            text.to_owned()
+        };
+        if self.apply_russian_stress {
+            normalize_explicit_stress(&StressDictionary::russian_defaults().apply_stress(&text))
+        } else {
+            text
+        }
+    }
+
+    pub fn queue_chapter(&mut self) {
+        let Some(voice_id) = self.selected_voice else {
+            self.notice = Some("Create a voice profile before queuing narration".into());
+            return;
+        };
+        let Some(book) = &self.book else {
+            return;
+        };
+        let Some(chapter) = book.chapters.get(self.selected_chapter) else {
+            return;
+        };
+        let output = PathBuf::from(&self.audiobook_output)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("segments");
+        match self.narration_queue.enqueue_chapter(
+            chapter,
+            voice_id,
+            &book.metadata.language,
+            output,
+        ) {
+            Ok(count) => self.notice = Some(format!("Queued {count} narration segments")),
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn plan_assembly(&mut self) {
+        let Some(book) = &self.book else {
+            return;
+        };
+        let spec = AssemblySpec::from_project(
+            book,
+            self.audiobook_output.clone(),
+            self.audiobook_format,
+        );
+        match AssemblyPlanner::plan(spec) {
+            Ok(plan) => {
+                self.notice = Some(format!(
+                    "Assembly planned: {:.1} minutes",
+                    plan.total_duration_ms as f64 / 60_000.0
+                ));
+                self.assembly = Some(plan);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn toggle_playback(&mut self) {
+        if let Some(playback) = &mut self.playback {
+            if playback.status == PlaybackStatus::Playing {
+                playback.pause();
+            } else {
+                playback.play();
+            }
+        }
+    }
+
+    pub fn create_plot(&mut self) {
+        let mut plot = PlotProject::new(self.plot_title.clone(), self.plot_premise.clone());
+        plot.genre = self.plot_genre.clone();
+        self.plot = Some(plot);
+        self.continuity = None;
+        self.notice = Some("Plotweaver project created".into());
+    }
+
+    pub fn load_plot(&mut self) {
+        match PlotProject::load_from(self.plot_path.trim()) {
+            Ok(plot) => {
+                self.plot_title = plot.title.clone();
+                self.plot_premise = plot.premise.clone();
+                self.plot_genre = plot.genre.clone();
+                self.plot = Some(plot);
+                self.notice = Some("Plotweaver project loaded".into());
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn save_plot(&mut self) {
+        let Some(plot) = &mut self.plot else {
+            return;
+        };
+        let result = if self.plot_path.trim().is_empty() {
+            None
+        } else {
+            Some(plot.save_to(self.plot_path.trim()))
+        };
+        match result {
+            Some(Ok(())) => self.notice = Some("Plotweaver project saved".into()),
+            Some(Err(error)) => self.notice = Some(error.to_string()),
+            None => self.notice = Some("Choose a project JSON path before saving".into()),
+        }
+    }
+
+    pub fn append_outline(&mut self, text: &str) {
+        let plot = self.plot.get_or_insert_with(|| {
+            PlotProject::new("Handoff story", "Created from a Chat handoff")
+        });
+        let order = plot.outline.len();
+        plot.outline.push(OutlineNode::new(
+            format!("Outline {}", order + 1),
+            text,
+            order,
+        ));
+    }
+
+    pub fn add_entity(&mut self) {
+        let Some(plot) = &mut self.plot else {
+            self.notice = Some("Create a Plotweaver project first".into());
+            return;
+        };
+        if self.entity_name.trim().is_empty() {
+            return;
+        }
+        match self.entity_role.as_str() {
+            "Location" => {
+                plot.bible.world.push(WorldEntry::new(
+                    self.entity_name.clone(),
+                    "Location",
+                    self.entity_description.clone(),
+                ));
+            }
+            "Timeline event" => {
+                let order = plot.bible.timeline.len() as i64;
+                plot.bible.timeline.push(TimelineEvent::new(
+                    self.entity_name.clone(),
+                    self.entity_description.clone(),
+                    order,
+                ));
+            }
+            _ => {
+                plot.bible.characters.push(CharacterSheet::new(
+                    self.entity_name.clone(),
+                    self.entity_role.clone(),
+                ));
+                if let Some(character) = plot.bible.characters.last_mut() {
+                    character.description = self.entity_description.clone();
+                }
+            }
+        }
+        self.entity_name.clear();
+        self.entity_description.clear();
+    }
+
+    pub fn add_draft(&mut self) {
+        let Some(plot) = &mut self.plot else {
+            return;
+        };
+        if self.draft_title.trim().is_empty() {
+            return;
+        }
+        let order = plot.drafts.len();
+        plot.drafts.push(ChapterDraft::new(
+            self.draft_title.clone(),
+            self.draft_content.clone(),
+            order,
+        ));
+        self.draft_title.clear();
+        self.draft_content.clear();
+    }
+
+    pub fn check_continuity(&mut self) {
+        if let Some(plot) = &self.plot {
+            self.continuity = Some(ContinuityChecker.check_project(plot));
+        }
+    }
+
+    pub fn export_manuscript(&mut self) {
+        let Some(plot) = &self.plot else {
+            return;
+        };
+        let exporter = ManuscriptExporter::new(ManuscriptProvenance {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            model_id: DEFAULT_MODEL_ID.into(),
+            model_sha256: "unavailable".into(),
+            license: meais_core::mdl::LicenseInfo {
+                spdx: "NOASSERTION".into(),
+                name: None,
+                url: None,
+            },
+        });
+        match exporter.export(plot, self.manuscript_format, self.manuscript_output.trim()) {
+            Ok(export) => {
+                self.notice = Some(format!("Exported {}", export.output_path.display()));
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagesMode {
+    Canvas,
+    Forge,
+}
+
+pub struct ImagesViewState {
+    pub mode: ImagesMode,
+    pub job: CanvasJobSpec,
+    pub seed_input: String,
+    pub last_canvas_plan: Option<CanvasJobSpec>,
+    pub gallery: Vec<PathBuf>,
+    pub gallery_input: String,
+    pub training: LoraTrainingConfig,
+    pub dataset: Option<DatasetManifest>,
+    pub captions: Option<CaptionQueue>,
+    pub likeness: QualityGateConfig,
+    pub lora_record_path: String,
+    pub lora_file_path: String,
+    pub trusted_public_key: String,
+    pub lora_record: Option<LoraRecord>,
+    pub signature_status: Option<String>,
+    pub incoming_caption: Option<(String, PathBuf)>,
+    pub notice: Option<String>,
+}
+
+impl Default for ImagesViewState {
+    fn default() -> Self {
+        let job = CanvasJobSpec::default();
+        let seed_input = job.seed_display();
+        Self {
+            mode: ImagesMode::Canvas,
+            job,
+            seed_input,
+            last_canvas_plan: None,
+            gallery: Vec::new(),
+            gallery_input: String::new(),
+            training: LoraTrainingConfig::default(),
+            dataset: None,
+            captions: None,
+            likeness: QualityGateConfig::default(),
+            lora_record_path: String::new(),
+            lora_file_path: String::new(),
+            trusted_public_key: String::new(),
+            lora_record: None,
+            signature_status: None,
+            incoming_caption: None,
+            notice: None,
+        }
+    }
+}
+
+impl ImagesViewState {
+    pub fn plan_canvas(&mut self) {
+        match self.seed_input.trim().parse::<u64>() {
+            Ok(seed) => self.job.seed = seed,
+            Err(error) => {
+                self.notice = Some(format!("Invalid seed: {error}"));
+                return;
+            }
+        }
+        match self.job.validate() {
+            Ok(()) => {
+                self.last_canvas_plan = Some(self.job.clone());
+                self.notice = Some(format!("Canvas job {} is valid", self.job.id));
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn set_aspect_ratio(&mut self, width: u32, height: u32) {
+        self.job.width = width;
+        self.job.height = height;
+    }
+
+    pub fn add_gallery_output(&mut self) {
+        let path = PathBuf::from(self.gallery_input.trim());
+        if path.is_file() {
+            self.gallery.push(path.clone());
+            self.notice = Some(format!("Added {}", path.display()));
+            self.gallery_input.clear();
+        } else {
+            self.notice = Some("Choose an existing image output".into());
+        }
+    }
+
+    pub fn scan_forge_dataset(&mut self) {
+        match scan_dataset(&self.training.dataset_root, self.training.dataset_mode) {
+            Ok(dataset) => {
+                self.captions = Some(CaptionQueue::from_dataset(&dataset));
+                self.notice = Some(format!("Scanned {} dataset images", dataset.entries.len()));
+                self.dataset = Some(dataset);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn validate_training(&mut self) {
+        match self.training.validate().and_then(|()| self.likeness.validate()) {
+            Ok(()) => self.notice = Some("LoRA v2 training configuration is valid".into()),
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn load_lora_record(&mut self) {
+        match LoraRecord::read_from(self.lora_record_path.trim()) {
+            Ok(record) => {
+                self.signature_status = Some(if record.schema == "meais-lora-verify/2" {
+                    "LoRA v2 record is structurally valid; supply a trusted key to authenticate it"
+                        .into()
+                } else {
+                    "Legacy LoRA record loaded".into()
+                });
+                self.lora_record = Some(record);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn verify_lora_signature(&mut self) {
+        let Some(record) = &self.lora_record else {
+            return;
+        };
+        let result = (|| {
+            let bytes = hex::decode(self.trusted_public_key.trim())
+                .map_err(|error| error.to_string())?;
+            let bytes: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "Ed25519 public key must contain 32 bytes".to_owned())?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                .map_err(|error| error.to_string())?;
+            record.verify(&key).map_err(|error| error.to_string())
+        })();
+        self.signature_status = Some(match result {
+            Ok(()) => "Ed25519 signature verified with the trusted key".into(),
+            Err(error) => format!("Signature verification failed: {error}"),
+        });
+    }
+
+    pub fn verify_lora_hash(&mut self) {
+        let Some(record) = &self.lora_record else {
+            return;
+        };
+        match meais_images::forge::lora_record::verify_lora_file_hash(
+            record,
+            self.lora_file_path.trim(),
+        ) {
+            Ok(true) => self.signature_status = Some("LoRA file hash matches the signed record".into()),
+            Ok(false) => self.signature_status = Some("LoRA file hash mismatch".into()),
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn policy_summary(&self) -> String {
+        match self.training.adult_context {
+            AdultContext::General => "General policy gate: ready".into(),
+            AdultContext::Sexual => {
+                let estimator = FailClosedAgeEstimator;
+                format!(
+                    "Restricted policy gate: {} is required and fails closed when unavailable",
+                    estimator.descriptor().name
+                )
+            }
+        }
+    }
+}
+
+pub struct DubbingViewState {
+    pub input_path: String,
+    pub output_path: String,
+    pub work_dir: String,
+    pub source_language: String,
+    pub target_language: String,
+    pub probe: Option<MediaProbeResult>,
+    pub transcript_draft: Option<DiarizedTranscript>,
+    pub probe_json_path: String,
+    pub state: Option<DubbingJobState>,
+    pub checkpoint_path: String,
+    pub translation_options: meais_dubbing::TranslationOptions,
+    pub notice: Option<String>,
+}
+
+impl Default for DubbingViewState {
+    fn default() -> Self {
+        Self {
+            input_path: String::new(),
+            output_path: "dubbed.mkv".into(),
+            work_dir: "dubbing-work".into(),
+            source_language: String::new(),
+            target_language: "ru".into(),
+            probe: None,
+            transcript_draft: None,
+            probe_json_path: String::new(),
+            state: None,
+            checkpoint_path: format!("dubbing-work/{DEFAULT_CHECKPOINT_FILE}"),
+            translation_options: meais_dubbing::TranslationOptions::default(),
+            notice: None,
+        }
+    }
+}
+
+impl DubbingViewState {
+    pub fn build_config(&self) -> Result<DubbingJobConfig, String> {
+        let target = LanguageCode::new(self.target_language.clone()).map_err(|error| error.to_string())?;
+        let mut config = DubbingJobConfig::new(
+            self.input_path.trim(),
+            self.output_path.trim(),
+            self.work_dir.trim(),
+            target,
+        );
+        config.source_language = if self.source_language.trim().is_empty() {
+            None
+        } else {
+            Some(
+                LanguageCode::new(self.source_language.clone())
+                    .map_err(|error| error.to_string())?,
+            )
+        };
+        config.validate().map_err(|error| error.to_string())?;
+        Ok(config)
+    }
+
+    pub fn probe_command(&self) -> CommandSpec {
+        ffprobe_command("ffprobe", self.input_path.trim())
+    }
+
+    pub fn load_probe_json(&mut self) {
+        let result = std::fs::read_to_string(self.probe_json_path.trim())
+            .map_err(|error| error.to_string())
+            .and_then(|json| parse_ffprobe_json(&json).map_err(|error| error.to_string()));
+        match result {
+            Ok(probe) => {
+                if let Err(error) = probe.validate_for_dubbing() {
+                    self.notice = Some(error.to_string());
+                } else {
+                    self.notice = Some("Media probe loaded".into());
+                }
+                self.probe = Some(probe);
+            }
+            Err(error) => self.notice = Some(error),
+        }
+    }
+
+    pub fn create_job(&mut self) {
+        match self.build_config().and_then(|config| {
+            DubbingJobState::new(config).map_err(|error| error.to_string())
+        }) {
+            Ok(mut state) => {
+                self.checkpoint_path = DubbingPipeline::checkpoint_path(&state.config)
+                    .to_string_lossy()
+                    .into_owned();
+                if let Some(transcript) = self.transcript_draft.take() {
+                    if let Some(record) = state
+                        .stages
+                        .iter_mut()
+                        .find(|record| record.stage == PipelineStage::AsrAndDiarization)
+                    {
+                        record.artifacts.transcript = Some(transcript);
+                    }
+                }
+                self.state = Some(state);
+                self.notice = Some(format!("Created {} pipeline stages", PIPELINE_STAGES.len()));
+            }
+            Err(error) => self.notice = Some(error),
+        }
+    }
+
+    pub fn load_checkpoint(&mut self) {
+        match DubbingJobState::load(self.checkpoint_path.trim()) {
+            Ok(state) => {
+                self.probe = state
+                    .record(PipelineStage::Probe)
+                    .and_then(|record| record.artifacts.probe.clone());
+                self.state = Some(state);
+                self.notice = Some("Checkpoint loaded".into());
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn save_checkpoint(&mut self) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        match state.save(self.checkpoint_path.trim()) {
+            Ok(()) => self.notice = Some("Checkpoint saved".into()),
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn resume_stage(&self) -> Option<PipelineStage> {
+        self.state.as_ref()?.next_pending_stage()
+    }
+
+    pub fn apply_incoming_translation(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let speaker = SpeakerId::new("chat-handoff").unwrap_or_else(|_| SpeakerId::new("speaker").expect("valid speaker"));
+        let segment = TranscriptSegment::new(speaker.clone(), 0, 4_000, text);
+        let transcript = DiarizedTranscript {
+            source_language: LanguageCode::new(self.source_language.clone()).ok(),
+            speakers: vec![meais_dubbing::SpeakerProfile::new(speaker)],
+            segments: vec![segment],
+        };
+        if let Some(state) = &mut self.state {
+            if let Some(record) = state
+                .stages
+                .iter_mut()
+                .find(|record| record.stage == PipelineStage::AsrAndDiarization)
+            {
+                record.artifacts.transcript = Some(transcript);
+            }
+        } else {
+            self.transcript_draft = Some(transcript);
+        }
+        self.notice = Some("Translation handoff added to the transcript editor".into());
+    }
+}
+
+pub struct ViewerViewState {
+    pub folder_path: String,
+    pub scan_options: FolderScanOptions,
+    pub index: Option<FolderIndex>,
+    pub filter_text: String,
+    pub viewport: ViewportState,
+    pub metadata: Option<ImageMetadata>,
+    pub provenance: Option<ProvenanceBadge>,
+    pub histogram: Option<Histogram>,
+    pub worker_model_id: String,
+    pub enlarge_output: String,
+    pub enlarge_scale: EnlargeScale,
+    pub enlarge_format: EnlargeOutputFormat,
+    pub enlarge_tiles: u32,
+    pub face_enhance: bool,
+    pub clarity_output: String,
+    pub clarity: ClarityRequest,
+    pub batch: BatchConvertConfig,
+    pub batch_plan: Option<BatchConvertPlan>,
+    pub inspector_open: bool,
+    pub notice: Option<String>,
+}
+
+impl Default for ViewerViewState {
+    fn default() -> Self {
+        Self {
+            folder_path: String::new(),
+            scan_options: FolderScanOptions {
+                read_dimensions: true,
+                ..FolderScanOptions::default()
+            },
+            index: None,
+            filter_text: String::new(),
+            viewport: ViewportState::default(),
+            metadata: None,
+            provenance: None,
+            histogram: None,
+            worker_model_id: "viewcraft-upscaler".into(),
+            enlarge_output: "enlarged.png".into(),
+            enlarge_scale: EnlargeScale::X4,
+            enlarge_format: EnlargeOutputFormat::Png,
+            enlarge_tiles: 256,
+            face_enhance: false,
+            clarity_output: "restored.png".into(),
+            clarity: ClarityRequest::new(
+                "viewcraft-upscaler",
+                "input.png",
+                "restored.png",
+                ClarityMediaKind::Image,
+            ),
+            batch: BatchConvertConfig::default(),
+            batch_plan: None,
+            inspector_open: true,
+            notice: None,
+        }
+    }
+}
+
+impl ViewerViewState {
+    pub fn scan(&mut self) {
+        match FolderIndex::scan_with_options(self.folder_path.trim(), self.scan_options) {
+            Ok(index) => {
+                self.notice = Some(format!("Indexed {} files", index.visible_len()));
+                self.index = Some(index);
+                if self.index.as_mut().and_then(|index| index.first()).is_some() {
+                    self.inspect_selected();
+                }
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn apply_filter(&mut self) {
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        let mut filter = index.filter.clone();
+        filter.text = self.filter_text.clone();
+        if let Err(error) = index.set_filter(filter) {
+            self.notice = Some(error.to_string());
+        }
+    }
+
+    pub fn sort(&mut self, order: SortOrder, direction: SortDirection) {
+        if let Some(index) = &mut self.index {
+            if let Err(error) = index.set_sort(order, direction) {
+                self.notice = Some(error.to_string());
+            }
+        }
+    }
+
+    pub fn select(&mut self, visible_index: usize) {
+        if self
+            .index
+            .as_mut()
+            .and_then(|index| index.select(visible_index))
+            .is_some()
+        {
+            self.inspect_selected();
+        }
+    }
+
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        self.index.as_ref()?.selected().map(|entry| entry.path.clone())
+    }
+
+    pub fn open_asset(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            self.folder_path = parent.to_string_lossy().into_owned();
+            if let Ok(index) = FolderIndex::scan_with_options(parent, self.scan_options) {
+                self.index = Some(index);
+                if let Some(index) = &mut self.index {
+                    let _ = index.select_path(path);
+                }
+            }
+        }
+        if self.index.as_ref().and_then(|index| index.selected()).is_none() {
+            match FolderEntry::from_path(path.to_path_buf(), true) {
+                Ok(entry) => {
+                    let mut index = FolderIndex::from_entries(path.to_path_buf(), vec![entry]);
+                    let _ = index.first();
+                    self.index = Some(index);
+                }
+                Err(error) => {
+                    self.notice = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        self.inspect_selected();
+    }
+
+    pub fn inspect_selected(&mut self) {
+        let Some(path) = self.selected_path() else {
+            self.metadata = None;
+            self.provenance = None;
+            self.histogram = None;
+            return;
+        };
+        match inspect_metadata(&path) {
+            Ok(metadata) => {
+                self.histogram = image::open(&path)
+                    .ok()
+                    .map(|image| Histogram::from_rgba_image(&image.into_rgba8()));
+                self.metadata = Some(metadata);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+        match read_provenance_badge(&path) {
+            Ok(badge) => self.provenance = Some(badge),
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+        self.clarity.input_path = path.clone();
+        self.enlarge_output = path.with_file_name(format!(
+            "{}-enlarged.{}",
+            path.file_stem().and_then(|name| name.to_str()).unwrap_or("image"),
+            self.enlarge_format.extension()
+        )).to_string_lossy().into_owned();
+        self.clarity_output = path.with_file_name(format!(
+            "{}-clarity.png",
+            path.file_stem().and_then(|name| name.to_str()).unwrap_or("image")
+        )).to_string_lossy().into_owned();
+    }
+
+    pub fn enlarge_request(&self) -> Result<EnlargeRequest, String> {
+        let request = EnlargeRequest {
+            model_id: self.worker_model_id.clone(),
+            input_path: self.selected_path().ok_or_else(|| "Select an image first".to_owned())?,
+            output_path: self.enlarge_output.clone().into(),
+            scale: self.enlarge_scale,
+            tile_size: self.enlarge_tiles,
+            face_enhance: self.face_enhance,
+            output_format: self.enlarge_format,
+        };
+        request.validate().map_err(|error| error.to_string())?;
+        Ok(request)
+    }
+
+    pub fn clarity_request(&self) -> Result<ClarityRequest, String> {
+        let mut request = self.clarity.clone();
+        request.model_id = self.worker_model_id.clone();
+        request.input_path = self.selected_path().ok_or_else(|| "Select an image first".to_owned())?;
+        request.output_path = self.clarity_output.clone().into();
+        request.media_kind = if self
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.format)
+            .is_some_and(MediaFormat::is_video)
+        {
+            ClarityMediaKind::Video
+        } else {
+            ClarityMediaKind::Image
+        };
+        request.validate().map_err(|error| error.to_string())?;
+        Ok(request)
+    }
+
+    pub fn plan_batch(&mut self) {
+        let inputs = self
+            .index
+            .as_ref()
+            .map(|index| index.entries().iter().map(|entry| entry.path.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        match BatchConverter::new(self.batch.clone()).and_then(|converter| converter.plan(&inputs)) {
+            Ok(plan) => {
+                self.notice = Some(format!(
+                    "Batch plan: {} planned, {} skipped",
+                    plan.planned_count(),
+                    plan.skipped_count()
+                ));
+                self.batch_plan = Some(plan);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+}
+
+pub struct ModelsViewState {
+    pub installed: Vec<InstalledModel>,
+    pub catalog: Option<ModelCatalog>,
+    pub catalog_path: String,
+    pub filter: String,
+    pub selected: Option<String>,
+    pub verification: BTreeMap<String, String>,
+    pub verify_requested: Option<String>,
+    pub license_gate: LicenseGate,
+    pub notice: Option<String>,
+}
+
+impl ModelsViewState {
+    pub fn new(paths: &MeaisPaths) -> Self {
+        let installed = ModelStore::new(paths.models()).list_installed().unwrap_or_default();
+        let selected = installed.first().map(|model| model.descriptor.id.clone());
+        Self {
+            installed,
+            catalog: None,
+            catalog_path: paths.models().join("index.json").to_string_lossy().into_owned(),
+            filter: String::new(),
+            selected,
+            verification: BTreeMap::new(),
+            verify_requested: None,
+            license_gate: LicenseGate::default(),
+            notice: None,
+        }
+    }
+
+    pub fn refresh(&mut self, paths: &MeaisPaths) {
+        match ModelStore::new(paths.models()).list_installed() {
+            Ok(installed) => {
+                self.installed = installed;
+                if self.selected.as_deref().is_none_or(|selected| {
+                    !self.installed.iter().any(|model| model.descriptor.id == selected)
+                }) {
+                    self.selected = self.installed.first().map(|model| model.descriptor.id.clone());
+                }
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn load_catalog(&mut self) {
+        match ModelCatalog::open(self.catalog_path.trim()) {
+            Ok(catalog) => {
+                self.notice = Some(format!(
+                    "Verified catalog serial {} with {} entries",
+                    catalog.serial(),
+                    catalog.entries().len()
+                ));
+                self.catalog = Some(catalog);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SettingsViewState {
+    pub command_query: String,
+    pub license_gate: LicenseGate,
+}
+
+pub fn default_base_model_id() -> &'static str {
+    DEFAULT_BASE_MODEL_ID
+}

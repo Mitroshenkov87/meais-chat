@@ -1,0 +1,29 @@
+[package]
+name = "meais-cli"
+description = "Unified command-line interface for MEAIS Chat studios and core services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "meais"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+image.workspace = true
+meais-books.workspace = true
+meais-chat-engine.workspace = true
+meais-core.workspace = true
+meais-dubbing.workspace = true
+meais-images.workspace = true
+meais-viewer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
