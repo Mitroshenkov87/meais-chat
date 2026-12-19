@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/meais-core"]
+members = ["crates/meais-core", "crates/meais-chat-engine"]
 
 [workspace.package]
 version = "0.1.0"
@@ -44,3 +44,4 @@ quick-xml = "0.37"
 sysinfo = "0.33"
 tempfile = "3.15"
 meais-core = { path = "crates/meais-core" }
+meais-chat-engine = { path = "crates/meais-chat-engine" }

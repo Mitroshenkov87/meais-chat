@@ -1,0 +1,426 @@
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, Utc};
+use meais_core::MeaisPaths;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    budget::estimate_tokens,
+    client::ChatRole,
+    config::SamplingPreset,
+    error::{ChatEngineError, Result},
+};
+
+const SESSION_FILE: &str = "session.json";
+const MESSAGES_FILE: &str = "messages.jsonl";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetadata {
+    pub id: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub model_id: String,
+    pub system_prompt: Option<String>,
+    pub active_leaf_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub role: ChatRole,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+    pub model_id: Option<String>,
+    pub sampling_preset: Option<SamplingPreset>,
+    pub token_count: Option<u32>,
+    pub provenance_id: Option<String>,
+}
+
+impl StoredMessage {
+    pub fn new(role: ChatRole, content: impl Into<String>, parent_id: Option<String>) -> Self {
+        let content = content.into();
+        let token_count = estimate_tokens(&content);
+        Self {
+            id: Uuid::new_v4().to_string(),
+            parent_id,
+            role,
+            content,
+            created_at: Utc::now(),
+            model_id: None,
+            sampling_preset: None,
+            token_count: Some(token_count),
+            provenance_id: None,
+        }
+    }
+
+    pub fn with_generation_metadata(
+        mut self,
+        model_id: impl Into<String>,
+        sampling_preset: SamplingPreset,
+        provenance_id: Option<String>,
+    ) -> Self {
+        self.model_id = Some(model_id.into());
+        self.sampling_preset = Some(sampling_preset);
+        self.provenance_id = provenance_id;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub metadata: SessionMetadata,
+    pub messages: Vec<StoredMessage>,
+}
+
+impl StoredSession {
+    pub fn message(&self, message_id: &str) -> Option<&StoredMessage> {
+        self.messages.iter().find(|message| message.id == message_id)
+    }
+
+    pub fn children(&self, parent_id: Option<&str>) -> Vec<&StoredMessage> {
+        self.messages
+            .iter()
+            .filter(|message| message.parent_id.as_deref() == parent_id)
+            .collect()
+    }
+
+    pub fn active_path(&self) -> Result<Vec<&StoredMessage>> {
+        let mut path = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cursor = self.metadata.active_leaf_id.as_deref();
+        while let Some(message_id) = cursor {
+            if !visited.insert(message_id) {
+                return Err(ChatEngineError::Store(format!(
+                    "session `{}` contains a parent cycle at message `{message_id}`",
+                    self.metadata.id
+                )));
+            }
+            let message = self.message(message_id).ok_or_else(|| {
+                ChatEngineError::Store(format!(
+                    "session `{}` references missing message `{message_id}`",
+                    self.metadata.id
+                ))
+            })?;
+            cursor = message.parent_id.as_deref();
+            path.push(message);
+        }
+        path.reverse();
+        Ok(path)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatStore {
+    root: PathBuf,
+}
+
+impl ChatStore {
+    pub fn new(paths: &MeaisPaths) -> Self {
+        Self::from_root(paths.state().join("chat"))
+    }
+
+    pub fn from_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn create_session(
+        &self,
+        title: impl Into<String>,
+        model_id: impl Into<String>,
+        system_prompt: Option<String>,
+    ) -> Result<SessionMetadata> {
+        let now = Utc::now();
+        let title = title.into();
+        let metadata = SessionMetadata {
+            id: Uuid::new_v4().to_string(),
+            title: if title.trim().is_empty() {
+                "New chat".into()
+            } else {
+                title
+            },
+            created_at: now,
+            updated_at: now,
+            model_id: model_id.into(),
+            system_prompt,
+            active_leaf_id: None,
+            archived: false,
+            tags: Vec::new(),
+        };
+        let directory = self.session_dir(&metadata.id)?;
+        fs::create_dir_all(&directory).map_err(|error| {
+            ChatEngineError::io(format!("creating {}", directory.display()), error)
+        })?;
+        write_json_atomic(&directory.join(SESSION_FILE), &metadata)?;
+        write_atomic(&directory.join(MESSAGES_FILE), &[])?;
+        Ok(metadata)
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionMetadata>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ChatEngineError::io(
+                    format!("listing {}", self.root.display()),
+                    error,
+                ))
+            }
+        };
+        let mut sessions = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                ChatEngineError::io(format!("listing {}", self.root.display()), error)
+            })?;
+            let path = entry.path().join(SESSION_FILE);
+            if !path.is_file() {
+                continue;
+            }
+            sessions.push(read_json(&path)?);
+        }
+        sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(sessions)
+    }
+
+    pub fn load_session(&self, session_id: &str) -> Result<StoredSession> {
+        let directory = self.session_dir(session_id)?;
+        let metadata: SessionMetadata = read_json(&directory.join(SESSION_FILE))?;
+        if metadata.id != session_id {
+            return Err(ChatEngineError::Store(format!(
+                "session file contains `{}` instead of `{session_id}`",
+                metadata.id
+            )));
+        }
+        let messages = read_messages(&directory.join(MESSAGES_FILE))?;
+        let session = StoredSession {
+            metadata,
+            messages,
+        };
+        validate_session(&session)?;
+        Ok(session)
+    }
+
+    pub fn append_message(
+        &self,
+        session_id: &str,
+        message: StoredMessage,
+    ) -> Result<StoredMessage> {
+        let mut session = self.load_session(session_id)?;
+        if message.id.trim().is_empty() || session.message(&message.id).is_some() {
+            return Err(ChatEngineError::Store(format!(
+                "message identifier `{}` is empty or already exists",
+                message.id
+            )));
+        }
+        if let Some(parent_id) = &message.parent_id {
+            if session.message(parent_id).is_none() {
+                return Err(ChatEngineError::Store(format!(
+                    "parent message `{parent_id}` does not exist in session `{session_id}`"
+                )));
+            }
+        }
+        session.metadata.active_leaf_id = Some(message.id.clone());
+        session.metadata.updated_at = Utc::now();
+        session.messages.push(message.clone());
+        self.save_session(&session)?;
+        Ok(message)
+    }
+
+    pub fn regenerate_branch(
+        &self,
+        session_id: &str,
+        parent_id: &str,
+        mut message: StoredMessage,
+    ) -> Result<StoredMessage> {
+        message.parent_id = Some(parent_id.into());
+        self.append_message(session_id, message)
+    }
+
+    pub fn switch_branch(&self, session_id: &str, leaf_id: &str) -> Result<SessionMetadata> {
+        let mut session = self.load_session(session_id)?;
+        if session.message(leaf_id).is_none() {
+            return Err(ChatEngineError::Store(format!(
+                "message `{leaf_id}` does not exist in session `{session_id}`"
+            )));
+        }
+        session.metadata.active_leaf_id = Some(leaf_id.into());
+        session.metadata.updated_at = Utc::now();
+        write_json_atomic(
+            &self.session_dir(session_id)?.join(SESSION_FILE),
+            &session.metadata,
+        )?;
+        Ok(session.metadata)
+    }
+
+    pub fn active_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
+        let session = self.load_session(session_id)?;
+        Ok(session
+            .active_path()?
+            .into_iter()
+            .cloned()
+            .collect())
+    }
+
+    pub fn rename_session(
+        &self,
+        session_id: &str,
+        title: impl Into<String>,
+    ) -> Result<SessionMetadata> {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return Err(ChatEngineError::Store(
+                "session title must not be empty".into(),
+            ));
+        }
+        let mut session = self.load_session(session_id)?;
+        session.metadata.title = title;
+        session.metadata.updated_at = Utc::now();
+        write_json_atomic(
+            &self.session_dir(session_id)?.join(SESSION_FILE),
+            &session.metadata,
+        )?;
+        Ok(session.metadata)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<()> {
+        let directory = self.session_dir(session_id)?;
+        fs::remove_dir_all(&directory)
+            .map_err(|error| ChatEngineError::io(format!("removing {}", directory.display()), error))
+    }
+
+    fn save_session(&self, session: &StoredSession) -> Result<()> {
+        let directory = self.session_dir(&session.metadata.id)?;
+        let mut jsonl = Vec::new();
+        for message in &session.messages {
+            serde_json::to_writer(&mut jsonl, message)?;
+            jsonl.push(b'\n');
+        }
+        write_atomic(&directory.join(MESSAGES_FILE), &jsonl)?;
+        write_json_atomic(&directory.join(SESSION_FILE), &session.metadata)
+    }
+
+    fn session_dir(&self, session_id: &str) -> Result<PathBuf> {
+        let valid = !session_id.is_empty()
+            && session_id.len() <= 128
+            && session_id
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+        if !valid {
+            return Err(ChatEngineError::Store(format!(
+                "invalid session identifier `{session_id}`"
+            )));
+        }
+        Ok(self.root.join(session_id))
+    }
+}
+
+fn validate_session(session: &StoredSession) -> Result<()> {
+    let mut ids = HashSet::new();
+    for message in &session.messages {
+        if message.id.trim().is_empty() || !ids.insert(&message.id) {
+            return Err(ChatEngineError::Store(format!(
+                "session `{}` has an empty or duplicate message identifier `{}`",
+                session.metadata.id, message.id
+            )));
+        }
+        if let Some(parent_id) = &message.parent_id {
+            if session.message(parent_id).is_none() {
+                return Err(ChatEngineError::Store(format!(
+                    "message `{}` references missing parent `{parent_id}`",
+                    message.id
+                )));
+            }
+        }
+    }
+    if session.metadata.active_leaf_id.is_some() {
+        session.active_path()?;
+    }
+    Ok(())
+}
+
+fn read_messages(path: &Path) -> Result<Vec<StoredMessage>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(ChatEngineError::io(
+                format!("reading {}", path.display()),
+                error,
+            ))
+        }
+    };
+    let mut messages = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            continue;
+        }
+        messages.push(serde_json::from_slice(line)?);
+    }
+    Ok(messages)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path)
+        .map_err(|error| ChatEngineError::io(format!("reading {}", path.display()), error))?;
+    serde_json::from_slice(&bytes).map_err(Into::into)
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(value)?)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        ChatEngineError::Store(format!("{} has no parent directory", path.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|error| {
+        ChatEngineError::io(format!("creating {}", parent.display()), error)
+    })?;
+    let file_name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+        ChatEngineError::Store(format!("{} has an invalid file name", path.display()))
+    })?;
+    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let result = (|| -> Result<()> {
+        let mut file = File::create(&temporary).map_err(|error| {
+            ChatEngineError::io(format!("creating {}", temporary.display()), error)
+        })?;
+        file.write_all(bytes).map_err(|error| {
+            ChatEngineError::io(format!("writing {}", temporary.display()), error)
+        })?;
+        file.sync_all().map_err(|error| {
+            ChatEngineError::io(format!("syncing {}", temporary.display()), error)
+        })?;
+        fs::rename(&temporary, path).map_err(|error| {
+            ChatEngineError::io(
+                format!("replacing {} atomically", path.display()),
+                error,
+            )
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}

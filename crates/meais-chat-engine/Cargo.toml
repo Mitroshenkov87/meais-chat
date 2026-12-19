@@ -1,0 +1,19 @@
+[package]
+name = "meais-chat-engine"
+description = "Local chat inference, conversation persistence, and cross-tab dispatch for MEAIS Chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures-util.workspace = true
+meais-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
