@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
 
+from _meais_stage import ModelStaging, denoiser_name, staged_pipeline, text_encoder_names
 from _meais_models import (
     force_cpu,
     has_cuda,
@@ -85,8 +87,7 @@ def _load_diffusion_pipeline(model_id, mode):
         if cls is None:
             continue
         try:
-            pipe = getattr(cls, method)(root, **common)
-            return pipe.to("cuda" if has_cuda() else "cpu")
+            return getattr(cls, method)(root, **common)
         except (Cancelled, InvalidRequest):
             raise
         except Exception as error:
@@ -151,10 +152,15 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
 
         kwargs["callback_on_step_end"] = cancel_callback
         emit_progress(request_id, 0.15, "generating", model_id)
-        result = pipe(**kwargs)
+        with staged_pipeline(pipe, torch) as parking:
+            staging_info = parking.staging_info()
+            if staging_info["memory"] == "pageable":
+                emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
+            result = pipe(**kwargs)
+            staging_info = parking.staging_info()
         image = result.images[0]
         check_cancelled()
-        return image, width, height, runtime_info("diffusers", "cuda", model_id) | {"loras": adapters}
+        return image, width, height, runtime_info("diffusers", "cuda", model_id) | {"loras": adapters, "staging": staging_info}
     except DomainError:
         raise
     except (Cancelled, InvalidRequest):
@@ -422,6 +428,48 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
+def _map_tensor_tree(value, function):
+    if isinstance(value, list):
+        return [_map_tensor_tree(item, function) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_map_tensor_tree(item, function) for item in value)
+    return function(value)
+
+
+def _cache_training_tensors(staging, value, name):
+    def cache(tensor):
+        cpu = tensor.detach().to("cpu", non_blocking=True)
+        return staging.pin_tensor(cpu, name)
+
+    return _map_tensor_tree(value, cache)
+
+
+def _conditioning_parameter(network):
+    pending = [network]
+    seen = set()
+    while pending:
+        candidate = pending.pop(0)
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        try:
+            parameters = inspect.signature(candidate.forward).parameters
+        except (AttributeError, TypeError, ValueError):
+            parameters = {}
+        if "cap_feats" in parameters:
+            return "cap_feats"
+        if "encoder_hidden_states" in parameters:
+            return "encoder_hidden_states"
+        pending.extend(getattr(candidate, name, None) for name in ("base_model", "model", "module"))
+    return "encoder_hidden_states"
+
+
+def _list_tensor_tree(value):
+    if isinstance(value, (list, tuple)):
+        return [_list_tensor_tree(item) for item in value]
+    return value
+
+
 def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
         if mode != "new":
@@ -441,17 +489,22 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         from safetensors.torch import load_file, save_file
 
         root = str(resolve_model_dir(model_id))
-        pipe = DiffusionPipeline.from_pretrained(root, local_files_only=True, torch_dtype=torch.float32).to("cuda")
+        pipe = DiffusionPipeline.from_pretrained(root, local_files_only=True, torch_dtype=torch.bfloat16)
         network = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
         if network is None or not hasattr(pipe, "vae"):
             raise RuntimeError("the diffusion pipeline has no trainable denoiser and VAE")
-        for component in (pipe.vae, getattr(pipe, "text_encoder", None)):
+        for component in (pipe.vae, getattr(pipe, "text_encoder", None), getattr(pipe, "text_encoder_2", None)):
             if component is not None:
                 component.eval()
                 for parameter in component.parameters():
                     parameter.requires_grad_(False)
         rank = int(config.get("rank", 64))
         network = get_peft_model(network, LoraConfig(r=rank, lora_alpha=rank, target_modules=["to_q", "to_k", "to_v", "to_out.0", "q_proj", "k_proj", "v_proj", "o_proj"], bias="none"))
+        for parameter in network.parameters():
+            if parameter.requires_grad:
+                parameter.data = parameter.data.to(dtype=torch.float32)
+        denoiser = denoiser_name(pipe)
+        setattr(pipe, denoiser, network)
         if source_lora is not None:
             source_state = load_file(str(source_lora), device="cpu")
             adapter_state = get_peft_model_state_dict(network)
@@ -462,51 +515,80 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         optimizer = torch.optim.AdamW((p for p in network.parameters() if p.requires_grad), lr=float(config.get("learning_rate", 1e-4)))
         scheduler = pipe.scheduler
         vae_scale = getattr(pipe.vae.config, "scaling_factor", 1.0)
+        vae_dtype = next((parameter.dtype for parameter in pipe.vae.parameters()), torch.bfloat16)
         cached = []
-        for index, path in enumerate(paths):
-            check_cancelled()
-            image = Image.open(path).convert("RGB")
-            side = int(config.get("resolution", 512))
-            image = image.resize((side, side), Image.Resampling.LANCZOS)
-            array = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
-            pixels = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to("cuda")
-            with torch.no_grad():
-                latent = pipe.vae.encode(pixels).latent_dist.sample() * vae_scale
+        with ModelStaging(pipe, torch, generation=False) as parking:
+            staging_info = parking.staging_info()
+            if staging_info["memory"] == "pageable":
+                emit_progress(request_id, 0.05, "staging", json.dumps(staging_info, sort_keys=True))
+            encoders = text_encoder_names(pipe)
+            for index, path in enumerate(paths):
+                check_cancelled()
+                image = Image.open(path).convert("RGB")
+                side = int(config.get("resolution", 512))
+                image = image.resize((side, side), Image.Resampling.LANCZOS)
+                array = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
+                parking.stage("vae")
+                pixels = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to("cuda", dtype=vae_dtype, non_blocking=True)
+                with torch.no_grad():
+                    latent = pipe.vae.encode(pixels).latent_dist.sample() * vae_scale
+                latent = _cache_training_tensors(parking, latent, f"latent {index + 1}")
+                parking.offload("vae")
                 caption = Path(path).with_suffix(".txt").read_text(encoding="utf-8").strip() if Path(path).with_suffix(".txt").is_file() else ""
-                encoded = pipe.encode_prompt(prompt=caption, device="cuda")
-                embeds = encoded[0] if isinstance(encoded, tuple) else encoded
-            cached.append((latent.detach(), embeds.detach() if hasattr(embeds, "detach") else embeds))
-            emit_progress(request_id, 0.2 * (index + 1) / len(paths), "caching_latents", f"latent {index + 1}/{len(paths)}")
-        generator = torch.Generator(device="cuda").manual_seed(int(config.get("training_seed", 0)))
-        rng = random.Random(int(config.get("training_seed", 0)))
-        final_loss = 0.0
-        accumulation = max(1, int(config.get("grad_accum", 1)))
-        for step in range(steps):
-            check_cancelled()
-            latent, embeds = cached[rng.randrange(len(cached))]
-            noise = torch.randn(latent.shape, generator=generator, device="cuda", dtype=latent.dtype)
-            timestep = torch.randint(0, scheduler.config.num_train_timesteps, (1,), generator=generator, device="cuda")
-            noisy = scheduler.add_noise(latent, noise, timestep)
-            prediction = network(noisy, timestep, encoder_hidden_states=embeds, return_dict=False)[0]
-            loss = F.mse_loss(prediction.float(), noise.float()) / accumulation
-            loss.backward()
-            if (step + 1) % accumulation == 0 or step + 1 == steps:
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-            final_loss = float(loss.detach()) * accumulation
-            emit_progress(request_id, 0.2 + 0.8 * (step + 1) / steps, "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
-        state = {key: value.detach().cpu() for key, value in get_peft_model_state_dict(network).items()}
-        checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        metadata = {
-            "meais.lora.base": model_id,
-            "meais.lora.rank": str(rank),
-            "meais.lora.training_mode": mode,
-            "meais.lora.training_steps": str(steps),
-        }
-        if source_lora is not None:
-            metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
-        save_file(state, str(checkpoint), metadata=metadata)
-        return final_loss
+                parking.stage(*encoders)
+                with torch.no_grad():
+                    encoded = pipe.encode_prompt(prompt=caption, device="cuda")
+                    embeds = encoded[0] if isinstance(encoded, tuple) else encoded
+                embeds = _cache_training_tensors(parking, embeds, f"prompt embeddings {index + 1}")
+                parking.offload(*encoders)
+                cached.append((latent, embeds))
+                parking.prefetch(denoiser)
+                emit_progress(request_id, 0.2 * (index + 1) / len(paths), "caching_latents", f"latent {index + 1}/{len(paths)}")
+            parking.offload()
+            parking.stage(denoiser)
+            input_dtype = next((parameter.dtype for parameter in network.parameters() if not parameter.requires_grad), torch.bfloat16)
+            conditioning = _conditioning_parameter(network)
+            generator = torch.Generator(device="cuda").manual_seed(int(config.get("training_seed", 0)))
+            rng = random.Random(int(config.get("training_seed", 0)))
+            final_loss = 0.0
+            accumulation = max(1, int(config.get("grad_accum", 1)))
+            for step in range(steps):
+                check_cancelled()
+                latent, embeds = cached[rng.randrange(len(cached))]
+                latent = latent.to("cuda", dtype=input_dtype, non_blocking=True)
+                embeds = _map_tensor_tree(embeds, lambda tensor: tensor.to("cuda", dtype=input_dtype, non_blocking=True))
+                noise = torch.randn(latent.shape, generator=generator, device="cuda", dtype=latent.dtype)
+                timestep = torch.randint(0, scheduler.config.num_train_timesteps, (1,), generator=generator, device="cuda")
+                noisy = scheduler.add_noise(latent, noise, timestep)
+                if conditioning == "cap_feats":
+                    model_latents = list(noisy.unsqueeze(2).unbind(dim=0))
+                    model_embeds = _list_tensor_tree(embeds)
+                    if not isinstance(model_embeds, list):
+                        model_embeds = [model_embeds]
+                    prediction = network(model_latents, timestep, cap_feats=model_embeds, return_dict=False)[0]
+                    prediction = torch.stack(list(prediction), dim=0).squeeze(2)
+                else:
+                    prediction = network(noisy, timestep, encoder_hidden_states=embeds, return_dict=False)[0]
+                loss = F.mse_loss(prediction.float(), noise.float()) / accumulation
+                loss.backward()
+                if (step + 1) % accumulation == 0 or step + 1 == steps:
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                final_loss = float(loss.detach()) * accumulation
+                emit_progress(request_id, 0.2 + 0.8 * (step + 1) / steps, "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
+            state = {key: value.detach().cpu() for key, value in get_peft_model_state_dict(network).items()}
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            metadata = {
+                "meais.lora.base": model_id,
+                "meais.lora.rank": str(rank),
+                "meais.lora.training_mode": mode,
+                "meais.lora.training_steps": str(steps),
+            }
+            if source_lora is not None:
+                metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
+            save_file(state, str(checkpoint), metadata=metadata)
+            staging_info = parking.staging_info()
+        return final_loss, staging_info
     except (Cancelled, InvalidRequest):
         raise
     except Exception as error:
@@ -536,6 +618,9 @@ def train_lora(request_id, data, parameters=None):
     model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-fp8")
     mode, source_lora = _validate_training_request(config, data, model_id, checkpoint)
     real_loss = _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora)
+    staging_info = None
+    if isinstance(real_loss, tuple):
+        real_loss, staging_info = real_loss
     if real_loss is None:
         for numerator in range(5):
             check_cancelled()
@@ -549,6 +634,8 @@ def train_lora(request_id, data, parameters=None):
         output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": 0.0, "training_mode": mode, "fallback_mode": "cpu_baseline"}
     else:
         output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": real_loss, "training_mode": mode, "source_lora": str(source_lora) if source_lora else None, **runtime_info("diffusers_peft", "cuda", model_id)}
+        if staging_info is not None:
+            output["staging"] = staging_info
     return output, [str(checkpoint)]
 
 
