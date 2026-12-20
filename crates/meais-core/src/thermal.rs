@@ -25,12 +25,7 @@ impl Decision {
     }
 }
 
-pub fn decide(
-    elapsed_s: f64,
-    median_c: Option<f32>,
-    throttling_s: f64,
-    paused: bool,
-) -> Decision {
+pub fn decide(elapsed_s: f64, median_c: Option<f32>, throttling_s: f64, paused: bool) -> Decision {
     let elapsed = elapsed_s.max(0.0);
     let throttle = throttling_s.max(0.0);
     if elapsed < FULL_SPEED_S {
@@ -124,14 +119,14 @@ impl ThermalController {
             self.throttling_since = None;
         }
         if let Some(celsius) = temperature_c.filter(|value| value.is_finite()) {
-            self.samples.push_back(TimedTemperature {
-                timestamp,
-                celsius,
-            });
+            self.samples
+                .push_back(TimedTemperature { timestamp, celsius });
         }
-        while self.samples.front().is_some_and(|sample| {
-            timestamp - sample.timestamp > MEDIAN_WINDOW_S
-        }) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|sample| timestamp - sample.timestamp > MEDIAN_WINDOW_S)
+        {
             self.samples.pop_front();
         }
         let throttling_s = self
@@ -180,7 +175,10 @@ mod tests {
     #[test]
     fn controller_uses_a_five_minute_median_and_tracks_pause_resume() {
         let mut controller = ThermalController::new(0.0);
-        assert_eq!(controller.record(FULL_SPEED_S, Some(90.0), false).action, Action::Pause);
+        assert_eq!(
+            controller.record(FULL_SPEED_S, Some(90.0), false).action,
+            Action::Pause
+        );
         assert!(controller.paused());
         controller.record(FULL_SPEED_S + 10.0, Some(70.0), false);
         let resumed = controller.record(FULL_SPEED_S + 20.0, Some(75.0), false);
@@ -188,7 +186,9 @@ mod tests {
         assert_eq!(resumed.action, Action::Resume);
         assert!(!controller.paused());
         assert_eq!(
-            controller.record(FULL_SPEED_S + 30.0, Some(70.0), false).action,
+            controller
+                .record(FULL_SPEED_S + 30.0, Some(70.0), false)
+                .action,
             Action::Run
         );
         controller.record(FULL_SPEED_S + 400.0, Some(70.0), false);

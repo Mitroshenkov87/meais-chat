@@ -63,20 +63,17 @@ pub fn read_header_bytes(bytes: &[u8]) -> Result<SafetensorsHeader> {
             "the file is shorter than its eight-byte length prefix",
         ));
     }
-    let header_len = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| {
-        ImagesError::invalid_input("safetensors header", "invalid length prefix")
-    })?);
+    let header_len =
+        u64::from_le_bytes(bytes[..8].try_into().map_err(|_| {
+            ImagesError::invalid_input("safetensors header", "invalid length prefix")
+        })?);
     let file_len = bytes.len() as u64;
     validate_header_len(header_len, file_len)?;
     let end = 8 + header_len as usize;
     parse_header(&bytes[8..end], header_len, file_len)
 }
 
-fn parse_header(
-    header_bytes: &[u8],
-    header_len: u64,
-    file_len: u64,
-) -> Result<SafetensorsHeader> {
+fn parse_header(header_bytes: &[u8], header_len: u64, file_len: u64) -> Result<SafetensorsHeader> {
     let root: Value = serde_json::from_slice(header_bytes)?;
     let object = root.as_object().ok_or_else(|| {
         ImagesError::invalid_input("safetensors header", "the JSON root must be an object")
@@ -85,10 +82,7 @@ fn parse_header(
         None => BTreeMap::new(),
         Some(value) => {
             let values = value.as_object().ok_or_else(|| {
-                ImagesError::invalid_input(
-                    "safetensors metadata",
-                    "__metadata__ must be an object",
-                )
+                ImagesError::invalid_input("safetensors metadata", "__metadata__ must be an object")
             })?;
             let mut metadata = BTreeMap::new();
             for (key, value) in values {
@@ -119,8 +113,12 @@ fn parse_header(
         })?;
         let [start, end] = tensor.data_offsets;
         let valid = start <= end
-            && data_start.checked_add(end).is_some_and(|end| end <= file_len)
-            && data_start.checked_add(start).is_some_and(|start| start <= file_len);
+            && data_start
+                .checked_add(end)
+                .is_some_and(|end| end <= file_len)
+            && data_start
+                .checked_add(start)
+                .is_some_and(|start| start <= file_len);
         if !valid {
             return Err(ImagesError::invalid_input(
                 "safetensors tensor",
@@ -164,12 +162,10 @@ pub fn write_metadata(
     let mut file = File::open(source)
         .map_err(|error| ImagesError::io(format!("opening {}", source.display()), error))?;
     let mut header_bytes = vec![0_u8; header_len];
-    file.seek(SeekFrom::Start(8)).map_err(|error| {
-        ImagesError::io(format!("seeking in {}", source.display()), error)
-    })?;
-    file.read_exact(&mut header_bytes).map_err(|error| {
-        ImagesError::io(format!("reading {}", source.display()), error)
-    })?;
+    file.seek(SeekFrom::Start(8))
+        .map_err(|error| ImagesError::io(format!("seeking in {}", source.display()), error))?;
+    file.read_exact(&mut header_bytes)
+        .map_err(|error| ImagesError::io(format!("reading {}", source.display()), error))?;
     let mut root: Value = serde_json::from_slice(&header_bytes)?;
     let object = root.as_object_mut().ok_or_else(|| {
         ImagesError::invalid_input("safetensors header", "the JSON root must be an object")
@@ -195,9 +191,8 @@ pub fn write_metadata(
     }
 
     if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            ImagesError::io(format!("creating {}", parent.display()), error)
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|error| ImagesError::io(format!("creating {}", parent.display()), error))?;
     }
     let temporary = temporary_path(destination);
     let result = (|| -> Result<()> {
@@ -205,24 +200,24 @@ pub fn write_metadata(
             .create_new(true)
             .write(true)
             .open(&temporary)
-            .map_err(|error| {
-                ImagesError::io(format!("creating {}", temporary.display()), error)
-            })?;
-        output.write_all(&new_len.to_le_bytes()).map_err(|error| {
-            ImagesError::io(format!("writing {}", temporary.display()), error)
-        })?;
-        output.write_all(&new_header).map_err(|error| {
-            ImagesError::io(format!("writing {}", temporary.display()), error)
-        })?;
-        file.seek(SeekFrom::Start(data_start)).map_err(|error| {
-            ImagesError::io(format!("seeking in {}", source.display()), error)
-        })?;
+            .map_err(|error| ImagesError::io(format!("creating {}", temporary.display()), error))?;
+        output
+            .write_all(&new_len.to_le_bytes())
+            .map_err(|error| ImagesError::io(format!("writing {}", temporary.display()), error))?;
+        output
+            .write_all(&new_header)
+            .map_err(|error| ImagesError::io(format!("writing {}", temporary.display()), error))?;
+        file.seek(SeekFrom::Start(data_start))
+            .map_err(|error| ImagesError::io(format!("seeking in {}", source.display()), error))?;
         std::io::copy(&mut file, &mut output).map_err(|error| {
-            ImagesError::io(format!("copying tensor data to {}", temporary.display()), error)
+            ImagesError::io(
+                format!("copying tensor data to {}", temporary.display()),
+                error,
+            )
         })?;
-        output.sync_all().map_err(|error| {
-            ImagesError::io(format!("syncing {}", temporary.display()), error)
-        })?;
+        output
+            .sync_all()
+            .map_err(|error| ImagesError::io(format!("syncing {}", temporary.display()), error))?;
         drop(output);
         fs::rename(&temporary, destination).map_err(|error| {
             ImagesError::io(format!("publishing {}", destination.display()), error)

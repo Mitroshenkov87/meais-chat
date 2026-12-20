@@ -61,13 +61,18 @@ pub async fn run(args: ChatArgs, paths: &MeaisPaths, json_output: bool) -> Resul
             preset,
             store: persist,
         } => send(&store, &session_id, &text, &preset, persist, json_output),
-        ChatCommand::Branch { session_id, leaf_id } => {
+        ChatCommand::Branch {
+            session_id,
+            leaf_id,
+        } => {
             if let Some(leaf_id) = &leaf_id {
                 store
                     .switch_branch(&session_id, leaf_id)
                     .context("switching chat branch")?;
             }
-            let session = store.load_session(&session_id).context("loading chat session")?;
+            let session = store
+                .load_session(&session_id)
+                .context("loading chat session")?;
             let active_path = session.active_path().context("reading active branch")?;
             let branches = session
                 .messages
@@ -131,7 +136,9 @@ fn send(
         anyhow::bail!("chat text must not be empty");
     }
     let preset = parse_preset(preset)?;
-    let mut session = store.load_session(session_id).context("loading chat session")?;
+    let mut session = store
+        .load_session(session_id)
+        .context("loading chat session")?;
     let message = StoredMessage::new(
         meais_chat_engine::ChatRole::User,
         text.trim(),
@@ -141,7 +148,9 @@ fn send(
         store
             .append_message(session_id, message.clone())
             .context("storing chat message")?;
-        session = store.load_session(session_id).context("reloading chat session")?;
+        session = store
+            .load_session(session_id)
+            .context("reloading chat session")?;
     }
     let mut messages = session
         .active_path()
@@ -150,7 +159,10 @@ fn send(
         .map(|message| ChatRequestMessage::new(message.role, message.content.clone()))
         .collect::<Vec<_>>();
     if !persist {
-        messages.push(ChatRequestMessage::new(message.role, message.content.clone()));
+        messages.push(ChatRequestMessage::new(
+            message.role,
+            message.content.clone(),
+        ));
     }
     let sampling = SamplingParams::for_preset(preset);
     let config = SidecarConfig::default();
@@ -205,4 +217,3 @@ fn parse_preset(value: &str) -> Result<SamplingPreset> {
         _ => anyhow::bail!("unknown sampling preset `{value}`"),
     }
 }
-

@@ -31,10 +31,7 @@ impl ModelCatalog {
         })
     }
 
-    pub fn open_with_key(
-        path: impl AsRef<Path>,
-        verifying_key: &VerifyingKey,
-    ) -> Result<Self> {
+    pub fn open_with_key(path: impl AsRef<Path>, verifying_key: &VerifyingKey) -> Result<Self> {
         let path = path.as_ref();
         let index = read_verified_index_with_key(path, verifying_key)?;
         Ok(Self {
@@ -152,10 +149,7 @@ impl ModelStore {
     pub fn open(models_dir: impl Into<PathBuf>) -> Result<Self> {
         let store = Self::new(models_dir);
         fs::create_dir_all(&store.models_dir).map_err(|error| {
-            MeaisError::io(
-                format!("creating {}", store.models_dir.display()),
-                error,
-            )
+            MeaisError::io(format!("creating {}", store.models_dir.display()), error)
         })?;
         Ok(store)
     }
@@ -166,9 +160,8 @@ impl ModelStore {
 
     pub fn set_models_dir(&mut self, models_dir: impl Into<PathBuf>) -> Result<()> {
         let models_dir = models_dir.into();
-        fs::create_dir_all(&models_dir).map_err(|error| {
-            MeaisError::io(format!("creating {}", models_dir.display()), error)
-        })?;
+        fs::create_dir_all(&models_dir)
+            .map_err(|error| MeaisError::io(format!("creating {}", models_dir.display()), error))?;
         self.models_dir = models_dir;
         Ok(())
     }
@@ -230,7 +223,10 @@ impl ModelStore {
     }
 
     pub fn read_model(&self, model_id: &str) -> Result<ModelDescriptor> {
-        read_descriptor(self.resolve_model_path(model_id)?.join(MODEL_DESCRIPTOR_FILE))
+        read_descriptor(
+            self.resolve_model_path(model_id)?
+                .join(MODEL_DESCRIPTOR_FILE),
+        )
     }
 
     pub fn remove_model(&self, model_id: &str) -> Result<()> {
@@ -255,9 +251,8 @@ impl ModelStore {
         validate_model_id(view_id)?;
         let view = ModelFolderView::new(name, model_ids)?;
         let directory = self.models_dir.join(view_id);
-        fs::create_dir_all(&directory).map_err(|error| {
-            MeaisError::io(format!("creating {}", directory.display()), error)
-        })?;
+        fs::create_dir_all(&directory)
+            .map_err(|error| MeaisError::io(format!("creating {}", directory.display()), error))?;
         write_json(&directory.join(VIEW_FILE), &view)?;
         Ok(directory)
     }
@@ -315,9 +310,11 @@ impl ModelStore {
         for (directory, view) in self.list_views()? {
             if model_root.starts_with(directory) {
                 views.push(view);
-            } else if view.model_ids.iter().any(|id| {
-                self.models_dir.join(id) == model_root
-            }) {
+            } else if view
+                .model_ids
+                .iter()
+                .any(|id| self.models_dir.join(id) == model_root)
+            {
                 views.push(view);
             }
         }

@@ -45,9 +45,15 @@ enum BooksCommand {
             help = "Chapter WAV files to export, in reading order"
         )]
         input_wavs: Vec<PathBuf>,
-        #[arg(long, help = "Load a saved BookProject JSON containing audio references")]
+        #[arg(
+            long,
+            help = "Load a saved BookProject JSON containing audio references"
+        )]
         project: Option<PathBuf>,
-        #[arg(long = "chapter-title", help = "Title for each input WAV, in reading order")]
+        #[arg(
+            long = "chapter-title",
+            help = "Title for each input WAV, in reading order"
+        )]
         chapter_titles: Vec<String>,
         #[arg(long, help = "Disable the ffmpeg loudnorm pass for compressed exports")]
         no_loudnorm: bool,
@@ -121,9 +127,10 @@ fn audiobook(
     json_output: bool,
 ) -> Result<()> {
     let format = parse_export_format(format)?;
-    let direct_wav = path
-        .as_ref()
-        .is_some_and(|path| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("wav")));
+    let direct_wav = path.as_ref().is_some_and(|path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
+    });
     if execute && direct_wav && input_wavs.is_empty() {
         input_wavs.push(path.clone().expect("a direct WAV path was checked"));
     }
@@ -283,12 +290,17 @@ fn plotweaver(
         Some(path) => PlotProject::load_from(path).context("loading Plotweaver project")?,
         None => PlotProject::new(title, premise),
     };
-    project.validate().context("validating Plotweaver project")?;
+    project
+        .validate()
+        .context("validating Plotweaver project")?;
     let continuity = ContinuityChecker.check_project(&project);
     let outline_request = build_outline_prompt(&project, desired_chapters);
     let markdown = render_markdown(&project);
-    let suggested_output = PlotProject::storage_dir(paths)
-        .join(format!("{}.{}", safe_file_stem(&project.title), format));
+    let suggested_output = PlotProject::storage_dir(paths).join(format!(
+        "{}.{}",
+        safe_file_stem(&project.title),
+        format
+    ));
     let value = json!({
         "project": project,
         "continuity": continuity,

@@ -173,8 +173,9 @@ impl LoraRecord {
         self.validate()?;
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| ImagesError::io(format!("creating {}", parent.display()), error))?;
+            fs::create_dir_all(parent).map_err(|error| {
+                ImagesError::io(format!("creating {}", parent.display()), error)
+            })?;
         }
         let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(path, bytes)
@@ -283,9 +284,7 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
 
-    use super::{
-        canonical_json_bytes, verify_lora_file_hash, LoraRecord, LORA_RECORD_SCHEMA_V1,
-    };
+    use super::{canonical_json_bytes, verify_lora_file_hash, LoraRecord, LORA_RECORD_SCHEMA_V1};
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use sha2::{Digest, Sha256};
@@ -295,18 +294,13 @@ mod tests {
     }
 
     fn record() -> LoraRecord {
-        LoraRecord::unsigned(
-            "a".repeat(64),
-            "z-image-turbo-fp8",
-            "subject_token",
-            12345,
-        )
+        LoraRecord::unsigned("a".repeat(64), "z-image-turbo-fp8", "subject_token", 12345)
     }
 
     #[test]
     fn canonical_json_sorts_object_keys() {
-        let bytes = canonical_json_bytes(&json!({"b": 1, "a": {"d": 2, "c": 3}}))
-            .expect("canonical JSON");
+        let bytes =
+            canonical_json_bytes(&json!({"b": 1, "a": {"d": 2, "c": 3}})).expect("canonical JSON");
         assert_eq!(
             String::from_utf8(bytes).expect("UTF-8"),
             "{\"a\":{\"c\":3,\"d\":2},\"b\":1}"
@@ -319,9 +313,7 @@ mod tests {
         let mut record = record();
         record.adult_content = true;
         record.sign(&key, "local-signing-key").expect("sign record");
-        record
-            .verify(&key.verifying_key())
-            .expect("verify record");
+        record.verify(&key.verifying_key()).expect("verify record");
         record.subject_trigger.push_str("_changed");
         assert!(record.verify(&key.verifying_key()).is_err());
     }
@@ -342,11 +334,8 @@ mod tests {
             .expect("sign record");
         let sidecar = record.write_sidecar(&lora_path).expect("write sidecar");
         assert!(sidecar.is_file());
-        let loaded = LoraRecord::read_verified_sidecar(
-            &lora_path,
-            &signing_key().verifying_key(),
-        )
-        .expect("read verified sidecar");
+        let loaded = LoraRecord::read_verified_sidecar(&lora_path, &signing_key().verifying_key())
+            .expect("read verified sidecar");
         assert_eq!(loaded.record_id, record.record_id);
         assert!(verify_lora_file_hash(&loaded, &lora_path).expect("hash check"));
     }

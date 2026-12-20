@@ -110,10 +110,7 @@ impl DatasetManifest {
                 ));
             }
             if entry.sha256.len() != 64
-                || !entry
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit())
+                || !entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(ImagesError::invalid_input(
                     "dataset entry",
@@ -174,10 +171,7 @@ pub fn scan_dataset(root: impl AsRef<Path>, mode: DatasetMode) -> Result<Dataset
             technical_issues.push(TechnicalIssue::DuplicateHash);
         }
         entries.push(DatasetEntry {
-            relative_path: path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_path_buf(),
+            relative_path: path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
             path,
             sha256,
             width,
@@ -369,11 +363,8 @@ mod tests {
 
     #[test]
     fn technical_checks_report_small_blurry_and_duplicate_images() {
-        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
-            128,
-            128,
-            Rgba([120, 120, 120, 255]),
-        ));
+        let image =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(128, 128, Rgba([120, 120, 120, 255])));
         let issues = technical_issues(&image);
         assert!(issues.contains(&TechnicalIssue::TooSmall));
         assert!(issues.contains(&TechnicalIssue::Blurry));

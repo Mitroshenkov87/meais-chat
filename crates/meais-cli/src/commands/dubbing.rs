@@ -59,14 +59,18 @@ pub async fn run(args: DubbingArgs, _paths: &MeaisPaths, json_output: bool) -> R
                 })
                 .transpose()?;
             if let Some(probe) = &probe {
-                probe.validate_for_dubbing().context("validating media probe")?;
+                probe
+                    .validate_for_dubbing()
+                    .context("validating media probe")?;
             }
             let human = format!(
                 "Command: {}\nVideo streams: {}\nAudio streams: {}\nSubtitle streams: {}",
                 command.display_command(),
                 probe.as_ref().map_or(0, |probe| probe.video_streams.len()),
                 probe.as_ref().map_or(0, |probe| probe.audio_streams.len()),
-                probe.as_ref().map_or(0, |probe| probe.subtitle_streams.len())
+                probe
+                    .as_ref()
+                    .map_or(0, |probe| probe.subtitle_streams.len())
             );
             emit(
                 json_output,
@@ -129,7 +133,8 @@ pub async fn run(args: DubbingArgs, _paths: &MeaisPaths, json_output: bool) -> R
             let human = format!(
                 "{}\nResume stage: {}\nResumable: {}",
                 status_text(&state, &checkpoint),
-                next.map(|stage| format!("{stage:?}")).unwrap_or_else(|| "none".into()),
+                next.map(|stage| format!("{stage:?}"))
+                    .unwrap_or_else(|| "none".into()),
                 next.is_some()
             );
             emit(json_output, "dubbing resume", value, human)

@@ -163,9 +163,10 @@ impl DownloadQueue {
         id: Uuid,
         progress: Option<mpsc::Sender<DownloadProgress>>,
     ) -> Result<DownloadJob> {
-        let mut job = self.job(id).await.ok_or_else(|| {
-            MeaisError::DownloadNotFound(id.to_string())
-        })?;
+        let mut job = self
+            .job(id)
+            .await
+            .ok_or_else(|| MeaisError::DownloadNotFound(id.to_string()))?;
         if job.status == DownloadStatus::Running {
             return Err(MeaisError::Download(format!(
                 "job `{id}` is already running"
@@ -222,16 +223,16 @@ impl DownloadQueue {
         let parent = job.destination.parent().ok_or_else(|| {
             MeaisError::Download("the destination must have a parent directory".into())
         })?;
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            MeaisError::io(format!("creating {}", parent.display()), error)
-        })?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| MeaisError::io(format!("creating {}", parent.display()), error))?;
 
-        if tokio::fs::try_exists(&job.destination).await.map_err(|error| {
-            MeaisError::io(
-                format!("checking {}", job.destination.display()),
-                error,
-            )
-        })? {
+        if tokio::fs::try_exists(&job.destination)
+            .await
+            .map_err(|error| {
+                MeaisError::io(format!("checking {}", job.destination.display()), error)
+            })?
+        {
             let actual = verify_file_sha256(&job.destination, &job.sha256).await?;
             job.downloaded_bytes = file_len(&job.destination).await?;
             send_progress(progress.as_ref(), job, None).await;
@@ -318,9 +319,7 @@ impl DownloadQueue {
                 .open(&partial)
                 .await
         }
-        .map_err(|error| {
-            MeaisError::io(format!("opening {}", partial.display()), error)
-        })?;
+        .map_err(|error| MeaisError::io(format!("opening {}", partial.display()), error))?;
 
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -331,21 +330,21 @@ impl DownloadQueue {
                 return Err(MeaisError::DownloadCancelled(job.id.to_string()));
             }
             let chunk = chunk?;
-            file.write_all(&chunk).await.map_err(|error| {
-                MeaisError::io(format!("writing {}", partial.display()), error)
-            })?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|error| MeaisError::io(format!("writing {}", partial.display()), error))?;
             hasher.update(&chunk);
             offset += chunk.len() as u64;
             job.downloaded_bytes = offset;
             job.updated_at = Utc::now();
             send_progress(progress.as_ref(), job, total_bytes).await;
         }
-        file.flush().await.map_err(|error| {
-            MeaisError::io(format!("flushing {}", partial.display()), error)
-        })?;
-        file.sync_all().await.map_err(|error| {
-            MeaisError::io(format!("syncing {}", partial.display()), error)
-        })?;
+        file.flush()
+            .await
+            .map_err(|error| MeaisError::io(format!("flushing {}", partial.display()), error))?;
+        file.sync_all()
+            .await
+            .map_err(|error| MeaisError::io(format!("syncing {}", partial.display()), error))?;
         drop(file);
 
         if let Some(expected_size) = job.expected_size {
@@ -378,15 +377,16 @@ fn redirect_url(base: &Url, location: &str) -> Result<Url> {
 pub async fn verify_file_sha256(path: impl AsRef<Path>, expected: &str) -> Result<bool> {
     validate_digest(expected)?;
     let path = path.as_ref();
-    let mut file = File::open(path).await.map_err(|error| {
-        MeaisError::io(format!("opening {}", path.display()), error)
-    })?;
+    let mut file = File::open(path)
+        .await
+        .map_err(|error| MeaisError::io(format!("opening {}", path.display()), error))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
-        let count = file.read(&mut buffer).await.map_err(|error| {
-            MeaisError::io(format!("reading {}", path.display()), error)
-        })?;
+        let count = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| MeaisError::io(format!("reading {}", path.display()), error))?;
         if count == 0 {
             break;
         }
@@ -395,17 +395,14 @@ pub async fn verify_file_sha256(path: impl AsRef<Path>, expected: &str) -> Resul
     Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected))
 }
 
-pub async fn atomic_replace_hash_cache(
-    target: impl AsRef<Path>,
-    contents: &[u8],
-) -> Result<()> {
+pub async fn atomic_replace_hash_cache(target: impl AsRef<Path>, contents: &[u8]) -> Result<()> {
     let target = target.as_ref();
     let parent = target.parent().ok_or_else(|| {
         MeaisError::Download("the hash cache path must have a parent directory".into())
     })?;
-    tokio::fs::create_dir_all(parent).await.map_err(|error| {
-        MeaisError::io(format!("creating {}", parent.display()), error)
-    })?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|error| MeaisError::io(format!("creating {}", parent.display()), error))?;
     let file_name = target
         .file_name()
         .unwrap_or_else(|| "hash-cache".as_ref())
@@ -416,18 +413,16 @@ pub async fn atomic_replace_hash_cache(
         .write(true)
         .open(&temporary)
         .await
-        .map_err(|error| {
-            MeaisError::io(format!("creating {}", temporary.display()), error)
-        })?;
-    file.write_all(contents).await.map_err(|error| {
-        MeaisError::io(format!("writing {}", temporary.display()), error)
-    })?;
-    file.flush().await.map_err(|error| {
-        MeaisError::io(format!("flushing {}", temporary.display()), error)
-    })?;
-    file.sync_all().await.map_err(|error| {
-        MeaisError::io(format!("syncing {}", temporary.display()), error)
-    })?;
+        .map_err(|error| MeaisError::io(format!("creating {}", temporary.display()), error))?;
+    file.write_all(contents)
+        .await
+        .map_err(|error| MeaisError::io(format!("writing {}", temporary.display()), error))?;
+    file.flush()
+        .await
+        .map_err(|error| MeaisError::io(format!("flushing {}", temporary.display()), error))?;
+    file.sync_all()
+        .await
+        .map_err(|error| MeaisError::io(format!("syncing {}", temporary.display()), error))?;
     drop(file);
     if let Err(error) = atomic_replace_with_retry(&temporary, target).await {
         let _ = tokio::fs::remove_file(&temporary).await;
@@ -467,14 +462,15 @@ async fn hash_prefix(path: &Path) -> Result<Sha256> {
     if !path.exists() {
         return Ok(hasher);
     }
-    let mut file = File::open(path).await.map_err(|error| {
-        MeaisError::io(format!("opening {}", path.display()), error)
-    })?;
+    let mut file = File::open(path)
+        .await
+        .map_err(|error| MeaisError::io(format!("opening {}", path.display()), error))?;
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
-        let count = file.read(&mut buffer).await.map_err(|error| {
-            MeaisError::io(format!("reading {}", path.display()), error)
-        })?;
+        let count = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| MeaisError::io(format!("reading {}", path.display()), error))?;
         if count == 0 {
             break;
         }
@@ -541,14 +537,20 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload.len()
                     );
-                    stream.write_all(response.as_bytes()).await.expect("headers");
+                    stream
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("headers");
                     stream.write_all(payload).await.expect("payload");
                 } else {
                     let location = format!("http://{address}/final.bin");
                     let response = format!(
                         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
-                    stream.write_all(response.as_bytes()).await.expect("redirect");
+                    stream
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("redirect");
                 }
             }
         });

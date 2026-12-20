@@ -21,12 +21,7 @@ impl ColorRgba {
     }
 
     pub const fn from_rgb_u8(r: u8, g: u8, b: u8) -> Self {
-        Self::new(
-            r as f32 / 255.0,
-            g as f32 / 255.0,
-            b as f32 / 255.0,
-            1.0,
-        )
+        Self::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
     }
 
     pub const fn with_alpha(mut self, alpha: f32) -> Self {

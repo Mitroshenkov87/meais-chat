@@ -42,10 +42,7 @@ impl WorkerEnvelope {
     }
 
     pub fn cancel(request_id: Uuid, reason: Option<String>) -> Self {
-        Self::new(
-            request_id,
-            WorkerMessage::Cancel(WorkerCancel { reason }),
-        )
+        Self::new(request_id, WorkerMessage::Cancel(WorkerCancel { reason }))
     }
 
     pub fn from_json_line(line: &str) -> Result<Self> {
@@ -290,9 +287,10 @@ impl WorkerSupervisor {
         let task_cancel = Arc::clone(&cancel);
         let spec = self.spec.clone();
         let gpu_lock = self.gpu_lock.clone();
-        let join = tokio::spawn(async move {
-            run_worker(spec, gpu_lock, request, events, task_cancel).await
-        });
+        let join =
+            tokio::spawn(
+                async move { run_worker(spec, gpu_lock, request, events, task_cancel).await },
+            );
         Ok(WorkerHandle {
             request_id,
             events: receiver,
@@ -312,9 +310,7 @@ async fn run_worker(
     let _gpu_guard = if spec.requires_gpu {
         let lock = gpu_lock.ok_or(MeaisError::MissingGpuLock)?;
         let model_id = spec.model_id.clone().ok_or_else(|| {
-            MeaisError::InvalidWorkerRequest(
-                "a GPU worker requires a model identifier".into(),
-            )
+            MeaisError::InvalidWorkerRequest("a GPU worker requires a model identifier".into())
         })?;
         let metadata = GpuLockMetadata::new(
             spec.app.clone(),
@@ -339,15 +335,17 @@ async fn run_worker(
     if let Some(directory) = &spec.current_dir {
         command.current_dir(directory);
     }
-    let mut child = command.spawn().map_err(|error| {
-        MeaisError::io(format!("spawning {}", spec.program.display()), error)
-    })?;
-    let mut stdin = child.stdin.take().ok_or_else(|| {
-        MeaisError::WorkerProtocol("worker standard input was not piped".into())
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        MeaisError::WorkerProtocol("worker standard output was not piped".into())
-    })?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| MeaisError::io(format!("spawning {}", spec.program.display()), error))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| MeaisError::WorkerProtocol("worker standard input was not piped".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MeaisError::WorkerProtocol("worker standard output was not piped".into()))?;
     let mut lines = BufReader::new(stdout).lines();
     write_envelope(&mut stdin, &request).await?;
 
@@ -437,15 +435,18 @@ async fn forward_line(
 
 async fn write_envelope(stdin: &mut ChildStdin, envelope: &WorkerEnvelope) -> Result<()> {
     let line = envelope.to_json_line()?;
-    stdin.write_all(line.as_bytes()).await.map_err(|error| {
-        MeaisError::io("writing a worker request", error)
-    })?;
-    stdin.write_all(b"\n").await.map_err(|error| {
-        MeaisError::io("terminating a worker request", error)
-    })?;
-    stdin.flush().await.map_err(|error| {
-        MeaisError::io("flushing a worker request", error)
-    })
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|error| MeaisError::io("writing a worker request", error))?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|error| MeaisError::io("terminating a worker request", error))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|error| MeaisError::io("flushing a worker request", error))
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> WorkerExitCode {

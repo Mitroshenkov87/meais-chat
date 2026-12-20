@@ -23,10 +23,7 @@ pub struct PersonLikenessPreset {
 }
 
 impl PersonLikenessPreset {
-    pub fn new(
-        name: impl Into<String>,
-        reference_images: Vec<PathBuf>,
-    ) -> Self {
+    pub fn new(name: impl Into<String>, reference_images: Vec<PathBuf>) -> Self {
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
@@ -180,7 +177,9 @@ impl QualityGateReport {
         let selected = self.selected_checkpoint.as_deref()?;
         self.checkpoints
             .iter()
-            .find(|checkpoint| checkpoint.passed && checkpoint.checkpoint_path.as_path() == selected)
+            .find(|checkpoint| {
+                checkpoint.passed && checkpoint.checkpoint_path.as_path() == selected
+            })
             .map(|checkpoint| checkpoint.checkpoint_path.as_path())
     }
 }
@@ -217,14 +216,18 @@ pub fn evaluate_checkpoints(
         if count == 0 {
             failures.push(QualityFailure::NoSamples);
         }
-        if evaluation.samples.iter().any(|sample| {
-            sample.sface_similarity < config.sface_similarity_threshold
-        }) {
+        if evaluation
+            .samples
+            .iter()
+            .any(|sample| sample.sface_similarity < config.sface_similarity_threshold)
+        {
             failures.push(QualityFailure::SFaceBelowThreshold);
         }
-        if evaluation.samples.iter().any(|sample| {
-            sample.full_figure_score < config.full_figure_score_threshold
-        }) {
+        if evaluation
+            .samples
+            .iter()
+            .any(|sample| sample.full_figure_score < config.full_figure_score_threshold)
+        {
             failures.push(QualityFailure::FullFigureBelowThreshold);
         }
         checkpoints.push(CheckpointQualityReport {
@@ -316,7 +319,10 @@ mod tests {
             Some(PathBuf::from("better.safetensors"))
         );
         assert_eq!(report.retained_checkpoints().count(), 2);
-        assert_eq!(report.rejected_checkpoints, vec![PathBuf::from("failed.safetensors")]);
+        assert_eq!(
+            report.rejected_checkpoints,
+            vec![PathBuf::from("failed.safetensors")]
+        );
     }
 
     #[test]

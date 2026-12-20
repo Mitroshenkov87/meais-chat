@@ -36,7 +36,10 @@ impl LicenseGate {
         if tokens.is_empty() {
             return LicenseDecision::Unknown;
         }
-        let mut parser = ExpressionParser { tokens, position: 0 };
+        let mut parser = ExpressionParser {
+            tokens,
+            position: 0,
+        };
         let decision = parser.parse_or();
         if parser.position == parser.tokens.len() {
             decision

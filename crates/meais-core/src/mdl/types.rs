@@ -52,7 +52,8 @@ impl ModelDescriptor {
         }
         for file in &self.files {
             validate_relative_path(&file.path)?;
-            if file.sha256.len() != 64 || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if file.sha256.len() != 64 || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
                 return Err(MeaisError::InvalidDescriptor(format!(
                     "file `{}` has an invalid SHA-256 digest",
                     file.path
@@ -237,9 +238,9 @@ pub fn validate_relative_path(path: &str) -> Result<()> {
     let candidate = Path::new(path);
     if path.is_empty()
         || candidate.is_absolute()
-        || candidate.components().any(|component| {
-            !matches!(component, Component::Normal(_) | Component::CurDir)
-        })
+        || candidate
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
     {
         return Err(MeaisError::InvalidDescriptor(format!(
             "model file path `{path}` must be relative and stay inside the model directory"
@@ -254,7 +255,9 @@ fn decode_key_or_signature(encoded: &str) -> Result<Vec<u8>> {
     }
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|error| MeaisError::Signature(format!("invalid key or signature encoding: {error}")))
+        .map_err(|error| {
+            MeaisError::Signature(format!("invalid key or signature encoding: {error}"))
+        })
 }
 
 fn default_true() -> bool {

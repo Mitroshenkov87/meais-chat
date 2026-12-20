@@ -45,11 +45,7 @@ impl SafetyPolicy {
         Self {
             allow_http: true,
             allow_private: true,
-            extra_hosts: BTreeSet::from([
-                "127.0.0.1".into(),
-                "::1".into(),
-                "localhost".into(),
-            ]),
+            extra_hosts: BTreeSet::from(["127.0.0.1".into(), "::1".into(), "localhost".into()]),
         }
     }
 
@@ -122,10 +118,10 @@ impl SafetyPolicy {
     }
 
     fn check_parts(&self, url: &str) -> Result<Url> {
-        let parsed = Url::parse(url.trim())
-            .map_err(|error| MeaisError::UnsafeUrl(error.to_string()))?;
-        let scheme_allowed = parsed.scheme() == "https"
-            || (self.allow_http && parsed.scheme() == "http");
+        let parsed =
+            Url::parse(url.trim()).map_err(|error| MeaisError::UnsafeUrl(error.to_string()))?;
+        let scheme_allowed =
+            parsed.scheme() == "https" || (self.allow_http && parsed.scheme() == "http");
         if !scheme_allowed || parsed.host_str().is_none() {
             return Err(MeaisError::UnsafeUrl(
                 "downloads must use HTTPS on a populated host".into(),
@@ -237,9 +233,9 @@ mod tests {
             .is_ok());
         assert!(policy.check("http://huggingface.co/model").is_err());
         assert!(policy
-            .check_with_resolver("https://example.com/model", |_| vec![
-                "8.8.8.8".parse().expect("IP")
-            ])
+            .check_with_resolver("https://example.com/model", |_| vec!["8.8.8.8"
+                .parse()
+                .expect("IP")])
             .is_err());
         assert!(policy
             .check("https://user:password@huggingface.co/model")
@@ -264,9 +260,12 @@ mod tests {
             "::ffff:127.0.0.1",
         ] {
             let ip: IpAddr = address.parse().expect("IP address");
-            assert!(SafetyPolicy::default()
-                .check_with_resolver(URL, |_| vec![ip])
-                .is_err(), "{address}");
+            assert!(
+                SafetyPolicy::default()
+                    .check_with_resolver(URL, |_| vec![ip])
+                    .is_err(),
+                "{address}"
+            );
         }
     }
 

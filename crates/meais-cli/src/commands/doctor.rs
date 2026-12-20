@@ -15,7 +15,9 @@ pub struct DoctorArgs {}
 
 pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Result<()> {
     let hardware = HardwareProfile::probe().context("probing hardware")?;
-    let gpu_lock = GpuLock::from_paths(paths).state().context("reading GPU lock")?;
+    let gpu_lock = GpuLock::from_paths(paths)
+        .state()
+        .context("reading GPU lock")?;
     let directories = [
         ("home", paths.home()),
         ("models", paths.models()),
@@ -50,7 +52,10 @@ pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Re
         hardware.ram.available_mb,
         gpu_lock
             .as_ref()
-            .map(|lock| format!("held by {} / {} (PID {})", lock.holder.app, lock.holder.tab, lock.holder.pid))
+            .map(|lock| format!(
+                "held by {} / {} (PID {})",
+                lock.holder.app, lock.holder.tab, lock.holder.pid
+            ))
             .unwrap_or_else(|| "free".into()),
         if healthy { "valid" } else { "invalid" },
         workers

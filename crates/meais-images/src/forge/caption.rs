@@ -99,10 +99,7 @@ impl CaptionQueue {
 
     pub fn from_dataset(dataset: &DatasetManifest) -> Self {
         let mut queue = Self::new();
-        queue.tasks = dataset
-            .training_images()
-            .map(CaptionTask::new)
-            .collect();
+        queue.tasks = dataset.training_images().map(CaptionTask::new).collect();
         queue
     }
 
@@ -124,10 +121,7 @@ impl CaptionQueue {
 
     pub fn cancel_pending(&mut self) {
         for task in &mut self.tasks {
-            if matches!(
-                task.status,
-                CaptionStatus::Queued | CaptionStatus::Running
-            ) {
+            if matches!(task.status, CaptionStatus::Queued | CaptionStatus::Running) {
                 task.status = CaptionStatus::Cancelled;
             }
         }
@@ -160,11 +154,7 @@ pub struct CaptionWorkerBridge {
 }
 
 impl CaptionWorkerBridge {
-    pub fn new(
-        mut spec: WorkerSpec,
-        model_id: impl Into<String>,
-        gpu_lock: GpuLock,
-    ) -> Self {
+    pub fn new(mut spec: WorkerSpec, model_id: impl Into<String>, gpu_lock: GpuLock) -> Self {
         let model_id = model_id.into();
         spec.app = "meais-chat".into();
         spec.tab = "images/forge/captions".into();
@@ -212,7 +202,14 @@ impl CaptionWorkerBridge {
                 },
             );
             match self
-                .run_task(&task, queue.id, index, total, progress.clone(), cancellation.clone())
+                .run_task(
+                    &task,
+                    queue.id,
+                    index,
+                    total,
+                    progress.clone(),
+                    cancellation.clone(),
+                )
                 .await
             {
                 Ok(caption) => match write_caption(&task.sidecar_path, &caption) {
@@ -411,11 +408,17 @@ fn send_progress(
 
 fn emit_log(log: WorkerLog) {
     match log.level {
-        WorkerLogLevel::Trace => tracing::trace!(target: "meais_images::captions", "{}", log.message),
-        WorkerLogLevel::Debug => tracing::debug!(target: "meais_images::captions", "{}", log.message),
+        WorkerLogLevel::Trace => {
+            tracing::trace!(target: "meais_images::captions", "{}", log.message)
+        }
+        WorkerLogLevel::Debug => {
+            tracing::debug!(target: "meais_images::captions", "{}", log.message)
+        }
         WorkerLogLevel::Info => tracing::info!(target: "meais_images::captions", "{}", log.message),
         WorkerLogLevel::Warn => tracing::warn!(target: "meais_images::captions", "{}", log.message),
-        WorkerLogLevel::Error => tracing::error!(target: "meais_images::captions", "{}", log.message),
+        WorkerLogLevel::Error => {
+            tracing::error!(target: "meais_images::captions", "{}", log.message)
+        }
     }
 }
 
@@ -444,7 +447,10 @@ mod tests {
             read_caption(&path).expect("read caption"),
             "An adult nude figure in dramatic light"
         );
-        assert_eq!(caption_sidecar_path("photo.webp"), PathBuf::from("photo.txt"));
+        assert_eq!(
+            caption_sidecar_path("photo.webp"),
+            PathBuf::from("photo.txt")
+        );
         assert!(write_caption(&path, " ").is_err());
     }
 

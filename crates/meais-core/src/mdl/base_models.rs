@@ -134,7 +134,10 @@ mod tests {
     #[test]
     fn registry_has_turbo_default_and_distinct_training_base() {
         let models = list_models();
-        assert_eq!(models.iter().map(|model| model.id).collect::<Vec<_>>(), vec!["z-image-turbo", "z-image"]);
+        assert_eq!(
+            models.iter().map(|model| model.id).collect::<Vec<_>>(),
+            vec!["z-image-turbo", "z-image"]
+        );
         assert_eq!(models.iter().filter(|model| model.default).count(), 1);
         assert_eq!(default_model(), "z-image-turbo");
         assert_eq!(models[0].licence, Some("Apache-2.0"));
@@ -145,21 +148,37 @@ mod tests {
     #[test]
     fn default_budget_selects_best_fitting_quant() {
         for model in ["moss", "z-image", "z-image-turbo"] {
-            assert_eq!(select_quant(model, MEMORY_BUDGET_GB, ModelMode::Generate).expect("generation quant"), "fp8");
-            assert_eq!(select_quant(model, MEMORY_BUDGET_GB, ModelMode::Train).expect("training quant"), "nf4");
-            assert_eq!(select_quant(model, 100.0, ModelMode::Train).expect("large budget"), "bf16");
+            assert_eq!(
+                select_quant(model, MEMORY_BUDGET_GB, ModelMode::Generate)
+                    .expect("generation quant"),
+                "fp8"
+            );
+            assert_eq!(
+                select_quant(model, MEMORY_BUDGET_GB, ModelMode::Train).expect("training quant"),
+                "nf4"
+            );
+            assert_eq!(
+                select_quant(model, 100.0, ModelMode::Train).expect("large budget"),
+                "bf16"
+            );
             assert!(select_quant(model, 1.0, ModelMode::Generate).is_err());
         }
         assert!(select_quant("unknown", 14.0, ModelMode::Generate).is_err());
         assert!(select_quant_for_mode("moss", 14.0, "edit").is_err());
-        assert_eq!(model_peak_gb("z-image", ModelMode::Train, "nf4"), Some(12.0));
+        assert_eq!(
+            model_peak_gb("z-image", ModelMode::Train, "nf4"),
+            Some(12.0)
+        );
     }
 
     #[test]
     fn lora_base_tags_follow_the_z_image_family() {
         assert_eq!(normalize_base(None).expect("untagged"), "z-image");
         assert_eq!(normalize_base(Some(" ")).expect("empty"), "z-image");
-        assert_eq!(normalize_base(Some("Z-Image-Turbo")).expect("Turbo"), "z-image");
+        assert_eq!(
+            normalize_base(Some("Z-Image-Turbo")).expect("Turbo"),
+            "z-image"
+        );
         assert_eq!(normalize_base(Some("MOSS")).expect("other family"), "moss");
         assert!(normalize_base(Some("sdxl")).is_err());
         assert!(lora_base_matches(None, "z-image-turbo").expect("untagged match"));

@@ -14,11 +14,7 @@ pub struct OnnxRuntime {
 }
 
 impl OnnxRuntime {
-    pub fn new(
-        version: impl Into<String>,
-        max_opset: u32,
-        provider: impl Into<String>,
-    ) -> Self {
+    pub fn new(version: impl Into<String>, max_opset: u32, provider: impl Into<String>) -> Self {
         Self {
             version: version.into(),
             max_opset,
@@ -173,8 +169,7 @@ pub fn version_matches(version: &str, spec: &str) -> Result<bool> {
             Operator::Compatible => {
                 ordering != Ordering::Less
                     && have.len() >= want.len().saturating_sub(1)
-                    && have[..want.len().saturating_sub(1)]
-                        == want[..want.len().saturating_sub(1)]
+                    && have[..want.len().saturating_sub(1)] == want[..want.len().saturating_sub(1)]
             }
         };
         if !matches {
@@ -226,7 +221,10 @@ fn numeric_parts(version: &str) -> Option<Vec<u64>> {
             digits.push(character);
             continue;
         }
-        if character == '.' && !digits.is_empty() && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+        if character == '.'
+            && !digits.is_empty()
+            && chars.peek().is_some_and(|c| c.is_ascii_digit())
+        {
             parts.push(digits.parse().ok()?);
             digits.clear();
             continue;
@@ -283,9 +281,7 @@ mod tests {
         assert_eq!(parse_opset_from_name("model.onnx"), None);
         let mut artifact = OnnxPrebuilt::new("model-opset19.onnx", ">=1", 17);
         artifact.opset = None;
-        artifact
-            .metadata
-            .insert("opset".into(), "18".into());
+        artifact.metadata.insert("opset".into(), "18".into());
         assert_eq!(artifact.artifact_opset(), Some(18));
         artifact.metadata.clear();
         assert_eq!(artifact.artifact_opset(), Some(19));
@@ -317,11 +313,9 @@ mod tests {
         )
         .expect("selection")
         .is_none());
-        assert!(stale_reason(
-            Some(&OnnxRuntime::new("1.19", 21, "cpu")),
-            ">=1.20",
-            17
-        )
-        .contains("installed 1.19"));
+        assert!(
+            stale_reason(Some(&OnnxRuntime::new("1.19", 21, "cpu")), ">=1.20", 17)
+                .contains("installed 1.19")
+        );
     }
 }

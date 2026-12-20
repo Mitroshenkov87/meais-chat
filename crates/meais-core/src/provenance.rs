@@ -84,9 +84,8 @@ impl ProvenanceRecord {
     pub fn write_to(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                MeaisError::io(format!("creating {}", parent.display()), error)
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|error| MeaisError::io(format!("creating {}", parent.display()), error))?;
         }
         let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(path, bytes)

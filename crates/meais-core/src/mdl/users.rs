@@ -241,7 +241,9 @@ mod tests {
         .expect("users file");
         let users = ModelUsers::from_file(&path);
         users.register("model", "second-app").expect("register");
-        users.register("legacy", "new-app").expect("legacy register");
+        users
+            .register("legacy", "new-app")
+            .expect("legacy register");
         users.register("other", "canvas").expect("object register");
         assert_eq!(users.users("model"), vec!["first-app", "second-app"]);
         assert_eq!(users.count("legacy"), 1);
@@ -250,7 +252,9 @@ mod tests {
         assert_eq!(saved["legacy"]["legacy"], true);
         users.unregister("model", "first-app").expect("unregister");
         assert_eq!(users.users("model"), vec!["second-app"]);
-        users.unregister("legacy", "new-app").expect("legacy unregister");
+        users
+            .unregister("legacy", "new-app")
+            .expect("legacy unregister");
         assert_eq!(load_users(&path)["legacy"]["legacy"], true);
         assert_eq!(users.count("legacy"), 1);
     }

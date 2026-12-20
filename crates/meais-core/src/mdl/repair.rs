@@ -88,9 +88,7 @@ pub fn repair_store(
                     row.state = RepairState::Corrupt;
                     report.corrupt += 1;
                     if options.quarantine_corrupt && !options.dry_run {
-                        report
-                            .quarantined
-                            .push(quarantine(models_dir, &blob)?);
+                        report.quarantined.push(quarantine(models_dir, &blob)?);
                     }
                 }
                 if let Some(source) = candidates.find(&descriptor.id, file) {
@@ -134,9 +132,8 @@ fn quarantine(models_dir: &Path, blob: &Path) -> Result<PathBuf> {
         ));
     }
     let directory = models_dir.join("quarantine");
-    fs::create_dir_all(&directory).map_err(|error| {
-        MeaisError::io(format!("creating {}", directory.display()), error)
-    })?;
+    fs::create_dir_all(&directory)
+        .map_err(|error| MeaisError::io(format!("creating {}", directory.display()), error))?;
     let name = blob
         .file_name()
         .unwrap_or_else(|| "corrupt-blob".as_ref())
@@ -144,20 +141,20 @@ fn quarantine(models_dir: &Path, blob: &Path) -> Result<PathBuf> {
     let destination = directory.join(format!("{name}.{}", uuid::Uuid::new_v4()));
     fs::rename(blob, &destination).map_err(|error| {
         MeaisError::io(
-            format!("quarantining {} as {}", blob.display(), destination.display()),
+            format!(
+                "quarantining {} as {}",
+                blob.display(),
+                destination.display()
+            ),
             error,
         )
     })?;
     let marker = verified_marker(blob);
     if marker.is_file() {
-        let marker_destination = directory.join(format!(
-            "{}.verified.{}",
-            name,
-            uuid::Uuid::new_v4()
-        ));
-        fs::rename(&marker, marker_destination).map_err(|error| {
-            MeaisError::io(format!("quarantining {}", marker.display()), error)
-        })?;
+        let marker_destination =
+            directory.join(format!("{}.verified.{}", name, uuid::Uuid::new_v4()));
+        fs::rename(&marker, marker_destination)
+            .map_err(|error| MeaisError::io(format!("quarantining {}", marker.display()), error))?;
     }
     Ok(destination)
 }
@@ -291,12 +288,10 @@ pub fn cleanup_store(
             && options.remove_orphans
         {
             Some(CleanupKind::VerifiedMarker)
-        } else if options.remove_partials
-            && (name.ends_with(".part") || name.ends_with(".partial"))
+        } else if options.remove_partials && (name.ends_with(".part") || name.ends_with(".partial"))
         {
             Some(CleanupKind::Partial)
-        } else if options.remove_partials
-            && (name.ends_with(".tmp") || name.ends_with(".adopting"))
+        } else if options.remove_partials && (name.ends_with(".tmp") || name.ends_with(".adopting"))
         {
             Some(CleanupKind::Temporary)
         } else {
@@ -321,7 +316,9 @@ pub fn cleanup_store(
             removed,
         });
     }
-    report.entries.sort_by(|left, right| left.path.cmp(&right.path));
+    report
+        .entries
+        .sort_by(|left, right| left.path.cmp(&right.path));
     Ok(report)
 }
 
@@ -371,12 +368,14 @@ impl RepairCandidates {
                     }
                 }
             }
-            for entry in WalkDir::new(&root).follow_links(false).into_iter().filter_entry(
-                |entry| {
+            for entry in WalkDir::new(&root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|entry| {
                     let path = entry.path();
                     path != blobs && path != quarantine
-                },
-            ) {
+                })
+            {
                 let entry = entry?;
                 if !entry.file_type().is_file() {
                     continue;
@@ -405,9 +404,10 @@ impl RepairCandidates {
             return Some(path.clone());
         }
         let name = Path::new(&file.path).file_name()?.to_str()?;
-        self.by_name.get(name)?.iter().find_map(|(path, size)| {
-            (*size == file.size_bytes).then_some(path.clone())
-        })
+        self.by_name
+            .get(name)?
+            .iter()
+            .find_map(|(path, size)| (*size == file.size_bytes).then_some(path.clone()))
     }
 }
 
@@ -418,7 +418,9 @@ mod tests {
 
     use sha2::{Digest, Sha256};
 
-    use super::{cleanup_store, repair_store, CleanupKind, CleanupOptions, RepairOptions, RepairState};
+    use super::{
+        cleanup_store, repair_store, CleanupKind, CleanupOptions, RepairOptions, RepairState,
+    };
     use crate::mdl::types::{LicenseInfo, ModelDescriptor, ModelFile, ModelKind, MODEL_SCHEMA};
 
     fn descriptor(payload: &[u8]) -> ModelDescriptor {
@@ -464,7 +466,10 @@ mod tests {
         assert!(report.ready);
         assert_eq!(report.adopted, 1);
         assert_eq!(report.files[0].state, RepairState::Adopted);
-        assert_eq!(fs::read(&source).expect("source unchanged"), b"valid weights");
+        assert_eq!(
+            fs::read(&source).expect("source unchanged"),
+            b"valid weights"
+        );
         assert!(models.join("refs/index.json").is_file());
         let again = repair_store(&models, &descriptors, &[], RepairOptions::default())
             .expect("second repair");

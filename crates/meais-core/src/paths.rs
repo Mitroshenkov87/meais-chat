@@ -88,19 +88,29 @@ impl MeaisPaths {
 fn default_home() -> Result<PathBuf> {
     if let Some(value) = env::var_os("LOCALAPPDATA") {
         if !value.is_empty() {
-            return Ok(compatible_home(PathBuf::from(value), "MEAIS", "MEAIS Suite"));
+            return Ok(compatible_home(
+                PathBuf::from(value),
+                "MEAIS",
+                "MEAIS Suite",
+            ));
         }
     }
     BaseDirs::new()
         .map(|dirs| compatible_home(dirs.data_local_dir(), "MEAIS", "MEAIS Suite"))
-        .ok_or_else(|| MeaisError::PathResolution("the local application data directory is unavailable".into()))
+        .ok_or_else(|| {
+            MeaisError::PathResolution("the local application data directory is unavailable".into())
+        })
 }
 
 #[cfg(not(windows))]
 fn default_home() -> Result<PathBuf> {
     if let Some(value) = env::var_os("XDG_DATA_HOME") {
         if !value.is_empty() {
-            return Ok(compatible_home(PathBuf::from(value), "meais", "meais-suite"));
+            return Ok(compatible_home(
+                PathBuf::from(value),
+                "meais",
+                "meais-suite",
+            ));
         }
     }
     BaseDirs::new()
@@ -129,12 +139,18 @@ mod tests {
         let current = base.path().join("meais");
         let legacy = base.path().join("meais-suite");
 
-        assert_eq!(compatible_home(base.path(), "meais", "meais-suite"), current);
+        assert_eq!(
+            compatible_home(base.path(), "meais", "meais-suite"),
+            current
+        );
 
         std::fs::create_dir(&legacy).unwrap();
         assert_eq!(compatible_home(base.path(), "meais", "meais-suite"), legacy);
 
         std::fs::create_dir(&current).unwrap();
-        assert_eq!(compatible_home(base.path(), "meais", "meais-suite"), current);
+        assert_eq!(
+            compatible_home(base.path(), "meais", "meais-suite"),
+            current
+        );
     }
 }

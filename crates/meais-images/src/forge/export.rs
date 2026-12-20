@@ -17,8 +17,7 @@ use crate::{ImagesError, Result};
 pub const ADULT_CONTENT_KEY: &str = "meais.lora.adult_content";
 pub const TRIGGER_KEY: &str = "meais.subject.trigger";
 pub const REAL_PERSON_KEY: &str = "meais.subject.real_person";
-pub const REAL_PERSON_PERMISSION_KEY: &str =
-    "meais.subject.real_person_permission_confirmed";
+pub const REAL_PERSON_PERMISSION_KEY: &str = "meais.subject.real_person_permission_confirmed";
 pub const LORA_BASE_KEY: &str = "meais.lora.base";
 pub const LORA_TRAINING_MODE_KEY: &str = "meais.lora.training_mode";
 pub const EXPORT_MANIFEST_SCHEMA: &str = "meais-forge-export/1";
@@ -111,15 +110,9 @@ pub struct LoraExport {
 
 pub fn metadata(project: &LoraExportProject) -> BTreeMap<String, String> {
     BTreeMap::from([
-        (
-            ADULT_CONTENT_KEY.into(),
-            project.adult_content.to_string(),
-        ),
+        (ADULT_CONTENT_KEY.into(), project.adult_content.to_string()),
         (TRIGGER_KEY.into(), project.subject_trigger.clone()),
-        (
-            REAL_PERSON_KEY.into(),
-            project.real_person.to_string(),
-        ),
+        (REAL_PERSON_KEY.into(), project.real_person.to_string()),
         (
             REAL_PERSON_PERMISSION_KEY.into(),
             project.real_person_permission_confirmed.to_string(),
@@ -141,9 +134,8 @@ pub fn export_lora(
     project.validate()?;
     let checkpoint = checkpoint.as_ref();
     let output_dir = output_dir.as_ref();
-    fs::create_dir_all(output_dir).map_err(|error| {
-        ImagesError::io(format!("creating {}", output_dir.display()), error)
-    })?;
+    fs::create_dir_all(output_dir)
+        .map_err(|error| ImagesError::io(format!("creating {}", output_dir.display()), error))?;
     let lora_path = output_dir.join(&project.name).with_extension("safetensors");
     let export_metadata = metadata(project);
     write_metadata(checkpoint, &lora_path, export_metadata.clone())?;
@@ -208,19 +200,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .write(true)
             .open(&temporary)
-            .map_err(|error| {
-                ImagesError::io(format!("creating {}", temporary.display()), error)
-            })?;
-        file.write_all(bytes).map_err(|error| {
-            ImagesError::io(format!("writing {}", temporary.display()), error)
-        })?;
-        file.sync_all().map_err(|error| {
-            ImagesError::io(format!("syncing {}", temporary.display()), error)
-        })?;
+            .map_err(|error| ImagesError::io(format!("creating {}", temporary.display()), error))?;
+        file.write_all(bytes)
+            .map_err(|error| ImagesError::io(format!("writing {}", temporary.display()), error))?;
+        file.sync_all()
+            .map_err(|error| ImagesError::io(format!("syncing {}", temporary.display()), error))?;
         drop(file);
-        fs::rename(&temporary, path).map_err(|error| {
-            ImagesError::io(format!("publishing {}", path.display()), error)
-        })?;
+        fs::rename(&temporary, path)
+            .map_err(|error| ImagesError::io(format!("publishing {}", path.display()), error))?;
         Ok(())
     })();
     if result.is_err() {
@@ -280,10 +267,9 @@ mod tests {
             .verify(&key.verifying_key())
             .expect("record signature");
         assert!(verify_lora_file_hash(&export.record, &export.lora_path).expect("hash"));
-        let manifest: LoraExportManifest = serde_json::from_slice(
-            &std::fs::read(&export.manifest_path).expect("manifest bytes"),
-        )
-        .expect("manifest JSON");
+        let manifest: LoraExportManifest =
+            serde_json::from_slice(&std::fs::read(&export.manifest_path).expect("manifest bytes"))
+                .expect("manifest JSON");
         assert_eq!(manifest.schema, EXPORT_MANIFEST_SCHEMA);
         assert_eq!(manifest.lora_sha256, export.record.lora_sha256);
     }

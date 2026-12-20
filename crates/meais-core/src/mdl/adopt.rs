@@ -35,12 +35,7 @@ impl AdoptFile {
 
     pub fn validate(&self) -> Result<()> {
         validate_relative_path(&self.path)?;
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(MeaisError::InvalidDescriptor(format!(
                 "file `{}` has an invalid SHA-256 digest",
                 self.path
@@ -185,7 +180,9 @@ pub fn adopt_local_files_with_options(
             report.entries.push(entry);
             continue;
         }
-        if regular_file(&blob) && fs::metadata(&blob).map(|meta| meta.len()).ok() == Some(file.size_bytes) {
+        if regular_file(&blob)
+            && fs::metadata(&blob).map(|meta| meta.len()).ok() == Some(file.size_bytes)
+        {
             if file_sha256(&blob)? == file.sha256 {
                 write_verified_marker(&blob, &file.sha256)?;
                 entry.state = AdoptState::Reused;
@@ -303,9 +300,8 @@ pub(crate) fn place_blob(source: &Path, blob: &Path) -> Result<AdoptMethod> {
             .to_string_lossy()
     ));
     if temporary.exists() || temporary.is_symlink() {
-        fs::remove_file(&temporary).map_err(|error| {
-            MeaisError::io(format!("removing {}", temporary.display()), error)
-        })?;
+        fs::remove_file(&temporary)
+            .map_err(|error| MeaisError::io(format!("removing {}", temporary.display()), error))?;
     }
     let result = (|| -> Result<AdoptMethod> {
         let method = match fs::hard_link(&source, &temporary) {
@@ -317,9 +313,8 @@ pub(crate) fn place_blob(source: &Path, blob: &Path) -> Result<AdoptMethod> {
                 AdoptMethod::Copy
             }
         };
-        fs::rename(&temporary, blob).map_err(|error| {
-            MeaisError::io(format!("publishing {}", blob.display()), error)
-        })?;
+        fs::rename(&temporary, blob)
+            .map_err(|error| MeaisError::io(format!("publishing {}", blob.display()), error))?;
         Ok(method)
     })();
     if result.is_err() {
@@ -440,8 +435,7 @@ impl Candidates {
             for file in files {
                 let candidate = root.join(&file.path);
                 if candidate.is_file()
-                    && fs::metadata(&candidate).map(|meta| meta.len()).ok()
-                        == Some(file.size_bytes)
+                    && fs::metadata(&candidate).map(|meta| meta.len()).ok() == Some(file.size_bytes)
                 {
                     direct
                         .entry((file.model_id.clone(), file.path.clone()))
@@ -473,9 +467,10 @@ impl Candidates {
             return Some(path);
         }
         let name = Path::new(&file.path).file_name()?.to_str()?;
-        self.by_name.get(name)?.iter().find_map(|(path, size)| {
-            (*size == file.size_bytes).then_some(path)
-        })
+        self.by_name
+            .get(name)?
+            .iter()
+            .find_map(|(path, size)| (*size == file.size_bytes).then_some(path))
     }
 }
 
@@ -521,17 +516,12 @@ mod tests {
         assert_eq!(fs::read(&good).expect("source after adoption"), before);
         assert_eq!(report.entries[0].method, Some(AdoptMethod::Hardlink));
         assert_eq!(
-            fs::read(models.join("blobs").join(digest(b"good-weights")))
-                .expect("adopted blob"),
+            fs::read(models.join("blobs").join(digest(b"good-weights"))).expect("adopted blob"),
             b"good-weights"
         );
-        let again = adopt_local_files_with_options(
-            &models,
-            &files,
-            &[sources],
-            AdoptOptions::default(),
-        )
-        .expect("second adoption");
+        let again =
+            adopt_local_files_with_options(&models, &files, &[sources], AdoptOptions::default())
+                .expect("second adoption");
         assert_eq!(again.count(AdoptState::Reused), 2);
         assert_eq!(again.count(AdoptState::Adopted), 0);
     }

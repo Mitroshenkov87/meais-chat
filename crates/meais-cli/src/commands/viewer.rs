@@ -121,9 +121,16 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
             config.naming_template = naming_template;
             config.overwrite = parse_overwrite(&overwrite)?;
             config.dry_run = true;
-            let converter = BatchConverter::new(config).context("validating batch configuration")?;
-            let inputs = index.entries().iter().map(|entry| entry.path.clone()).collect::<Vec<_>>();
-            let plan = converter.plan(&inputs).context("building batch conversion plan")?;
+            let converter =
+                BatchConverter::new(config).context("validating batch configuration")?;
+            let inputs = index
+                .entries()
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>();
+            let plan = converter
+                .plan(&inputs)
+                .context("building batch conversion plan")?;
             let human = format!(
                 "Folder: {}\nInputs: {}\nPlanned: {}\nSkipped: {}\nOutput format: {}\nDry run: {}",
                 folder.display(),
@@ -148,7 +155,13 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 8 => EnlargeScale::X8,
                 _ => anyhow::bail!("Enlarge scale must be 4 or 8"),
             };
-            let output_format = match output.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+            let output_format = match output
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "png" => EnlargeOutputFormat::Png,
                 "avif" => EnlargeOutputFormat::Avif,
                 _ => anyhow::bail!("Enlarge output must end in .png or .avif"),
@@ -167,7 +180,9 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 meais_core::worker::WorkerSpec::new("python3"),
                 meais_core::gpu_lock::GpuLock::from_paths(paths),
             );
-            let worker_request = bridge.worker_request(&request).context("building Enlarge worker request")?;
+            let worker_request = bridge
+                .worker_request(&request)
+                .context("building Enlarge worker request")?;
             let human = format!(
                 "Operation: {}\nInput: {}\nOutput: {}\nScale: {}×\nTile size: {}\nFace enhance: {}",
                 worker_request.operation,
@@ -177,7 +192,12 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 request.tile_size,
                 request.face_enhance
             );
-            emit(json_output, "viewer enlarge", json!({"request": request, "worker_request": worker_request}), human)
+            emit(
+                json_output,
+                "viewer enlarge",
+                json!({"request": request, "worker_request": worker_request}),
+                human,
+            )
         }
         ViewerCommand::Clarity {
             input,
@@ -203,7 +223,9 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 meais_core::worker::WorkerSpec::new("python3"),
                 meais_core::gpu_lock::GpuLock::from_paths(paths),
             );
-            let worker_request = bridge.worker_request(&request).context("building Clarity worker request")?;
+            let worker_request = bridge
+                .worker_request(&request)
+                .context("building Clarity worker request")?;
             let human = format!(
                 "Operation: {}\nInput: {}\nOutput: {}\nMedia: {:?}\nDynamic range: {:?}\nDenoise: {}\nDeblock: {}\nSharpen: {}\nGenerated detail: {}",
                 worker_request.operation,
@@ -216,7 +238,12 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 request.sharpen_strength,
                 request.generative_detail
             );
-            emit(json_output, "viewer clarity", json!({"request": request, "worker_request": worker_request}), human)
+            emit(
+                json_output,
+                "viewer clarity",
+                json!({"request": request, "worker_request": worker_request}),
+                human,
+            )
         }
     }
 }

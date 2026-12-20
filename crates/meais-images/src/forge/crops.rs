@@ -158,10 +158,14 @@ pub fn probe_webp(bytes: &[u8]) -> Result<WebPInfo> {
             "invalid or unsupported WebP container",
         ));
     }
-    let declared = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| {
-        ImagesError::invalid_input("WebP probe", "invalid RIFF length")
-    })?) as usize;
-    let complete = declared.checked_add(8).is_some_and(|end| end <= bytes.len());
+    let declared = u32::from_le_bytes(
+        bytes[4..8]
+            .try_into()
+            .map_err(|_| ImagesError::invalid_input("WebP probe", "invalid RIFF length"))?,
+    ) as usize;
+    let complete = declared
+        .checked_add(8)
+        .is_some_and(|end| end <= bytes.len());
     let end = declared
         .checked_add(8)
         .filter(|end| *end <= bytes.len())
@@ -188,10 +192,7 @@ pub fn probe_webp(bytes: &[u8]) -> Result<WebPInfo> {
         match name {
             b"VP8X" if payload.len() >= 10 => {
                 animated |= payload[0] & 0x02 != 0;
-                dimensions = Some((
-                    1 + read_u24(&payload[4..7]),
-                    1 + read_u24(&payload[7..10]),
-                ));
+                dimensions = Some((1 + read_u24(&payload[4..7]), 1 + read_u24(&payload[7..10])));
             }
             b"ANIM" | b"ANMF" => animated = true,
             b"VP8L" => {
@@ -254,9 +255,8 @@ pub fn prepare_dataset_with_hints(
         ));
     }
     let output_dir = output_dir.as_ref();
-    fs::create_dir_all(output_dir).map_err(|error| {
-        ImagesError::io(format!("creating {}", output_dir.display()), error)
-    })?;
+    fs::create_dir_all(output_dir)
+        .map_err(|error| ImagesError::io(format!("creating {}", output_dir.display()), error))?;
     let mut report = PrepareReport::default();
     let mut hashes = BTreeMap::<String, PathBuf>::new();
     for source in sources {
@@ -289,10 +289,7 @@ fn prepare_one(
     let decoded = image::load_from_memory(&imported.bytes)?;
     let mut issues = technical_issues(&decoded);
     let digest = hex::encode(Sha256::digest(&imported.bytes));
-    if hashes
-        .insert(digest, imported.source.clone())
-        .is_some()
-    {
+    if hashes.insert(digest, imported.source.clone()).is_some() {
         issues.push(TechnicalIssue::DuplicateHash);
     }
     let figure = figure_rect(&decoded);
@@ -501,19 +498,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .write(true)
             .open(&temporary)
-            .map_err(|error| {
-                ImagesError::io(format!("creating {}", temporary.display()), error)
-            })?;
-        file.write_all(bytes).map_err(|error| {
-            ImagesError::io(format!("writing {}", temporary.display()), error)
-        })?;
-        file.sync_all().map_err(|error| {
-            ImagesError::io(format!("syncing {}", temporary.display()), error)
-        })?;
+            .map_err(|error| ImagesError::io(format!("creating {}", temporary.display()), error))?;
+        file.write_all(bytes)
+            .map_err(|error| ImagesError::io(format!("writing {}", temporary.display()), error))?;
+        file.sync_all()
+            .map_err(|error| ImagesError::io(format!("syncing {}", temporary.display()), error))?;
         drop(file);
-        fs::rename(&temporary, path).map_err(|error| {
-            ImagesError::io(format!("publishing {}", path.display()), error)
-        })?;
+        fs::rename(&temporary, path)
+            .map_err(|error| ImagesError::io(format!("publishing {}", path.display()), error))?;
         Ok(())
     })();
     if result.is_err() {
@@ -611,7 +603,10 @@ mod tests {
         assert_eq!(report.prepared, 3);
         assert!(report.skipped.is_empty());
         for file in &report.files {
-            assert_eq!(file.extension().and_then(|value| value.to_str()), Some("webp"));
+            assert_eq!(
+                file.extension().and_then(|value| value.to_str()),
+                Some("webp")
+            );
             let decoded = image::open(file).expect("prepared image");
             assert!(decoded.width().min(decoded.height()) >= 512);
         }
@@ -647,7 +642,10 @@ mod tests {
         assert!(report.photos[1]
             .technical_issues
             .contains(&TechnicalIssue::DuplicateHash));
-        assert!(report.photos.iter().all(|photo| photo.crops[0].format == PreparedFormat::Webp));
+        assert!(report
+            .photos
+            .iter()
+            .all(|photo| photo.crops[0].format == PreparedFormat::Webp));
     }
 
     #[test]
@@ -664,7 +662,11 @@ mod tests {
         assert_eq!(report.imported, 0);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.files.is_empty());
-        assert!(!directory.path().join("prepared").join("broken.png").exists());
+        assert!(!directory
+            .path()
+            .join("prepared")
+            .join("broken.png")
+            .exists());
     }
 
     #[test]

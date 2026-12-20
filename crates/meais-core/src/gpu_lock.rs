@@ -147,7 +147,11 @@ impl GpuLock {
                     MeaisError::io(format!("creating {}", parent.display()), error)
                 })?;
             }
-            match OpenOptions::new().create_new(true).write(true).open(&self.path) {
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&self.path)
+            {
                 Ok(mut file) => {
                     let lock_file = GpuLockFile {
                         schema: GPU_LOCK_SCHEMA.into(),
@@ -278,9 +282,8 @@ impl GpuLockGuard {
             return Ok(());
         }
         self.metadata.heartbeat_at = Utc::now();
-        let current = fs::read(&self.path).map_err(|error| {
-            MeaisError::io(format!("reading {}", self.path.display()), error)
-        })?;
+        let current = fs::read(&self.path)
+            .map_err(|error| MeaisError::io(format!("reading {}", self.path.display()), error))?;
         let mut lock_file: GpuLockFile = serde_json::from_slice(&current)?;
         if !same_holder(&lock_file.metadata, &self.metadata) {
             return Err(MeaisError::InvalidGpuLock(
@@ -294,15 +297,11 @@ impl GpuLockGuard {
             .write(true)
             .truncate(true)
             .open(&self.path)
-            .map_err(|error| {
-                MeaisError::io(format!("opening {}", self.path.display()), error)
-            })?;
-        file.write_all(&bytes).map_err(|error| {
-            MeaisError::io(format!("writing {}", self.path.display()), error)
-        })?;
-        file.sync_all().map_err(|error| {
-            MeaisError::io(format!("syncing {}", self.path.display()), error)
-        })
+            .map_err(|error| MeaisError::io(format!("opening {}", self.path.display()), error))?;
+        file.write_all(&bytes)
+            .map_err(|error| MeaisError::io(format!("writing {}", self.path.display()), error))?;
+        file.sync_all()
+            .map_err(|error| MeaisError::io(format!("syncing {}", self.path.display()), error))
     }
 
     pub fn release(&mut self) -> Result<()> {
