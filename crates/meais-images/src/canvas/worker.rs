@@ -202,7 +202,7 @@ impl CanvasWorkerBridge {
             .into_iter()
             .flatten()
         {
-            ensure_image_allowed(job.adult_context, path, self.age_estimator.as_ref())?;
+            ensure_image_allowed(job.adult_context, path, self.age_estimator.as_ref(), None)?;
         }
         Ok(())
     }
@@ -212,7 +212,7 @@ impl CanvasWorkerBridge {
             return Ok(());
         }
         for path in paths {
-            ensure_image_allowed(context, path, self.age_estimator.as_ref())?;
+            ensure_image_allowed(context, path, self.age_estimator.as_ref(), None)?;
         }
         Ok(())
     }
@@ -308,7 +308,10 @@ mod tests {
         bridge(30.0)
             .check_job_inputs(&job)
             .expect("adult source accepted");
-        assert!(bridge(17.0).check_job_inputs(&job).is_err());
+        bridge(17.0)
+            .check_job_inputs(&job)
+            .expect("seventeen-year-old estimate accepted");
+        assert!(bridge(14.0).check_job_inputs(&job).is_err());
     }
 
     #[test]

@@ -244,15 +244,24 @@ fn forge(
                 ui.label("Loads the source adapter and trains additional steps at a lower learning rate.");
             }
             LoraTrainingMode::Correct => {
-                ui.label("Uses a small image-and-caption correction dataset; every image needs a caption.");
+                ui.label("Uses a small image-and-caption correction dataset.");
             }
             LoraTrainingMode::MakeCensored => {
-                ui.label("Uses clothed images; every caption must name the clothing.");
+                ui.label("Trains the source adapter toward clothed outputs.");
             }
             LoraTrainingMode::MakeUncensored => {
                 ui.label("Requires a scanned image dataset and restricted-adult age checks.");
             }
         }
+        let mut has_model_age = state.training.model_age.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut has_model_age, "Model age").changed() {
+                state.training.model_age = has_model_age.then_some(18);
+            }
+            if let Some(model_age) = state.training.model_age.as_mut() {
+                ui.add(DragValue::new(model_age).range(0..=120));
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 DragValue::new(&mut state.training.steps)

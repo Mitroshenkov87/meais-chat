@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::canvas::spec::{random_seed, OutputFormat, DEFAULT_BASE_MODEL_ID};
 use crate::forge::dataset::{scan_dataset, DatasetManifest, DatasetMode};
-use crate::policy::{ensure_image_allowed, AdultContext, AgeEstimator};
+use crate::policy::{evaluate_image, validate_declared_age, AdultContext, AgeEstimator};
 use crate::{CancellationToken, ImagesError, Result};
 
 pub const TRAINING_OPERATION: &str = "forgecraft.forge.train_lora";
@@ -172,6 +172,7 @@ pub struct LoraTrainingConfig {
     pub source_lora: PathBuf,
     pub dataset_root: PathBuf,
     pub dataset_mode: DatasetMode,
+    pub model_age: Option<u8>,
     pub base_model: BaseModelKind,
     pub output_directory: PathBuf,
     pub output_path: PathBuf,
@@ -197,6 +198,7 @@ impl Default for LoraTrainingConfig {
             source_lora: PathBuf::new(),
             dataset_root: PathBuf::new(),
             dataset_mode: DatasetMode::Simple,
+            model_age: None,
             base_model: BaseModelKind::ZImageTurboWithDeDistill,
             output_directory: PathBuf::new(),
             output_path: PathBuf::new(),
@@ -228,6 +230,14 @@ impl LoraTrainingConfig {
 
     pub fn seed_display(&self) -> String {
         self.training_seed.to_string()
+    }
+
+    fn effective_adult_context(&self) -> AdultContext {
+        if self.mode == LoraTrainingMode::MakeUncensored {
+            AdultContext::Sexual
+        } else {
+            self.adult_context
+        }
     }
 
     pub fn preview_format(&self) -> OutputFormat {
@@ -304,13 +314,15 @@ impl LoraTrainingConfig {
                 "Make uncensored requires a dataset containing images",
             ));
         }
-        if self.dataset_root.as_os_str().is_empty() || self.output_directory.as_os_str().is_empty()
+        if (self.mode == LoraTrainingMode::New && self.dataset_root.as_os_str().is_empty())
+            || self.output_directory.as_os_str().is_empty()
         {
             return Err(ImagesError::invalid_input(
                 "training configuration",
                 "dataset and output directories must be populated",
             ));
         }
+        validate_declared_age(self.effective_adult_context(), self.model_age)?;
         if self.mode.requires_source() {
             self.validate_source_compatibility()?;
             if paths_refer_to_same_file(&self.source_lora, &self.resolved_output_path()) {
@@ -637,7 +649,11 @@ impl ForgeTrainingBridge {
 
     pub fn preflight(&self, config: &LoraTrainingConfig) -> Result<DatasetManifest> {
         config.validate()?;
-        let dataset = scan_dataset(&config.dataset_root, config.dataset_mode)?;
+        let dataset = if config.dataset_root.as_os_str().is_empty() {
+            DatasetManifest::empty(config.dataset_mode)
+        } else {
+            scan_dataset(&config.dataset_root, config.dataset_mode)?
+        };
         self.check_dataset_policy(config, &dataset)?;
         Ok(dataset)
     }
@@ -778,16 +794,29 @@ impl ForgeTrainingBridge {
         config: &LoraTrainingConfig,
         dataset: &DatasetManifest,
     ) -> Result<()> {
-        let adult_context = if config.mode == LoraTrainingMode::MakeUncensored {
-            AdultContext::Sexual
-        } else {
-            config.adult_context
-        };
+        let adult_context = config.effective_adult_context();
         if !adult_context.is_sexual() {
             return Ok(());
         }
+        let mut checked = 0usize;
+        let mut flagged = 0usize;
         for image_path in dataset.training_images() {
-            ensure_image_allowed(adult_context, image_path, self.age_estimator.as_ref())?;
+            let decision = evaluate_image(
+                adult_context,
+                image_path,
+                self.age_estimator.as_ref(),
+                config.model_age,
+            )?;
+            checked += 1;
+            flagged += usize::from(!decision.is_allowed());
+        }
+        if flagged * 20 > checked * 3 {
+            return Err(ImagesError::invalid_input(
+                "training dataset",
+                format!(
+                    "age assessment flagged {flagged} of {checked} images; more than 15% were flagged"
+                ),
+            ));
         }
         Ok(())
     }
@@ -900,22 +929,40 @@ mod tests {
         }
     }
 
-    fn bridge(age: f32) -> ForgeTrainingBridge {
+    struct FlagYoungestEstimator(usize);
+
+    impl AgeEstimator for FlagYoungestEstimator {
+        fn assess_image(&self, image_path: &Path) -> Result<ImageAgeAssessment> {
+            let index = image_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<usize>().ok())
+                .expect("numeric dataset image name");
+            let age = if index < self.0 { 16.0 } else { 30.0 };
+            Ok(ImageAgeAssessment::person(age, 0.95))
+        }
+    }
+
+    fn bridge_with_estimator(estimator: impl AgeEstimator + 'static) -> ForgeTrainingBridge {
         ForgeTrainingBridge::new(
             WorkerSpec::new("training-worker"),
             "z-image-turbo-fp8",
             GpuLock::new("unused-gpu.lock"),
-            Arc::new(FixedAgeEstimator(age)),
+            Arc::new(estimator),
         )
     }
 
-    fn manifest() -> DatasetManifest {
+    fn bridge(age: f32) -> ForgeTrainingBridge {
+        bridge_with_estimator(FixedAgeEstimator(age))
+    }
+
+    fn manifest_with_entries(count: usize) -> DatasetManifest {
         DatasetManifest {
             schema: DATASET_SCHEMA.into(),
             root: PathBuf::from("dataset"),
             mode: crate::forge::dataset::DatasetMode::Expert,
             created_at: Utc::now(),
-            entries: (0..5)
+            entries: (0..count)
                 .map(|index| DatasetEntry {
                     path: PathBuf::from(format!("dataset/{index}.webp")),
                     relative_path: PathBuf::from(format!("{index}.webp")),
@@ -926,6 +973,10 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn manifest() -> DatasetManifest {
+        manifest_with_entries(5)
     }
 
     fn source_lora(path: &Path, rank: u64, base_model_id: &str) {
@@ -1003,6 +1054,37 @@ mod tests {
     }
 
     #[test]
+    fn new_mode_still_requires_a_dataset() {
+        let config = LoraTrainingConfig {
+            output_directory: PathBuf::from("output"),
+            ..LoraTrainingConfig::default()
+        };
+        let error = config.validate().expect_err("dataset is mandatory");
+        assert!(error.to_string().contains("dataset"));
+    }
+
+    #[test]
+    fn other_continuation_modes_do_not_require_a_dataset() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("source.safetensors");
+        source_lora(&source, 16, "z-image");
+        for mode in [
+            LoraTrainingMode::Continue,
+            LoraTrainingMode::Correct,
+            LoraTrainingMode::MakeCensored,
+        ] {
+            let mut config = continued_config(&source);
+            config.mode = mode;
+            config.dataset_root.clear();
+            config.validate().expect("continuation without a dataset");
+            let dataset = bridge(30.0)
+                .preflight(&config)
+                .expect("preflight without a dataset");
+            assert!(dataset.entries.is_empty());
+        }
+    }
+
+    #[test]
     fn continuation_rejects_incompatible_rank_and_base_model() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let source = directory.path().join("source.safetensors");
@@ -1044,13 +1126,36 @@ mod tests {
     }
 
     #[test]
-    fn seed_is_persisted_with_the_configuration() {
+    fn seed_and_model_age_are_persisted_with_the_configuration() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("training.json");
-        let config = LoraTrainingConfig::new("dataset", "output");
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        config.model_age = Some(20);
         config.save_to(&path).expect("save configuration");
         let loaded = LoraTrainingConfig::load_from(&path).expect("load configuration");
         assert_eq!(loaded.training_seed, config.training_seed);
+        assert_eq!(loaded.model_age, Some(20));
+
+        let mut old_config = serde_json::to_value(&config).expect("serialize configuration");
+        old_config
+            .as_object_mut()
+            .expect("configuration object")
+            .remove("model_age");
+        let old_config: LoraTrainingConfig =
+            serde_json::from_value(old_config).expect("old configuration without model age");
+        assert_eq!(old_config.model_age, None);
+    }
+
+    #[test]
+    fn declared_model_under_eighteen_is_rejected_in_sexual_training() {
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        config.model_age = Some(17);
+        config.validate().expect("general training remains valid");
+        config.adult_context = AdultContext::Sexual;
+        assert!(config.validate().is_err());
+        config.adult_context = AdultContext::General;
+        config.mode = LoraTrainingMode::MakeUncensored;
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -1060,9 +1165,36 @@ mod tests {
         bridge(30.0)
             .check_dataset_policy(&config, &manifest())
             .expect("adult dataset accepted");
+        assert!(bridge(14.0)
+            .check_dataset_policy(&config, &manifest())
+            .is_err());
+
+        config.model_age = Some(20);
+        bridge(16.5)
+            .check_dataset_policy(&config, &manifest())
+            .expect("declared adult accepted at the adjusted threshold");
         assert!(bridge(16.0)
             .check_dataset_policy(&config, &manifest())
             .is_err());
+    }
+
+    #[test]
+    fn dataset_age_flags_have_fifteen_percent_tolerance_without_dropping_images() {
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        config.adult_context = AdultContext::Sexual;
+        let dataset = manifest_with_entries(100);
+        let original = dataset.clone();
+
+        bridge_with_estimator(FlagYoungestEstimator(15))
+            .check_dataset_policy(&config, &dataset)
+            .expect("exactly 15% flagged is accepted");
+        assert_eq!(dataset, original);
+
+        let error = bridge_with_estimator(FlagYoungestEstimator(16))
+            .check_dataset_policy(&config, &dataset)
+            .expect_err("more than 15% flagged is rejected");
+        assert!(error.to_string().contains("15%"));
+        assert_eq!(dataset, original);
     }
 
     #[test]
@@ -1070,7 +1202,7 @@ mod tests {
         let mut config = LoraTrainingConfig::new("dataset", "output");
         config.mode = LoraTrainingMode::MakeUncensored;
         config.adult_context = AdultContext::General;
-        assert!(bridge(16.0)
+        assert!(bridge(14.0)
             .check_dataset_policy(&config, &manifest())
             .is_err());
         bridge(30.0)

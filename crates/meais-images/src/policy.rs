@@ -123,17 +123,45 @@ impl AgeEstimator for FailClosedAgeEstimator {
     }
 }
 
+fn perceived_age_threshold(declared_age: Option<u8>) -> Result<(f32, bool)> {
+    match declared_age {
+        Some(0..=17) => Err(ImagesError::invalid_input(
+            "model age",
+            "declared model age must be at least 18 in sexual context",
+        )),
+        Some(18..=24) | None => Ok((16.0, true)),
+        Some(25..=u8::MAX) => Ok((18.0, false)),
+    }
+}
+
+pub fn validate_declared_age(context: AdultContext, declared_age: Option<u8>) -> Result<()> {
+    if context.is_sexual() {
+        perceived_age_threshold(declared_age).map(|_| ())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn evaluate_assessment(
     context: AdultContext,
     assessment: &ImageAgeAssessment,
+    declared_age: Option<u8>,
 ) -> Result<ContentPolicyDecision> {
     assessment.validate()?;
-    if context.is_sexual() && assessment.person_present {
-        if let Some(age) = assessment.perceived_age_years {
-            if age < 18.0 {
-                return Ok(ContentPolicyDecision::BlockedUnder18 {
-                    perceived_age_years: age,
-                });
+    if context.is_sexual() {
+        let (threshold, inclusive) = perceived_age_threshold(declared_age)?;
+        if assessment.person_present {
+            if let Some(age) = assessment.perceived_age_years {
+                let blocked = if inclusive {
+                    age <= threshold
+                } else {
+                    age < threshold
+                };
+                if blocked {
+                    return Ok(ContentPolicyDecision::BlockedUnder18 {
+                        perceived_age_years: age,
+                    });
+                }
             }
         }
     }
@@ -144,20 +172,23 @@ pub fn evaluate_image(
     context: AdultContext,
     image_path: &Path,
     estimator: &dyn AgeEstimator,
+    declared_age: Option<u8>,
 ) -> Result<ContentPolicyDecision> {
     if !context.is_sexual() {
         return Ok(ContentPolicyDecision::Allowed);
     }
+    validate_declared_age(context, declared_age)?;
     let assessment = estimator.assess_image(image_path)?;
-    evaluate_assessment(context, &assessment)
+    evaluate_assessment(context, &assessment, declared_age)
 }
 
 pub fn ensure_image_allowed(
     context: AdultContext,
     image_path: &Path,
     estimator: &dyn AgeEstimator,
+    declared_age: Option<u8>,
 ) -> Result<()> {
-    evaluate_image(context, image_path, estimator)?.ensure_allowed()
+    evaluate_image(context, image_path, estimator, declared_age)?.ensure_allowed()
 }
 
 #[cfg(test)]
@@ -170,15 +201,25 @@ mod tests {
     };
     use crate::ImagesError;
 
+    fn decision(perceived_age: f32, declared_age: Option<u8>) -> ContentPolicyDecision {
+        evaluate_assessment(
+            AdultContext::Sexual,
+            &ImageAgeAssessment::person(perceived_age, 0.75),
+            declared_age,
+        )
+        .expect("valid assessment")
+    }
+
     #[test]
     fn only_sexual_context_applies_the_age_threshold() {
         let assessment = ImageAgeAssessment::person(12.0, 0.98);
         assert_eq!(
-            evaluate_assessment(AdultContext::General, &assessment).expect("valid assessment"),
+            evaluate_assessment(AdultContext::General, &assessment, None)
+                .expect("valid assessment"),
             ContentPolicyDecision::Allowed
         );
         assert_eq!(
-            evaluate_assessment(AdultContext::Sexual, &assessment).expect("valid assessment"),
+            decision(12.0, None),
             ContentPolicyDecision::BlockedUnder18 {
                 perceived_age_years: 12.0
             }
@@ -186,14 +227,44 @@ mod tests {
     }
 
     #[test]
-    fn eighteen_is_allowed_without_a_margin() {
-        for age in [17.999, 18.0, 18.1, 40.0] {
-            let decision = evaluate_assessment(
+    fn undeclared_age_blocks_sixteen_and_younger() {
+        assert!(!decision(16.0, None).is_allowed());
+        assert!(decision(16.5, None).is_allowed());
+    }
+
+    #[test]
+    fn declared_age_levels_use_their_boundaries() {
+        for (declared_age, blocked, allowed) in [
+            (Some(18), 16.0, 16.5),
+            (Some(20), 16.0, 16.5),
+            (Some(24), 16.0, 16.5),
+            (Some(25), 17.9, 18.0),
+            (Some(40), 17.9, 18.0),
+        ] {
+            assert!(!decision(blocked, declared_age).is_allowed());
+            assert!(decision(allowed, declared_age).is_allowed());
+        }
+    }
+
+    #[test]
+    fn declared_age_under_eighteen_is_rejected_only_in_sexual_context() {
+        let assessment = ImageAgeAssessment::no_person(0.99);
+        for declared_age in [0, 17] {
+            assert!(evaluate_assessment(
                 AdultContext::Sexual,
-                &ImageAgeAssessment::person(age, 0.75),
+                &assessment,
+                Some(declared_age)
             )
-            .expect("valid assessment");
-            assert_eq!(decision.is_allowed(), age >= 18.0);
+            .is_err());
+            assert_eq!(
+                evaluate_assessment(
+                    AdultContext::General,
+                    &assessment,
+                    Some(declared_age)
+                )
+                .expect("general context ignores declared age"),
+                ContentPolicyDecision::Allowed
+            );
         }
     }
 
@@ -202,6 +273,7 @@ mod tests {
         let decision = evaluate_assessment(
             AdultContext::Sexual,
             &ImageAgeAssessment::no_person(0.99),
+            Some(20),
         )
         .expect("valid assessment");
         assert_eq!(decision, ContentPolicyDecision::Allowed);
@@ -215,7 +287,7 @@ mod tests {
             confidence: 0.9,
         };
         assert!(matches!(
-            evaluate_assessment(AdultContext::Sexual, &assessment),
+            evaluate_assessment(AdultContext::Sexual, &assessment, None),
             Err(ImagesError::InvalidAgeAssessment(_))
         ));
     }
@@ -225,10 +297,10 @@ mod tests {
         let estimator = FailClosedAgeEstimator;
         let path = Path::new("image.webp");
         assert!(matches!(
-            ensure_image_allowed(AdultContext::Sexual, path, &estimator),
+            ensure_image_allowed(AdultContext::Sexual, path, &estimator, None),
             Err(ImagesError::AgeEstimatorUnavailable)
         ));
-        ensure_image_allowed(AdultContext::General, path, &estimator)
+        ensure_image_allowed(AdultContext::General, path, &estimator, None)
             .expect("general context does not invoke the estimator");
     }
 }

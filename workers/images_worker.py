@@ -282,7 +282,6 @@ def _dataset_images(config, data):
 
 _TRAINING_MODES = {"new", "continue", "correct", "make_censored", "make_uncensored"}
 _OUTPUT_SLUGS = {"new": "new", "continue": "continued", "correct": "corrected", "make_censored": "censored", "make_uncensored": "uncensored"}
-_CLOTHING_WORDS = ("clothed", "clothing", "wearing", "outfit", "shirt", "blouse", "top", "dress", "skirt", "pants", "trousers", "jeans", "shorts", "jacket", "coat", "suit", "uniform", "sweater", "hoodie")
 
 
 def _training_mode(config):
@@ -398,24 +397,12 @@ def _validate_training_request(config, data, model_id, checkpoint):
     if checkpoint.exists():
         raise InvalidRequest(f"output checkpoint already exists: {checkpoint}; choose a new output path")
     paths = _dataset_images(config, data)
-    if mode != "new" and not paths:
+    if mode == "make_uncensored" and not paths:
         raise InvalidRequest(f"{_OUTPUT_SLUGS[mode]} training requires a dataset containing images")
     if mode in ("correct", "make_censored", "make_uncensored"):
         missing = [path for path in paths if not Path(path).is_file()]
         if missing:
             raise InvalidRequest(f"training dataset image is missing: {missing[0]}")
-    if mode in ("correct", "make_censored"):
-        captions = {}
-        for path in paths:
-            caption_path = Path(path).with_suffix(".txt")
-            caption = caption_path.read_text(encoding="utf-8").strip() if caption_path.is_file() else ""
-            if not caption:
-                raise InvalidRequest(f"{_OUTPUT_SLUGS[mode]} training requires a nonempty caption for {path}")
-            captions[path] = caption
-        if mode == "make_censored":
-            for path, caption in captions.items():
-                if not any(word in caption.lower() for word in _CLOTHING_WORDS):
-                    raise InvalidRequest(f"Make censored caption must name the clothing in {path}")
     return mode, source
 
 

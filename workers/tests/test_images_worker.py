@@ -102,6 +102,25 @@ class ImagesWorkerTrainingTests(unittest.TestCase):
         with self.assertRaisesRegex(images_worker.DomainError, "unexpected tensors"):
             images_worker._validate_adapter_state({"other.weight": Tensor((1,))}, expected)
 
+    def test_other_continuation_modes_do_not_require_a_dataset(self):
+        with mock.patch.object(images_worker, "force_cpu", return_value=True):
+            for mode in ("continue", "correct", "make_censored"):
+                with self.subTest(mode=mode):
+                    with self.assertRaisesRegex(GpuUnavailable, "no output was written"):
+                        images_worker.train_lora("request", self.config(mode))
+        self.assertFalse(self.output.exists())
+
+    def test_correction_and_censored_requests_allow_empty_captions(self):
+        (self.root / "image.png").write_bytes(b"dataset image")
+        with mock.patch.object(images_worker, "force_cpu", return_value=True):
+            for mode in ("correct", "make_censored"):
+                with self.subTest(mode=mode):
+                    config = self.config(mode)
+                    config["dataset_root"] = str(self.root)
+                    with self.assertRaisesRegex(GpuUnavailable, "no output was written"):
+                        images_worker.train_lora("request", config)
+        self.assertFalse(self.output.exists())
+
     def test_continuation_fails_when_gpu_training_is_unavailable(self):
         (self.root / "image.png").write_bytes(b"dataset image")
         config = self.config()

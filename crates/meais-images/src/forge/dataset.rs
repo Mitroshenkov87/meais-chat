@@ -80,6 +80,16 @@ pub struct DatasetManifest {
 }
 
 impl DatasetManifest {
+    pub(crate) fn empty(mode: DatasetMode) -> Self {
+        Self {
+            schema: DATASET_SCHEMA.into(),
+            root: PathBuf::new(),
+            mode,
+            created_at: Utc::now(),
+            entries: Vec::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema != DATASET_SCHEMA {
             return Err(ImagesError::invalid_input(
