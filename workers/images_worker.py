@@ -15,7 +15,7 @@ from _meais_models import (
     resolve_model_files,
     runtime_info,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker, write_minimal_png
+from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, check_cancelled, emit_progress, run_worker, write_minimal_png
 
 
 def _path(value, name):
@@ -272,13 +272,165 @@ def _dataset_images(config, data):
     entries = dataset.get("entries") if isinstance(dataset, dict) else None
     paths = [entry.get("path") for entry in entries or [] if isinstance(entry, dict)]
     if not paths:
-        root = Path(config.get("dataset_root") or data.get("dataset_root") or ".")
+        root_value = config.get("dataset_root") or data.get("dataset_root")
+        if not root_value:
+            return []
+        root = Path(root_value)
         paths = [str(path) for path in sorted(root.rglob("*")) if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
-    return paths
+    return [path for path in paths if isinstance(path, str) and path]
 
 
-def _train_diffusion(request_id, data, config, model_id, steps, checkpoint):
+_TRAINING_MODES = {"new", "continue", "correct", "make_censored", "make_uncensored"}
+_OUTPUT_SLUGS = {"new": "new", "continue": "continued", "correct": "corrected", "make_censored": "censored", "make_uncensored": "uncensored"}
+_CLOTHING_WORDS = ("clothed", "clothing", "wearing", "outfit", "shirt", "blouse", "top", "dress", "skirt", "pants", "trousers", "jeans", "shorts", "jacket", "coat", "suit", "uniform", "sweater", "hoodie")
+
+
+def _training_mode(config):
+    mode = config.get("mode", "new")
+    if mode not in _TRAINING_MODES:
+        raise InvalidRequest(f"unsupported LoRA training mode: {mode}")
+    return mode
+
+
+def _base_model_family(model_id):
+    family = str(model_id).strip().lower()
+    suffixes = ("-bf16-16gb", "-bf16", "-fp16", "-fp8", "-int8", "-nf4", "-16gb")
+    changed = True
+    while changed:
+        changed = False
+        for suffix in suffixes:
+            if family.endswith(suffix):
+                family = family[:-len(suffix)]
+                changed = True
+                break
+    return family
+
+
+def _read_safetensors_header(path):
+    try:
+        with path.open("rb") as source:
+            length_bytes = source.read(8)
+            if len(length_bytes) != 8:
+                raise ValueError("missing header length")
+            header_length = int.from_bytes(length_bytes, "little")
+            if not 0 < header_length <= 128 * 1024 * 1024:
+                raise ValueError("invalid header length")
+            header = json.loads(source.read(header_length))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        raise InvalidRequest(f"source LoRA is not a readable safetensors file: {error}") from error
+    if not isinstance(header, dict):
+        raise InvalidRequest("source LoRA safetensors header must be an object")
+    metadata = header.get("__metadata__", {})
+    tensors = {name: value for name, value in header.items() if name != "__metadata__"}
+    if not isinstance(metadata, dict) or not tensors:
+        raise InvalidRequest("source LoRA must contain tensors and string metadata")
+    return metadata, tensors
+
+
+def _lora_tensor_rank(name, tensor):
+    shape = tensor.get("shape") if isinstance(tensor, dict) else None
+    if not isinstance(shape, list) or not shape or any(isinstance(size, bool) or not isinstance(size, int) or size < 0 for size in shape):
+        raise InvalidRequest(f"source LoRA tensor `{name}` has an invalid shape")
+    if name.endswith((".lora_A.weight", ".lora_down.weight", ".lora.down.weight")):
+        return shape[0]
+    if name.endswith((".lora_B.weight", ".lora_up.weight", ".lora.up.weight")):
+        return shape[-1]
+    return None
+
+
+def _source_lora_info(source):
+    metadata, tensors = _read_safetensors_header(source)
+    metadata_base = metadata.get("meais.lora.base")
+    sidecar_path = Path(str(source) + ".lora.json")
+    sidecar_base = None
+    if sidecar_path.is_file():
+        try:
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            sidecar_base = sidecar.get("base_model_id") if isinstance(sidecar, dict) else None
+        except (OSError, ValueError, TypeError) as error:
+            raise InvalidRequest(f"could not read the source LoRA sidecar record: {error}") from error
+    base = metadata_base or sidecar_base
+    if not isinstance(base, str) or not base:
+        raise InvalidRequest("source LoRA must identify its base model in safetensors metadata or a sidecar record")
+    if metadata_base and sidecar_base and _base_model_family(metadata_base) != _base_model_family(sidecar_base):
+        raise InvalidRequest("source LoRA metadata and sidecar record name different base model families")
+    ranks = {rank for name, tensor in tensors.items() if (rank := _lora_tensor_rank(name, tensor)) is not None}
+    if not ranks or 0 in ranks:
+        raise InvalidRequest("source LoRA has no valid PEFT rank tensors")
+    if len(ranks) != 1:
+        raise InvalidRequest("source LoRA tensors have inconsistent ranks")
+    rank = ranks.pop()
+    metadata_rank = metadata.get("meais.lora.rank")
+    if metadata_rank is not None and str(metadata_rank) != str(rank):
+        raise InvalidRequest("source LoRA recorded rank does not match its tensors")
+    return {"base_model_id": base, "rank": rank, "tensors": tensors}
+
+
+def _validate_adapter_state(source_state, adapter_state):
+    expected = {name: tuple(tensor.shape) for name, tensor in adapter_state.items()}
+    actual = {name: tuple(tensor.shape) for name, tensor in source_state.items()}
+    missing = sorted(set(expected) - set(actual))
+    unexpected = sorted(set(actual) - set(expected))
+    mismatched = sorted(name for name in set(expected) & set(actual) if expected[name] != actual[name])
+    if missing or unexpected or mismatched:
+        details = []
+        if missing:
+            details.append(f"missing tensors: {', '.join(missing[:4])}")
+        if unexpected:
+            details.append(f"unexpected tensors: {', '.join(unexpected[:4])}")
+        if mismatched:
+            details.append(f"shape mismatches: {', '.join(mismatched[:4])}")
+        raise DomainError(f"source LoRA does not match the initialized adapter ({'; '.join(details)})")
+
+
+def _validate_training_request(config, data, model_id, checkpoint):
+    mode = _training_mode(config)
+    source = None
+    if mode != "new":
+        source = _path(config.get("source_lora"), "source_lora")
+        if source.resolve() == checkpoint.resolve():
+            raise InvalidRequest("output path must differ from the source LoRA")
+        info = _source_lora_info(source)
+        if _base_model_family(info["base_model_id"]) != _base_model_family(model_id):
+            raise InvalidRequest(f"source LoRA base model family `{info['base_model_id']}` does not match `{model_id}`")
+        if int(config.get("rank", 64)) != info["rank"]:
+            raise InvalidRequest(f"source LoRA rank {info['rank']} does not match configured rank {config.get('rank', 64)}")
+    if checkpoint.exists():
+        raise InvalidRequest(f"output checkpoint already exists: {checkpoint}; choose a new output path")
+    paths = _dataset_images(config, data)
+    if mode != "new" and not paths:
+        raise InvalidRequest(f"{_OUTPUT_SLUGS[mode]} training requires a dataset containing images")
+    if mode in ("correct", "make_censored", "make_uncensored"):
+        missing = [path for path in paths if not Path(path).is_file()]
+        if missing:
+            raise InvalidRequest(f"training dataset image is missing: {missing[0]}")
+    if mode in ("correct", "make_censored"):
+        captions = {}
+        for path in paths:
+            caption_path = Path(path).with_suffix(".txt")
+            caption = caption_path.read_text(encoding="utf-8").strip() if caption_path.is_file() else ""
+            if not caption:
+                raise InvalidRequest(f"{_OUTPUT_SLUGS[mode]} training requires a nonempty caption for {path}")
+            captions[path] = caption
+        if mode == "make_censored":
+            for path, caption in captions.items():
+                if not any(word in caption.lower() for word in _CLOTHING_WORDS):
+                    raise InvalidRequest(f"Make censored caption must name the clothing in {path}")
+    return mode, source
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
+        if mode != "new":
+            raise GpuUnavailable("continued LoRA training requires CUDA, diffusers, peft, and the selected base model; no output was written")
         return None
     paths = _dataset_images(config, data)
     if not paths:
@@ -289,9 +441,9 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint):
         import torch
         import torch.nn.functional as F
         from diffusers import DiffusionPipeline
-        from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+        from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
         from PIL import Image
-        from safetensors.torch import save_file
+        from safetensors.torch import load_file, save_file
 
         root = str(resolve_model_dir(model_id))
         pipe = DiffusionPipeline.from_pretrained(root, local_files_only=True, torch_dtype=torch.float32).to("cuda")
@@ -305,6 +457,12 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint):
                     parameter.requires_grad_(False)
         rank = int(config.get("rank", 64))
         network = get_peft_model(network, LoraConfig(r=rank, lora_alpha=rank, target_modules=["to_q", "to_k", "to_v", "to_out.0", "q_proj", "k_proj", "v_proj", "o_proj"], bias="none"))
+        if source_lora is not None:
+            source_state = load_file(str(source_lora), device="cpu")
+            adapter_state = get_peft_model_state_dict(network)
+            _validate_adapter_state(source_state, adapter_state)
+            set_peft_model_state_dict(network, source_state, adapter_name="default")
+            emit_progress(request_id, 0.05, "loading_source", f"loaded {len(source_state)} source LoRA tensors")
         network.train()
         optimizer = torch.optim.AdamW((p for p in network.parameters() if p.requires_grad), lr=float(config.get("learning_rate", 1e-4)))
         scheduler = pipe.scheduler
@@ -344,7 +502,15 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint):
             emit_progress(request_id, 0.2 + 0.8 * (step + 1) / steps, "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
         state = {key: value.detach().cpu() for key, value in get_peft_model_state_dict(network).items()}
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        save_file(state, str(checkpoint))
+        metadata = {
+            "meais.lora.base": model_id,
+            "meais.lora.rank": str(rank),
+            "meais.lora.training_mode": mode,
+            "meais.lora.training_steps": str(steps),
+        }
+        if source_lora is not None:
+            metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
+        save_file(state, str(checkpoint), metadata=metadata)
         return final_loss
     except (Cancelled, InvalidRequest):
         raise
@@ -359,19 +525,22 @@ def train_lora(request_id, data, parameters=None):
     config = data.get("config", data)
     if not isinstance(config, dict):
         raise InvalidRequest("training config must be an object")
+    mode = _training_mode(config)
     output_value = data.get("output_path") or config.get("output_path")
     if output_value:
         checkpoint = _path(output_value, "output_path")
     else:
         directory = config.get("output_directory") or data.get("output_directory") or "."
-        checkpoint = _path(directory, "output_directory") / "meais-baseline-lora.safetensors"
+        seed = int(config.get("training_seed", 0)) & 0xFFFFFFFFFFFFFFFF
+        checkpoint = _path(directory, "output_directory") / f"meais-lora-{_OUTPUT_SLUGS[mode]}-{seed:016x}.safetensors"
     steps = config.get("steps", data.get("steps", 1))
     if isinstance(steps, bool) or not isinstance(steps, int) or steps <= 0:
         raise InvalidRequest("steps must be a positive integer")
     base = config.get("base_model")
     base_id = base.get("model_id") if isinstance(base, dict) else base
     model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-fp8")
-    real_loss = _train_diffusion(request_id, data, config, model_id, steps, checkpoint)
+    mode, source_lora = _validate_training_request(config, data, model_id, checkpoint)
+    real_loss = _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora)
     if real_loss is None:
         for numerator in range(5):
             check_cancelled()
@@ -380,11 +549,11 @@ def train_lora(request_id, data, parameters=None):
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
         checkpoint.write_text(json.dumps({
             "schema": "meais-forge-lora-baseline-v1", "training_seed": config.get("training_seed", 0),
-            "rank": config.get("rank", 0), "steps": steps, "fallback_mode": "cpu_baseline",
+            "rank": config.get("rank", 0), "steps": steps, "training_mode": mode, "fallback_mode": "cpu_baseline",
         }, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-        output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": 0.0, "fallback_mode": "cpu_baseline"}
+        output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": 0.0, "training_mode": mode, "fallback_mode": "cpu_baseline"}
     else:
-        output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": real_loss, **runtime_info("diffusers_peft", "cuda", model_id)}
+        output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": real_loss, "training_mode": mode, "source_lora": str(source_lora) if source_lora else None, **runtime_info("diffusers_peft", "cuda", model_id)}
     return output, [str(checkpoint)]
 
 

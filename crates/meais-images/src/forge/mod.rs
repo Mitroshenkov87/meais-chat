@@ -21,6 +21,6 @@ pub use likeness::{
 };
 pub use lora_record::LoraRecord;
 pub use training::{
-    AdultTestPrompts, BaseModelKind, ForgeTrainingBridge, LoraTrainingConfig, TrainingJob,
-    TrainingJobState, TrainingProgress, TrainingResult,
+    AdultTestPrompts, BaseModelKind, ForgeTrainingBridge, LoraTrainingConfig, LoraTrainingMode,
+    SourceLoraInfo, TrainingJob, TrainingJobState, TrainingProgress, TrainingResult,
 };

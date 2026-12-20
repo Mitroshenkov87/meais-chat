@@ -3,7 +3,7 @@ use meais_books::audiobook::voices::VoiceProfile;
 use meais_chat_engine::CrossTabCommand;
 use meais_core::MeaisPaths;
 use meais_images::canvas::{GenerationMode, OutputFormat};
-use meais_images::forge::DatasetMode;
+use meais_images::forge::{DatasetMode, LoraTrainingMode};
 use meais_images::policy::AdultContext;
 
 use crate::icons::{icon_button, icon_text_button, primary_icon_text_button, OrbIcon};
@@ -60,6 +60,7 @@ pub fn show_forge(
             if let Some(action) = action {
                 match action {
                     ForgeAction::Scan => state.scan_forge_dataset(),
+                    ForgeAction::InspectSource => state.inspect_training_source(),
                     ForgeAction::ValidateTraining => state.validate_training(),
                     ForgeAction::LoadRecord => state.load_lora_record(),
                     ForgeAction::VerifySignature => state.verify_lora_signature(),
@@ -182,10 +183,40 @@ fn forge(
 ) {
     show_card(ui, |ui| {
         section_header(ui, "Image LoRA v2 training", Some("Dataset checks, captions, likeness gates, and signatures"));
+        let previous_mode = state.training.mode;
         Grid::new("forge-path-fields")
             .num_columns(2)
             .spacing([SPACE_3, SPACE_2])
             .show(ui, |ui| {
+                ui.label("Training mode");
+                ComboBox::from_id_salt("lora-training-mode")
+                    .selected_text(state.training.mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            LoraTrainingMode::New,
+                            LoraTrainingMode::Continue,
+                            LoraTrainingMode::Correct,
+                            LoraTrainingMode::MakeCensored,
+                            LoraTrainingMode::MakeUncensored,
+                        ] {
+                            ui.selectable_value(&mut state.training.mode, mode, mode.label());
+                        }
+                    });
+                ui.end_row();
+                if state.training.mode.requires_source() {
+                    ui.label("Source LoRA");
+                    crate::views::path_edit_row(
+                        ui,
+                        &mut state.training.source_lora,
+                        "Existing LoRA .safetensors",
+                        |ui| {
+                            if icon_text_button(ui, OrbIcon::Search, "Read source").clicked() {
+                                *action = Some(ForgeAction::InspectSource);
+                            }
+                        },
+                    );
+                    ui.end_row();
+                }
                 ui.label("Dataset");
                 crate::views::path_edit_row(ui, &mut state.training.dataset_root, "Dataset directory", |ui| {
                     ComboBox::from_id_salt("dataset-mode").selected_text(format!("{:?}", state.training.dataset_mode)).show_ui(ui, |ui| {
@@ -194,10 +225,47 @@ fn forge(
                     });
                 });
                 ui.end_row();
-                ui.label("Output");
+                ui.label("Output directory");
                 path_editor(ui, &mut state.training.output_directory);
                 ui.end_row();
             });
+        if state.training.mode != previous_mode {
+            state.training.set_mode(state.training.mode);
+        }
+        ui.label(
+            RichText::new(state.training.resolved_output_path().display().to_string())
+                .monospace()
+                .small()
+                .color(TEXT_SECONDARY),
+        );
+        match state.training.mode {
+            LoraTrainingMode::New => {}
+            LoraTrainingMode::Continue => {
+                ui.label("Loads the source adapter and trains additional steps at a lower learning rate.");
+            }
+            LoraTrainingMode::Correct => {
+                ui.label("Uses a small image-and-caption correction dataset; every image needs a caption.");
+            }
+            LoraTrainingMode::MakeCensored => {
+                ui.label("Uses clothed images; every caption must name the clothing.");
+            }
+            LoraTrainingMode::MakeUncensored => {
+                ui.label("Requires a scanned image dataset and restricted-adult age checks.");
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                DragValue::new(&mut state.training.steps)
+                    .prefix("Steps ")
+                    .range(1..=1_000_000),
+            );
+            ui.add(
+                DragValue::new(&mut state.training.learning_rate)
+                    .prefix("LR ")
+                    .speed(0.00001)
+                    .fixed_decimals(5),
+            );
+        });
         if icon_text_button(ui, OrbIcon::Scan, "Scan + caption plan").clicked() {
             *action = Some(ForgeAction::Scan);
         }
@@ -211,9 +279,7 @@ fn forge(
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.add(DragValue::new(&mut state.training.rank).prefix("Rank ").range(1..=1024));
-                        ui.add(DragValue::new(&mut state.training.steps).prefix("Steps ").range(1..=1_000_000));
                         ui.add(DragValue::new(&mut state.training.grad_accum).prefix("Grad accum ").range(1..=1024));
-                        ui.add(DragValue::new(&mut state.training.learning_rate).prefix("LR ").speed(0.00001).fixed_decimals(5));
                         ui.add(DragValue::new(&mut state.training.training_seed).prefix("Seed "));
                     });
                 });
@@ -223,8 +289,20 @@ fn forge(
             ui.checkbox(&mut state.training.full_figure_enabled, "Full-figure training");
             ui.add(DragValue::new(&mut state.likeness.sface_similarity_threshold).prefix("SFace ≥ ").range(0.0..=1.0).fixed_decimals(2));
             ui.add(DragValue::new(&mut state.likeness.full_figure_score_threshold).prefix("Figure ≥ ").range(0.0..=1.0).fixed_decimals(2));
-            if primary_icon_text_button(ui, OrbIcon::Check, "Validate training").clicked() {
-                *action = Some(ForgeAction::ValidateTraining);
+            let uncensored_without_dataset = state.training.mode
+                == LoraTrainingMode::MakeUncensored
+                && !state.has_forge_dataset();
+            ui.add_enabled_ui(!uncensored_without_dataset, |ui| {
+                if primary_icon_text_button(ui, OrbIcon::Check, "Validate training").clicked() {
+                    *action = Some(ForgeAction::ValidateTraining);
+                }
+            });
+            if uncensored_without_dataset {
+                ui.label(
+                    RichText::new("Select and scan a dataset with images to enable this action")
+                        .small()
+                        .color(HONEY),
+                );
             }
         });
         ui.label(state.policy_summary());
@@ -266,7 +344,13 @@ fn forge(
         if let Some(record) = &state.lora_record {
             ui.horizontal_wrapped(|ui| {
                 pill(ui, &record.schema);
-                ui.label(format!("{} · trigger {}", record.base_model_id, record.subject_trigger));
+                ui.label(format!(
+                    "{} · trigger {}",
+                    record.base_model_id, record.subject_trigger
+                ));
+                if let Some(mode) = record.training_mode {
+                    pill(ui, mode.label());
+                }
                 ui.colored_label(if record.real_person_permission_confirmed || !record.real_person { SUCCESS } else { HONEY }, format!("Real person: {} · permission: {}", record.real_person, record.real_person_permission_confirmed));
             });
         }
@@ -283,6 +367,7 @@ enum CanvasAction {
 
 enum ForgeAction {
     Scan,
+    InspectSource,
     ValidateTraining,
     LoadRecord,
     VerifySignature,

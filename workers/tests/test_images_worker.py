@@ -1,0 +1,116 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import images_worker
+from _meais_wire import GpuUnavailable, InvalidRequest
+
+
+class Tensor:
+    def __init__(self, shape):
+        self.shape = shape
+
+
+class ImagesWorkerTrainingTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "source.safetensors"
+        self.output = self.root / "output.safetensors"
+        self.write_source(self.source, rank=16, base_model_id="z-image")
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    @staticmethod
+    def write_source(path, rank, base_model_id):
+        header = {
+            "transformer.blocks.0.attn.lora_A.weight": {
+                "dtype": "F32",
+                "shape": [rank, 4],
+                "data_offsets": [0, 0],
+            },
+            "transformer.blocks.0.attn.lora_B.weight": {
+                "dtype": "F32",
+                "shape": [4, rank],
+                "data_offsets": [0, 0],
+            },
+            "__metadata__": {
+                "meais.lora.base": base_model_id,
+                "meais.lora.rank": str(rank),
+            },
+        }
+        encoded = json.dumps(header).encode("utf-8")
+        path.write_bytes(len(encoded).to_bytes(8, "little") + encoded)
+
+    def config(self, mode="continue"):
+        return {
+            "mode": mode,
+            "source_lora": str(self.source),
+            "dataset_root": "",
+            "output_directory": str(self.root),
+            "output_path": str(self.output),
+            "base_model": {"kind": "custom", "model_id": "z-image"},
+            "rank": 16,
+            "steps": 100,
+            "training_seed": 7,
+        }
+
+    def test_uncensored_request_requires_a_dataset(self):
+        with self.assertRaisesRegex(InvalidRequest, "requires a dataset"):
+            images_worker.train_lora("request", self.config("make_uncensored"))
+        self.assertFalse(self.output.exists())
+
+    def test_source_rank_and_base_family_are_enforced(self):
+        config = self.config()
+        config["rank"] = 32
+        with self.assertRaisesRegex(InvalidRequest, "rank 16"):
+            images_worker.train_lora("request", config)
+
+        config = self.config()
+        config["base_model"]["model_id"] = "other-diffusion"
+        with self.assertRaisesRegex(InvalidRequest, "base model family"):
+            images_worker.train_lora("request", config)
+
+    def test_output_cannot_overwrite_source(self):
+        config = self.config()
+        config["output_path"] = str(self.source)
+        with self.assertRaisesRegex(InvalidRequest, "must differ"):
+            images_worker.train_lora("request", config)
+
+    def test_adapter_state_requires_exact_names_and_shapes(self):
+        expected = {
+            "block.lora_A.weight": Tensor((16, 4)),
+            "block.lora_B.weight": Tensor((4, 16)),
+        }
+        images_worker._validate_adapter_state(
+            {name: Tensor(tensor.shape) for name, tensor in expected.items()}, expected
+        )
+        with self.assertRaisesRegex(images_worker.DomainError, "shape mismatches"):
+            images_worker._validate_adapter_state(
+                {
+                    "block.lora_A.weight": Tensor((8, 4)),
+                    "block.lora_B.weight": Tensor((4, 8)),
+                },
+                expected,
+            )
+        with self.assertRaisesRegex(images_worker.DomainError, "unexpected tensors"):
+            images_worker._validate_adapter_state({"other.weight": Tensor((1,))}, expected)
+
+    def test_continuation_fails_when_gpu_training_is_unavailable(self):
+        (self.root / "image.png").write_bytes(b"dataset image")
+        config = self.config()
+        config["dataset_root"] = str(self.root)
+        with mock.patch.object(images_worker, "force_cpu", return_value=True):
+            with self.assertRaisesRegex(GpuUnavailable, "no output was written"):
+                images_worker.train_lora("request", config)
+        self.assertFalse(self.output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

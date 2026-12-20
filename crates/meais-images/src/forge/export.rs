@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::forge::lora_record::{verify_lora_file_hash, LoraRecord};
 use crate::forge::safetensors::write_metadata;
+use crate::forge::training::LoraTrainingMode;
 use crate::{ImagesError, Result};
 
 pub const ADULT_CONTENT_KEY: &str = "meais.lora.adult_content";
@@ -19,6 +20,7 @@ pub const REAL_PERSON_KEY: &str = "meais.subject.real_person";
 pub const REAL_PERSON_PERMISSION_KEY: &str =
     "meais.subject.real_person_permission_confirmed";
 pub const LORA_BASE_KEY: &str = "meais.lora.base";
+pub const LORA_TRAINING_MODE_KEY: &str = "meais.lora.training_mode";
 pub const EXPORT_MANIFEST_SCHEMA: &str = "meais-forge-export/1";
 pub const RESERVED_TOKENS: &[&str] = &[
     "safety",
@@ -38,6 +40,7 @@ pub struct LoraExportProject {
     pub base_model_id: String,
     pub subject_trigger: String,
     pub training_seed: u64,
+    pub training_mode: LoraTrainingMode,
     pub adult_content: bool,
     pub real_person: bool,
     pub real_person_permission_confirmed: bool,
@@ -56,6 +59,7 @@ impl LoraExportProject {
             base_model_id: base_model_id.into(),
             subject_trigger: subject_trigger.into(),
             training_seed,
+            training_mode: LoraTrainingMode::New,
             adult_content: false,
             real_person: false,
             real_person_permission_confirmed: false,
@@ -121,6 +125,10 @@ pub fn metadata(project: &LoraExportProject) -> BTreeMap<String, String> {
             project.real_person_permission_confirmed.to_string(),
         ),
         (LORA_BASE_KEY.into(), project.base_model_id.clone()),
+        (
+            LORA_TRAINING_MODE_KEY.into(),
+            project.training_mode.as_str().into(),
+        ),
     ])
 }
 
@@ -149,6 +157,7 @@ pub fn export_lora(
     record.adult_content = project.adult_content;
     record.real_person = project.real_person;
     record.real_person_permission_confirmed = project.real_person_permission_confirmed;
+    record.training_mode = Some(project.training_mode);
     record.sign(signing_key, project.signer_key_id.clone())?;
     record.verify(&signing_key.verifying_key())?;
     if !verify_lora_file_hash(&record, &lora_path)? {
@@ -228,6 +237,7 @@ mod tests {
     use super::{export_lora, LoraExportManifest, LoraExportProject, EXPORT_MANIFEST_SCHEMA};
     use crate::forge::lora_record::verify_lora_file_hash;
     use crate::forge::safetensors::read_header;
+    use crate::forge::training::LoraTrainingMode;
 
     fn checkpoint(path: &std::path::Path) {
         let header = serde_json::to_vec(&json!({
@@ -248,6 +258,7 @@ mod tests {
         let source = directory.path().join("checkpoint.safetensors");
         checkpoint(&source);
         let mut project = LoraExportProject::new("portrait", "z-image", "person_token", 77);
+        project.training_mode = LoraTrainingMode::MakeCensored;
         project.adult_content = true;
         project.real_person = true;
         project.real_person_permission_confirmed = true;
@@ -259,6 +270,11 @@ mod tests {
         assert_eq!(parsed.metadata["meais.lora.base"], "z-image");
         assert_eq!(parsed.metadata["meais.subject.trigger"], "person_token");
         assert_eq!(parsed.metadata["meais.lora.adult_content"], "true");
+        assert_eq!(parsed.metadata["meais.lora.training_mode"], "make_censored");
+        assert_eq!(
+            export.record.training_mode,
+            Some(LoraTrainingMode::MakeCensored)
+        );
         export
             .record
             .verify(&key.verifying_key())

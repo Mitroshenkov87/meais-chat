@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::forge::training::LoraTrainingMode;
 use crate::{ImagesError, Result};
 
 pub const LORA_RECORD_SCHEMA_V2: &str = "meais-lora-verify/2";
@@ -34,6 +35,8 @@ pub struct LoraRecord {
     pub real_person_permission_confirmed: bool,
     #[serde(default)]
     pub training_seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_mode: Option<LoraTrainingMode>,
     #[serde(default)]
     pub signer_key_id: String,
     #[serde(default, alias = "signature")]
@@ -52,6 +55,8 @@ struct LoraRecordPayload<'a> {
     real_person: bool,
     real_person_permission_confirmed: bool,
     training_seed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    training_mode: Option<LoraTrainingMode>,
     signer_key_id: &'a str,
 }
 
@@ -73,6 +78,7 @@ impl LoraRecord {
             real_person: false,
             real_person_permission_confirmed: false,
             training_seed,
+            training_mode: None,
             signer_key_id: String::new(),
             signature_b64: String::new(),
         }
@@ -90,6 +96,7 @@ impl LoraRecord {
             real_person: self.real_person,
             real_person_permission_confirmed: self.real_person_permission_confirmed,
             training_seed: self.training_seed,
+            training_mode: self.training_mode,
             signer_key_id: &self.signer_key_id,
         }
     }

@@ -24,6 +24,77 @@ use crate::{CancellationToken, ImagesError, Result};
 pub const TRAINING_OPERATION: &str = "forgecraft.forge.train_lora";
 pub const PREVIEW_FORMAT: OutputFormat = OutputFormat::Webp;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoraTrainingMode {
+    #[default]
+    New,
+    Continue,
+    Correct,
+    MakeCensored,
+    MakeUncensored,
+}
+
+impl LoraTrainingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "New LoRA",
+            Self::Continue => "Continue training",
+            Self::Correct => "Fix / correct",
+            Self::MakeCensored => "Make censored",
+            Self::MakeUncensored => "Make uncensored",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Continue => "continued",
+            Self::Correct => "corrected",
+            Self::MakeCensored => "censored",
+            Self::MakeUncensored => "uncensored",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Continue => "continue",
+            Self::Correct => "correct",
+            Self::MakeCensored => "make_censored",
+            Self::MakeUncensored => "make_uncensored",
+        }
+    }
+
+    pub fn requires_source(self) -> bool {
+        self != Self::New
+    }
+
+    fn preset_steps(self, steps: u32) -> u32 {
+        match self {
+            Self::New => steps,
+            Self::Continue => (steps / 4).clamp(100, 800),
+            Self::Correct => (steps / 8).clamp(50, 400),
+            Self::MakeCensored | Self::MakeUncensored => (steps / 5).clamp(100, 600),
+        }
+    }
+
+    fn preset_learning_rate(self, learning_rate: f64) -> f64 {
+        match self {
+            Self::New => learning_rate,
+            Self::Correct => learning_rate * 0.2,
+            Self::Continue | Self::MakeCensored | Self::MakeUncensored => learning_rate * 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLoraInfo {
+    pub base_model_id: String,
+    pub rank: u32,
+    pub tensor_count: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "model_id", rename_all = "snake_case")]
 pub enum BaseModelKind {
@@ -97,10 +168,13 @@ impl AdultTestPrompts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoraTrainingConfig {
+    pub mode: LoraTrainingMode,
+    pub source_lora: PathBuf,
     pub dataset_root: PathBuf,
     pub dataset_mode: DatasetMode,
     pub base_model: BaseModelKind,
     pub output_directory: PathBuf,
+    pub output_path: PathBuf,
     pub face_training_enabled: bool,
     pub full_figure_enabled: bool,
     pub rank: u32,
@@ -119,10 +193,13 @@ pub struct LoraTrainingConfig {
 impl Default for LoraTrainingConfig {
     fn default() -> Self {
         Self {
+            mode: LoraTrainingMode::New,
+            source_lora: PathBuf::new(),
             dataset_root: PathBuf::new(),
             dataset_mode: DatasetMode::Simple,
             base_model: BaseModelKind::ZImageTurboWithDeDistill,
             output_directory: PathBuf::new(),
+            output_path: PathBuf::new(),
             face_training_enabled: true,
             full_figure_enabled: true,
             rank: 64,
@@ -141,10 +218,7 @@ impl Default for LoraTrainingConfig {
 }
 
 impl LoraTrainingConfig {
-    pub fn new(
-        dataset_root: impl Into<PathBuf>,
-        output_directory: impl Into<PathBuf>,
-    ) -> Self {
+    pub fn new(dataset_root: impl Into<PathBuf>, output_directory: impl Into<PathBuf>) -> Self {
         Self {
             dataset_root: dataset_root.into(),
             output_directory: output_directory.into(),
@@ -160,12 +234,91 @@ impl LoraTrainingConfig {
         PREVIEW_FORMAT
     }
 
+    pub fn set_mode(&mut self, mode: LoraTrainingMode) {
+        self.mode = mode;
+        let defaults = Self::default();
+        self.apply_automatic_preset(defaults.steps, defaults.learning_rate);
+        if mode == LoraTrainingMode::New {
+            self.source_lora.clear();
+        }
+    }
+
+    pub fn apply_automatic_preset(&mut self, steps: u32, learning_rate: f64) {
+        self.steps = self.mode.preset_steps(steps);
+        self.learning_rate = self.mode.preset_learning_rate(learning_rate);
+        self.preview_start_step = if self.mode == LoraTrainingMode::New {
+            (steps * 3 / 8).max(1)
+        } else {
+            (self.steps / 2).max(1)
+        };
+        self.preview_interval = (self.steps / 4).max(1);
+    }
+
+    pub fn resolved_output_path(&self) -> PathBuf {
+        if self.output_path.as_os_str().is_empty() {
+            self.output_directory.join(format!(
+                "meais-lora-{}-{:016x}.safetensors",
+                self.mode.slug(),
+                self.training_seed
+            ))
+        } else {
+            self.output_path.clone()
+        }
+    }
+
+    pub fn inspect_source_lora(&self) -> Result<SourceLoraInfo> {
+        inspect_source_lora(&self.source_lora)
+    }
+
+    fn validate_source_compatibility(&self) -> Result<()> {
+        let source = self.inspect_source_lora()?;
+        if base_model_family(source.base_model_id.as_str())
+            != base_model_family(self.base_model.model_id())
+        {
+            return Err(ImagesError::invalid_input(
+                "source LoRA",
+                format!(
+                    "base model family `{}` does not match `{}`",
+                    source.base_model_id,
+                    self.base_model.model_id()
+                ),
+            ));
+        }
+        if source.rank != self.rank {
+            return Err(ImagesError::invalid_input(
+                "source LoRA",
+                format!(
+                    "rank {} does not match the configured rank {}",
+                    source.rank, self.rank
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.dataset_root.as_os_str().is_empty() || self.output_directory.as_os_str().is_empty() {
+        if self.mode == LoraTrainingMode::MakeUncensored && self.dataset_root.as_os_str().is_empty()
+        {
+            return Err(ImagesError::invalid_input(
+                "training dataset",
+                "Make uncensored requires a dataset containing images",
+            ));
+        }
+        if self.dataset_root.as_os_str().is_empty() || self.output_directory.as_os_str().is_empty()
+        {
             return Err(ImagesError::invalid_input(
                 "training configuration",
                 "dataset and output directories must be populated",
             ));
+        }
+        if self.mode.requires_source() {
+            self.validate_source_compatibility()?;
+            if paths_refer_to_same_file(&self.source_lora, &self.resolved_output_path()) {
+                return Err(ImagesError::invalid_input(
+                    "training output",
+                    "the output path must differ from the source LoRA",
+                ));
+            }
         }
         self.base_model.validate()?;
         if !self.face_training_enabled && !self.full_figure_enabled {
@@ -219,8 +372,9 @@ impl LoraTrainingConfig {
         self.validate()?;
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| ImagesError::io(format!("creating {}", parent.display()), error))?;
+            fs::create_dir_all(parent).map_err(|error| {
+                ImagesError::io(format!("creating {}", parent.display()), error)
+            })?;
         }
         let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(path, bytes)
@@ -235,6 +389,137 @@ impl LoraTrainingConfig {
         config.validate()?;
         Ok(config)
     }
+}
+
+fn inspect_source_lora(path: &Path) -> Result<SourceLoraInfo> {
+    if path.as_os_str().is_empty() {
+        return Err(ImagesError::invalid_input(
+            "source LoRA",
+            "choose an existing LoRA safetensors file",
+        ));
+    }
+    let header = crate::forge::safetensors::read_header(path)?;
+    let metadata_base = header.metadata.get("meais.lora.base").cloned();
+    let sidecar_path = crate::forge::lora_record::LoraRecord::sidecar_path(path);
+    let sidecar_base = if sidecar_path.is_file() {
+        Some(crate::forge::lora_record::LoraRecord::read_sidecar(path)?.base_model_id)
+    } else {
+        None
+    };
+    let base_model_id = metadata_base
+        .clone()
+        .or_else(|| sidecar_base.clone())
+        .ok_or_else(|| {
+            ImagesError::invalid_input(
+                "source LoRA",
+                "the source must identify its base model in safetensors metadata or a signed sidecar record",
+            )
+        })?;
+    validate_model_id(&base_model_id)?;
+    if let (Some(metadata_base), Some(sidecar_base)) = (metadata_base, sidecar_base) {
+        if base_model_family(&metadata_base) != base_model_family(&sidecar_base) {
+            return Err(ImagesError::invalid_input(
+                "source LoRA",
+                "the safetensors metadata and sidecar record name different base model families",
+            ));
+        }
+    }
+
+    let mut inferred_rank = None;
+    for (name, tensor) in &header.tensors {
+        let Some(rank) = lora_tensor_rank(name, &tensor.shape) else {
+            continue;
+        };
+        if rank == 0 {
+            return Err(ImagesError::invalid_input(
+                "source LoRA",
+                format!("tensor `{name}` has a zero rank"),
+            ));
+        }
+        if inferred_rank.is_some_and(|expected| expected != rank) {
+            return Err(ImagesError::invalid_input(
+                "source LoRA",
+                "the source tensors have inconsistent ranks",
+            ));
+        }
+        inferred_rank = Some(rank);
+    }
+    let inferred_rank = inferred_rank.ok_or_else(|| {
+        ImagesError::invalid_input("source LoRA", "no PEFT LoRA rank tensors were found")
+    })?;
+    if let Some(metadata_rank) = header.metadata.get("meais.lora.rank") {
+        let metadata_rank = metadata_rank.parse::<u64>().map_err(|_| {
+            ImagesError::invalid_input("source LoRA", "the recorded rank is invalid")
+        })?;
+        if metadata_rank != inferred_rank {
+            return Err(ImagesError::invalid_input(
+                "source LoRA",
+                "the recorded rank does not match the source tensors",
+            ));
+        }
+    }
+    let rank = u32::try_from(inferred_rank).map_err(|_| {
+        ImagesError::invalid_input("source LoRA", "the source rank exceeds the supported range")
+    })?;
+    Ok(SourceLoraInfo {
+        base_model_id,
+        rank,
+        tensor_count: header.tensors.len(),
+    })
+}
+
+fn lora_tensor_rank(name: &str, shape: &[u64]) -> Option<u64> {
+    if name.ends_with(".lora_A.weight")
+        || name.ends_with(".lora_down.weight")
+        || name.ends_with(".lora.down.weight")
+    {
+        shape.first().copied()
+    } else if name.ends_with(".lora_B.weight")
+        || name.ends_with(".lora_up.weight")
+        || name.ends_with(".lora.up.weight")
+    {
+        shape.last().copied()
+    } else {
+        None
+    }
+}
+
+fn base_model_family(model_id: &str) -> String {
+    let mut family = model_id.trim().to_ascii_lowercase();
+    loop {
+        let Some(prefix) = [
+            "-bf16-16gb",
+            "-bf16",
+            "-fp16",
+            "-fp8",
+            "-int8",
+            "-nf4",
+            "-16gb",
+        ]
+        .into_iter()
+        .find_map(|suffix| family.strip_suffix(suffix)) else {
+            return family;
+        };
+        family = prefix.to_owned();
+    }
+}
+
+fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
+    if source == output {
+        return true;
+    }
+    let canonical_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let canonical_output = fs::canonicalize(output).unwrap_or_else(|_| {
+        let parent = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match (fs::canonicalize(parent), output.file_name()) {
+            (Ok(parent), Some(file_name)) => parent.join(file_name),
+            _ => output.to_path_buf(),
+        }
+    });
+    canonical_source == canonical_output
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,7 +751,9 @@ impl ForgeTrainingBridge {
                 Some(WorkerEvent::Exited(code)) => match code {
                     WorkerExitCode::Ok => {
                         return result.ok_or_else(|| {
-                            ImagesError::Worker("the worker exited without a training result".into())
+                            ImagesError::Worker(
+                                "the worker exited without a training result".into(),
+                            )
                         });
                     }
                     WorkerExitCode::Cancelled => return Err(ImagesError::Cancelled),
@@ -491,15 +778,16 @@ impl ForgeTrainingBridge {
         config: &LoraTrainingConfig,
         dataset: &DatasetManifest,
     ) -> Result<()> {
-        if !config.adult_context.is_sexual() {
+        let adult_context = if config.mode == LoraTrainingMode::MakeUncensored {
+            AdultContext::Sexual
+        } else {
+            config.adult_context
+        };
+        if !adult_context.is_sexual() {
             return Ok(());
         }
         for image_path in dataset.training_images() {
-            ensure_image_allowed(
-                config.adult_context,
-                image_path,
-                self.age_estimator.as_ref(),
-            )?;
+            ensure_image_allowed(adult_context, image_path, self.age_estimator.as_ref())?;
         }
         Ok(())
     }
@@ -571,11 +859,17 @@ fn send_progress(
 
 fn emit_log(log: WorkerLog) {
     match log.level {
-        WorkerLogLevel::Trace => tracing::trace!(target: "meais_images::training", "{}", log.message),
-        WorkerLogLevel::Debug => tracing::debug!(target: "meais_images::training", "{}", log.message),
+        WorkerLogLevel::Trace => {
+            tracing::trace!(target: "meais_images::training", "{}", log.message)
+        }
+        WorkerLogLevel::Debug => {
+            tracing::debug!(target: "meais_images::training", "{}", log.message)
+        }
         WorkerLogLevel::Info => tracing::info!(target: "meais_images::training", "{}", log.message),
         WorkerLogLevel::Warn => tracing::warn!(target: "meais_images::training", "{}", log.message),
-        WorkerLogLevel::Error => tracing::error!(target: "meais_images::training", "{}", log.message),
+        WorkerLogLevel::Error => {
+            tracing::error!(target: "meais_images::training", "{}", log.message)
+        }
     }
 }
 
@@ -592,7 +886,7 @@ mod tests {
 
     use super::{
         parse_training_result, BaseModelKind, ForgeTrainingBridge, LoraTrainingConfig,
-        TrainingProgress,
+        LoraTrainingMode, TrainingProgress,
     };
     use crate::forge::dataset::{DatasetEntry, DatasetManifest, DATASET_SCHEMA};
     use crate::policy::{AdultContext, AgeEstimator, ImageAgeAssessment};
@@ -634,6 +928,28 @@ mod tests {
         }
     }
 
+    fn source_lora(path: &Path, rank: u64, base_model_id: &str) {
+        let header = serde_json::to_vec(&json!({
+            "transformer.blocks.0.attn.lora_A.weight": {"dtype": "F32", "shape": [rank, 4], "data_offsets": [0, 0]},
+            "transformer.blocks.0.attn.lora_B.weight": {"dtype": "F32", "shape": [4, rank], "data_offsets": [0, 0]},
+            "__metadata__": {"meais.lora.base": base_model_id, "meais.lora.rank": rank.to_string()}
+        }))
+        .expect("source header JSON");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        std::fs::write(path, bytes).expect("source LoRA fixture");
+    }
+
+    fn continued_config(source: &Path) -> LoraTrainingConfig {
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        config.mode = LoraTrainingMode::Continue;
+        config.source_lora = source.to_path_buf();
+        config.base_model = BaseModelKind::custom("z-image").expect("base model");
+        config.rank = 16;
+        config
+    }
+
     #[test]
     fn training_defaults_match_the_owner_configuration() {
         let config = LoraTrainingConfig::new("dataset", "output");
@@ -659,6 +975,75 @@ mod tests {
     }
 
     #[test]
+    fn continuation_presets_use_lower_rates_and_valid_previews() {
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        let fresh_rate = config.learning_rate;
+        for mode in [
+            LoraTrainingMode::Continue,
+            LoraTrainingMode::Correct,
+            LoraTrainingMode::MakeCensored,
+            LoraTrainingMode::MakeUncensored,
+        ] {
+            config.set_mode(mode);
+            assert!(config.learning_rate < fresh_rate);
+            assert!(config.steps > 0);
+            assert!(config.preview_start_step <= config.steps);
+        }
+    }
+
+    #[test]
+    fn uncensored_mode_requires_a_dataset() {
+        let config = LoraTrainingConfig {
+            mode: LoraTrainingMode::MakeUncensored,
+            output_directory: PathBuf::from("output"),
+            ..LoraTrainingConfig::default()
+        };
+        let error = config.validate().expect_err("dataset is mandatory");
+        assert!(error.to_string().contains("requires a dataset"));
+    }
+
+    #[test]
+    fn continuation_rejects_incompatible_rank_and_base_model() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("source.safetensors");
+        source_lora(&source, 16, "z-image");
+        let mut config = continued_config(&source);
+        config.rank = 32;
+        let error = config.validate().expect_err("rank mismatch");
+        assert!(error.to_string().contains("rank 16"));
+
+        config.rank = 16;
+        config.base_model = BaseModelKind::custom("other-diffusion").expect("base model");
+        let error = config.validate().expect_err("base mismatch");
+        assert!(error.to_string().contains("base model family"));
+    }
+
+    #[test]
+    fn continuation_output_must_differ_from_source() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("source.safetensors");
+        source_lora(&source, 16, "z-image");
+        let mut config = continued_config(&source);
+        config.output_directory = directory.path().to_path_buf();
+        config.output_path = source.clone();
+        let error = config.validate().expect_err("source overwrite rejected");
+        assert!(error.to_string().contains("must differ"));
+    }
+
+    #[test]
+    fn compatible_source_is_accepted_and_inspectable() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("source.safetensors");
+        source_lora(&source, 16, "z-image-fp8");
+        let config = continued_config(&source);
+        let info = config.inspect_source_lora().expect("source inspection");
+        assert_eq!(info.rank, 16);
+        assert_eq!(info.tensor_count, 2);
+        config.validate().expect("compatible continuation");
+        assert_ne!(config.resolved_output_path(), source);
+    }
+
+    #[test]
     fn seed_is_persisted_with_the_configuration() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("training.json");
@@ -678,6 +1063,19 @@ mod tests {
         assert!(bridge(16.0)
             .check_dataset_policy(&config, &manifest())
             .is_err());
+    }
+
+    #[test]
+    fn uncensored_mode_always_applies_adult_dataset_checks() {
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        config.mode = LoraTrainingMode::MakeUncensored;
+        config.adult_context = AdultContext::General;
+        assert!(bridge(16.0)
+            .check_dataset_policy(&config, &manifest())
+            .is_err());
+        bridge(30.0)
+            .check_dataset_policy(&config, &manifest())
+            .expect("adult dataset accepted");
     }
 
     #[test]

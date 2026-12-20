@@ -50,7 +50,7 @@ use meais_dubbing::{
 use meais_images::canvas::{CanvasJobSpec, DEFAULT_BASE_MODEL_ID};
 use meais_images::forge::{
     scan_dataset, BaseModelKind, CaptionQueue, DatasetManifest, LoraRecord, LoraTrainingConfig,
-    QualityGateConfig,
+    LoraTrainingMode, QualityGateConfig,
 };
 use meais_images::policy::{AdultContext, FailClosedAgeEstimator};
 use meais_viewer::browser::{FolderEntry, FolderIndex, FolderScanOptions, SortDirection, SortOrder};
@@ -507,9 +507,10 @@ impl AppState {
                     self.images.training.base_model = base_model;
                 }
                 self.images.training.rank = preset.rank;
-                self.images.training.steps = preset.steps;
                 self.images.training.grad_accum = preset.grad_accum;
-                self.images.training.learning_rate = preset.learning_rate;
+                self.images
+                    .training
+                    .apply_automatic_preset(preset.steps, preset.learning_rate);
             }
             AutomaticTask::Voices => {
                 let preset = voice_preset(capacity.tier());
@@ -1310,11 +1311,47 @@ impl ImagesViewState {
                 self.notice = Some(format!("Scanned {} dataset images", dataset.entries.len()));
                 self.dataset = Some(dataset);
             }
+            Err(error) => {
+                self.dataset = None;
+                self.captions = None;
+                self.notice = Some(error.to_string());
+            }
+        }
+    }
+
+    pub fn has_forge_dataset(&self) -> bool {
+        self.dataset.as_ref().is_some_and(|dataset| {
+            dataset.root == self.training.dataset_root && !dataset.entries.is_empty()
+        })
+    }
+
+    pub fn inspect_training_source(&mut self) {
+        match self.training.inspect_source_lora() {
+            Ok(source) => {
+                self.training.rank = source.rank;
+                match BaseModelKind::custom(source.base_model_id.clone()) {
+                    Ok(base_model) => self.training.base_model = base_model,
+                    Err(error) => {
+                        self.notice = Some(error.to_string());
+                        return;
+                    }
+                }
+                self.notice = Some(format!(
+                    "Source LoRA: {} tensors · rank {} · base {}",
+                    source.tensor_count, source.rank, source.base_model_id
+                ));
+            }
             Err(error) => self.notice = Some(error.to_string()),
         }
     }
 
     pub fn validate_training(&mut self) {
+        if self.training.mode == LoraTrainingMode::MakeUncensored && !self.has_forge_dataset() {
+            self.notice = Some(
+                "Make uncensored requires a scanned dataset containing images".into(),
+            );
+            return;
+        }
         match self.training.validate().and_then(|()| self.likeness.validate()) {
             Ok(()) => self.notice = Some("LoRA v2 training configuration is valid".into()),
             Err(error) => self.notice = Some(error.to_string()),
@@ -1372,8 +1409,10 @@ impl ImagesViewState {
 
     pub fn policy_summary(&self) -> String {
         match self.training.adult_context {
-            AdultContext::General => "General policy gate: ready".into(),
-            AdultContext::Sexual => {
+            AdultContext::General if self.training.mode != LoraTrainingMode::MakeUncensored => {
+                "General policy gate: ready".into()
+            }
+            _ => {
                 let estimator = FailClosedAgeEstimator;
                 format!(
                     "Restricted policy gate: {} is required and fails closed when unavailable",
