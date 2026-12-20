@@ -4,9 +4,11 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
 use eframe::egui;
+#[cfg(unix)]
+use meais_core::gui_control::{endpoint_path, socket_path};
 use meais_core::gui_control::{
-    endpoint_path, parse_request, read_message, remove_endpoint, socket_path, write_endpoint,
-    write_response, ControlEndpoint, ControlRequest, ControlResponse,
+    parse_request, read_message, remove_endpoint, write_endpoint, write_response, ControlEndpoint,
+    ControlRequest, ControlResponse,
 };
 use meais_core::MeaisPaths;
 use serde::Serialize;
@@ -144,9 +146,10 @@ fn start_listener(
                     Ok(stream) => {
                         let sender = sender.clone();
                         let ctx = ctx.clone();
+                        let token = token.clone();
                         let _ = std::thread::Builder::new()
                             .name("meais-gui-request".into())
-                            .spawn(move || serve_tcp(stream, sender, ctx, token.clone()));
+                            .spawn(move || serve_tcp(stream, sender, ctx, token));
                     }
                     Err(error) => tracing::warn!(%error, "GUI control connection failed"),
                 }
