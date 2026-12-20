@@ -372,7 +372,7 @@ mod tests {
         let second_id = queue.items[1].id.clone();
         assert_eq!(queue.start_next().as_deref(), Some(first_id.as_str()));
         assert!(queue.start_next().is_none());
-        assert_eq!(queue.running().expect("running").path, first);
+        assert_eq!(queue.running().expect("running").path, fs::canonicalize(&first).expect("canonical first"));
         assert!(queue.mark_failed(&first_id, "decode failed"));
         assert_eq!(queue.items[0].error.as_deref(), Some("decode failed"));
         assert!(queue.retry(&first_id));
