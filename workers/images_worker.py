@@ -401,6 +401,9 @@ def _validate_training_request(config, data, model_id, checkpoint):
     if mode == "make_uncensored" and not paths:
         raise InvalidRequest(f"{_OUTPUT_SLUGS[mode]} training requires a dataset containing images")
     sexual_context = mode == "make_uncensored" or config.get("adult_context") == "sexual"
+    model_age = config.get("model_age")
+    if sexual_context and (isinstance(model_age, bool) or not isinstance(model_age, int) or model_age < 18):
+        raise InvalidRequest("NSFW LoRA requires Model age 18 or more")
     dataset_provided = bool(config.get("dataset_root") or data.get("dataset_root") or paths)
     if sexual_context and dataset_provided and len(paths) < _SEXUAL_MIN_DATASET_IMAGES:
         raise InvalidRequest(f"sexual / 18+ training requires at least {_SEXUAL_MIN_DATASET_IMAGES} dataset images; got {len(paths)}")

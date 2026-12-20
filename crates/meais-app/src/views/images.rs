@@ -253,13 +253,20 @@ fn forge(
                 ui.label("Requires a scanned image dataset and restricted-adult age checks.");
             }
         }
-        let mut has_model_age = state.training.model_age.is_some();
+        state.sync_model_age_input();
         ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut has_model_age, "Model age").changed() {
-                state.training.model_age = has_model_age.then_some(18);
+            ui.label("Model age");
+            let response = ui.add(
+                TextEdit::singleline(&mut state.model_age_input)
+                    .hint_text("Not specified")
+                    .desired_width(80.0),
+            );
+            if response.changed() {
+                state.update_model_age_from_input();
             }
-            if let Some(model_age) = state.training.model_age.as_mut() {
-                ui.add(DragValue::new(model_age).range(0..=120));
+            let input = state.model_age_input.trim();
+            if !input.is_empty() && input.parse::<u8>().is_err() {
+                ui.label(RichText::new("Enter a number").small().color(HONEY));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -309,6 +316,16 @@ fn forge(
             if uncensored_without_dataset {
                 ui.label(
                     RichText::new("Select and scan a dataset with images to enable this action")
+                        .small()
+                        .color(HONEY),
+                );
+            }
+            let nsfw_model_age_missing = (state.training.mode == LoraTrainingMode::MakeUncensored
+                || state.training.adult_context.is_sexual())
+                && !matches!(state.training.model_age, Some(age) if age >= 18);
+            if nsfw_model_age_missing {
+                ui.label(
+                    RichText::new("NSFW LoRA requires Model age 18 or more")
                         .small()
                         .color(HONEY),
                 );

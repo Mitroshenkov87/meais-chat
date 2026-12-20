@@ -1232,6 +1232,8 @@ pub struct ImagesViewState {
     pub gallery: Vec<PathBuf>,
     pub gallery_input: String,
     pub training: LoraTrainingConfig,
+    pub model_age_input: String,
+    model_age_input_value: Option<u8>,
     pub dataset: Option<DatasetManifest>,
     pub captions: Option<CaptionQueue>,
     pub likeness: QualityGateConfig,
@@ -1248,6 +1250,12 @@ impl Default for ImagesViewState {
     fn default() -> Self {
         let job = CanvasJobSpec::default();
         let seed_input = job.seed_display();
+        let training = LoraTrainingConfig::default();
+        let model_age_input = training
+            .model_age
+            .map(|age| age.to_string())
+            .unwrap_or_default();
+        let model_age_input_value = training.model_age;
         Self {
             forge_tab: ModelForgeTab::ImageLora,
             job,
@@ -1255,7 +1263,9 @@ impl Default for ImagesViewState {
             last_canvas_plan: None,
             gallery: Vec::new(),
             gallery_input: String::new(),
-            training: LoraTrainingConfig::default(),
+            training,
+            model_age_input,
+            model_age_input_value,
             dataset: None,
             captions: None,
             likeness: QualityGateConfig::default(),
@@ -1271,6 +1281,27 @@ impl Default for ImagesViewState {
 }
 
 impl ImagesViewState {
+    pub fn sync_model_age_input(&mut self) {
+        if self.model_age_input_value != self.training.model_age {
+            self.model_age_input = self
+                .training
+                .model_age
+                .map(|age| age.to_string())
+                .unwrap_or_default();
+            self.model_age_input_value = self.training.model_age;
+        }
+    }
+
+    pub fn update_model_age_from_input(&mut self) {
+        let input = self.model_age_input.trim();
+        self.training.model_age = if input.is_empty() {
+            None
+        } else {
+            input.parse::<u8>().ok()
+        };
+        self.model_age_input_value = self.training.model_age;
+    }
+
     pub fn plan_canvas(&mut self) {
         match self.seed_input.trim().parse::<u64>() {
             Ok(seed) => self.job.seed = seed,

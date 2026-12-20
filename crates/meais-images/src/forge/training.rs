@@ -323,6 +323,14 @@ impl LoraTrainingConfig {
                 "dataset and output directories must be populated",
             ));
         }
+        if self.effective_adult_context().is_sexual()
+            && !matches!(self.model_age, Some(age) if age >= 18)
+        {
+            return Err(ImagesError::invalid_input(
+                "model age",
+                "NSFW LoRA requires Model age 18 or more",
+            ));
+        }
         validate_declared_age(self.effective_adult_context(), self.model_age)?;
         if self.mode.requires_source() {
             self.validate_source_compatibility()?;
@@ -1104,6 +1112,7 @@ mod tests {
         source_lora(&source, 16, "z-image");
         let mut config = continued_config(&source);
         config.adult_context = AdultContext::Sexual;
+        config.model_age = Some(18);
         config.dataset_root.clear();
         config
             .validate()
@@ -1177,21 +1186,49 @@ mod tests {
     }
 
     #[test]
-    fn declared_model_under_eighteen_is_rejected_in_sexual_training() {
-        let mut config = LoraTrainingConfig::new("dataset", "output");
-        config.model_age = Some(17);
-        config.validate().expect("general training remains valid");
-        config.adult_context = AdultContext::Sexual;
-        assert!(config.validate().is_err());
-        config.adult_context = AdultContext::General;
-        config.mode = LoraTrainingMode::MakeUncensored;
-        assert!(config.validate().is_err());
+    fn nsfw_training_requires_a_declared_adult_model_age() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("source.safetensors");
+        source_lora(&source, 16, "z-image");
+        for (mode, adult_context) in [
+            (LoraTrainingMode::New, AdultContext::Sexual),
+            (LoraTrainingMode::MakeUncensored, AdultContext::General),
+        ] {
+            for model_age in [None, Some(17)] {
+                let mut config = LoraTrainingConfig::new("dataset", "output");
+                config.mode = mode;
+                config.adult_context = adult_context;
+                config.model_age = model_age;
+                let error = config
+                    .validate()
+                    .expect_err("NSFW training requires an adult age");
+                assert!(error
+                    .to_string()
+                    .contains("NSFW LoRA requires Model age 18 or more"));
+            }
+
+            let mut config = continued_config(&source);
+            config.mode = mode;
+            config.adult_context = adult_context;
+            config.model_age = Some(18);
+            config.validate().expect("age 18 allows NSFW training");
+        }
+    }
+
+    #[test]
+    fn general_training_allows_empty_and_under_eighteen_model_age() {
+        for model_age in [None, Some(17)] {
+            let mut config = LoraTrainingConfig::new("dataset", "output");
+            config.model_age = model_age;
+            config.validate().expect("general training remains valid");
+        }
     }
 
     #[test]
     fn sexual_datasets_are_checked_before_training() {
         let mut config = LoraTrainingConfig::new("dataset", "output");
         config.adult_context = AdultContext::Sexual;
+        config.model_age = Some(18);
         bridge(30.0)
             .check_dataset_policy(&config, &manifest())
             .expect("adult dataset accepted");
@@ -1212,6 +1249,7 @@ mod tests {
     fn sexual_training_requires_at_least_twenty_images() {
         let mut config = LoraTrainingConfig::new("dataset", "output");
         config.adult_context = AdultContext::Sexual;
+        config.model_age = Some(18);
         let error = bridge(30.0)
             .check_dataset_policy(&config, &manifest_with_entries(19))
             .expect_err("19 images are below the sexual training minimum");
@@ -1237,6 +1275,7 @@ mod tests {
     fn dataset_age_flags_have_fifteen_percent_tolerance_without_dropping_images() {
         let mut config = LoraTrainingConfig::new("dataset", "output");
         config.adult_context = AdultContext::Sexual;
+        config.model_age = Some(18);
         let dataset = manifest_with_entries(100);
         let original = dataset.clone();
 
@@ -1257,6 +1296,7 @@ mod tests {
         let mut config = LoraTrainingConfig::new("dataset", "output");
         config.mode = LoraTrainingMode::MakeUncensored;
         config.adult_context = AdultContext::General;
+        config.model_age = Some(18);
         assert!(bridge(30.0)
             .check_dataset_policy(&config, &manifest_with_entries(19))
             .is_err());

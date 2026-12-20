@@ -76,6 +76,7 @@ class ImagesWorkerTrainingTests(unittest.TestCase):
         for mode in ("new", "make_uncensored"):
             config = self.config(mode)
             config["adult_context"] = "sexual" if mode == "new" else "general"
+            config["model_age"] = 18
             with self.subTest(mode=mode, count=19):
                 data = {
                     "config": config,
@@ -96,9 +97,41 @@ class ImagesWorkerTrainingTests(unittest.TestCase):
     def test_sexual_continuation_without_dataset_is_accepted(self):
         config = self.config("continue")
         config["adult_context"] = "sexual"
+        config["model_age"] = 18
         with mock.patch.object(images_worker, "_train_diffusion", return_value=1.0):
             output, _ = images_worker.train_lora("request", config)
         self.assertEqual(output["final_loss"], 1.0)
+
+    def test_sexual_training_rejects_missing_or_invalid_model_age(self):
+        paths = []
+        for index in range(20):
+            path = self.root / f"age-gate-{index}.png"
+            path.write_bytes(b"dataset image")
+            paths.append(path)
+
+        missing = object()
+        for mode in ("new", "make_uncensored"):
+            for model_age in (missing, None, 17, "18", 18.0, True, False):
+                config = self.config(mode)
+                config["adult_context"] = "sexual" if mode == "new" else "general"
+                if model_age is not missing:
+                    config["model_age"] = model_age
+                data = {
+                    "config": config,
+                    "dataset": {"entries": [{"path": str(path)} for path in paths]},
+                }
+                with self.subTest(mode=mode, model_age=model_age):
+                    with self.assertRaisesRegex(InvalidRequest, "NSFW LoRA requires Model age 18 or more"):
+                        images_worker.train_lora("request", data)
+
+    def test_general_training_allows_empty_and_under_eighteen_model_age(self):
+        for model_age in (None, 17):
+            config = self.config("new")
+            config["model_age"] = model_age
+            with self.subTest(model_age=model_age):
+                with mock.patch.object(images_worker, "_train_diffusion", return_value=1.0):
+                    output, _ = images_worker.train_lora("request", config)
+                self.assertEqual(output["final_loss"], 1.0)
 
     def test_source_rank_and_base_family_are_enforced(self):
         config = self.config()
