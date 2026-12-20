@@ -7,7 +7,20 @@ import time
 import uuid
 from pathlib import Path
 
-from _meais_wire import InvalidRequest, check_cancelled, emit_progress, run_worker, write_pcm_wav
+from _meais_models import (
+    force_cpu,
+    has_cuda,
+    has_package,
+    has_torch,
+    read_audio_samples,
+    request_model_id,
+    resolve_model_dir,
+    resolve_model_files,
+    resample_samples,
+    runtime_info,
+    write_wav_samples,
+)
+from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker, write_pcm_wav
 
 
 def _required_path(value, name):
@@ -25,7 +38,125 @@ def _uuid_value(value, name, default=None):
         raise InvalidRequest(f"{name} must be a UUID") from error
 
 
-def synthesize(request_id, data):
+def _load_tts(model_id):
+    if force_cpu() or not has_torch() or not resolve_model_files(model_id):
+        return None
+    if not has_package("qwen_tts") and not has_package("transformers"):
+        return None
+    root = resolve_model_dir(model_id)
+    try:
+        import torch
+
+        if has_package("qwen_tts"):
+            from qwen_tts import Qwen3TTSModel
+
+            model = Qwen3TTSModel.from_pretrained(
+                str(root),
+                device_map="cuda" if has_cuda() else None,
+                dtype=torch.bfloat16 if has_cuda() else torch.float32,
+                attn_implementation="sdpa",
+            )
+        else:
+            from transformers import AutoModel
+
+            model = AutoModel.from_pretrained(
+                str(root), trust_remote_code=True, local_files_only=True,
+                dtype=torch.bfloat16 if has_cuda() else torch.float32,
+            )
+            if has_cuda():
+                model = model.cuda()
+        return model
+    except (Cancelled, InvalidRequest):
+        raise
+    except Exception as error:
+        raise DomainError(f"could not load TTS model `{model_id}`: {error}") from error
+
+
+def _apply_voice_adapter(model, data):
+    adapter_id = data.get("voice_model_id") or data.get("adapter_model_id")
+    voice_id = data.get("voice_id", data.get("speaker"))
+    if not adapter_id and isinstance(voice_id, str) and resolve_model_dir(voice_id):
+        adapter_id = voice_id
+    if not adapter_id:
+        return None
+    if not has_package("peft"):
+        raise DomainError("a voice adapter was supplied but PEFT is unavailable")
+    files = resolve_model_files(adapter_id, (".safetensors", ".bin", ".json"))
+    if not files:
+        raise DomainError(f"voice adapter `{adapter_id}` is not present in the MDL store")
+    try:
+        from peft import PeftModel
+
+        target = getattr(getattr(model, "model", model), "talker", model)
+        adapted = PeftModel.from_pretrained(target, str(resolve_model_dir(adapter_id)), is_trainable=False)
+        model.model.talker = adapted
+        return adapter_id
+    except (Cancelled, InvalidRequest):
+        raise
+    except Exception as error:
+        raise DomainError(f"could not apply voice adapter `{adapter_id}`: {error}") from error
+
+
+def _generate_tts(model, data, text):
+    language = data.get("language", "Auto")
+    language = {"ru": "Russian", "en": "English"}.get(str(language).lower(), language)
+    references = data.get("reference_audio") or []
+    if isinstance(references, (str, Path)):
+        references = [references]
+    ref_text = data.get("reference_text") or data.get("ref_text")
+    kwargs = {}
+    for key in ("temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens"):
+        if key in data:
+            kwargs[key] = data[key]
+        elif key in data.get("parameters", {}):
+            kwargs[key] = data["parameters"][key]
+    seed = data.get("seed")
+    if seed is not None:
+        import torch
+
+        torch.manual_seed(int(seed))
+        if has_cuda():
+            torch.cuda.manual_seed_all(int(seed))
+    if hasattr(model, "generate_voice_clone"):
+        prompt = None
+        if references:
+            prompt = model.create_voice_clone_prompt(
+                ref_audio=str(references[0]), ref_text=ref_text or "", x_vector_only_mode=not bool(ref_text)
+            )
+        elif hasattr(model, "create_voice_clone_prompt") and data.get("voice_model_id"):
+            adapter_root = resolve_model_dir(data["voice_model_id"])
+            reference = adapter_root / "ref_sample.wav"
+            if reference.is_file():
+                prompt = model.create_voice_clone_prompt(ref_audio=str(reference), ref_text=ref_text or "")
+        if prompt is None and not references:
+            if hasattr(model, "generate"):
+                result = model.generate(text=text, language=language, **kwargs)
+                return result
+            raise DomainError("TTS voice cloning requires reference audio")
+        return model.generate_voice_clone(
+            text=text, language=language, voice_clone_prompt=prompt, **kwargs
+        ) if prompt is not None else model.generate_voice_clone(
+            text=text, language=language, ref_audio=str(references[0]), ref_text=ref_text or "", **kwargs
+        )
+    if hasattr(model, "generate"):
+        return model.generate(text=text, language=language, **kwargs)
+    raise DomainError("the loaded TTS model has no speech generation API")
+
+
+def _generated_samples(result):
+    if isinstance(result, tuple) and len(result) >= 2:
+        return result[0][0] if isinstance(result[0], (list, tuple)) else result[0], int(result[1])
+    if isinstance(result, dict):
+        samples = result.get("audio", result.get("waveform", result.get("samples")))
+        rate = result.get("sample_rate", 24000)
+        return samples[0] if isinstance(samples, (list, tuple)) else samples, int(rate)
+    if hasattr(result, "cpu"):
+        result = result.detach().float().cpu().numpy()
+    return result, 24000
+
+
+def synthesize(request_id, data, parameters=None):
+    parameters = parameters or {}
     if not isinstance(data, dict):
         raise InvalidRequest("TTS input must be an object")
     text = data.get("text")
@@ -49,10 +180,37 @@ def synthesize(request_id, data):
     paragraph_id = data.get("paragraph_id")
     duration_sec = min(30.0, max(0.5, len(text.strip()) * 0.055 / speed))
     started = time.monotonic()
-    emit_progress(request_id, 0.2, "synthesizing", "MEAIS CPU baseline")
-    audio_info = write_pcm_wav(
-        output_path, duration_sec=duration_sec, sample_rate=sample_rate, freq_hz=0.0
-    )
+    model_id = request_model_id(data, parameters, "model_id", "base_model_id", "tts_model_id", default="qwen3-tts-1.7b-base")
+    model = _load_tts(model_id)
+    if model is None:
+        emit_progress(request_id, 0.2, "synthesizing", "MEAIS CPU baseline")
+        audio_info = write_pcm_wav(output_path, duration_sec=duration_sec, sample_rate=sample_rate, freq_hz=0.0)
+        mode = runtime_info("cpu_baseline", "cpu")
+    else:
+        emit_progress(request_id, 0.2, "loading_voice", model_id)
+        adapter_id = _apply_voice_adapter(model, data)
+        check_cancelled()
+        emit_progress(request_id, 0.5, "synthesizing", model_id)
+        try:
+            result = _generate_tts(model, {**data, "voice_model_id": adapter_id or data.get("voice_model_id")}, text)
+            samples, native_rate = _generated_samples(result)
+            import numpy as np
+
+            samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+            if speed != 1.0 and len(samples):
+                length = max(1, round(len(samples) / speed))
+                samples = np.interp(np.linspace(0, len(samples) - 1, length), np.arange(len(samples)), samples).astype(np.float32)
+            samples = resample_samples(samples, native_rate, sample_rate)
+            audio_info = write_wav_samples(output_path, samples, sample_rate)
+        except DomainError:
+            raise
+        except (Cancelled, InvalidRequest):
+            raise
+        except Exception as error:
+            raise DomainError(f"TTS inference failed: {error}") from error
+        mode = runtime_info("qwen_tts", "cuda" if has_cuda() else "cpu", model_id)
+        if adapter_id:
+            mode["voice_adapter_id"] = adapter_id
     check_cancelled()
     digest = hashlib.sha256(output_path.read_bytes()).hexdigest()
     audio_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"meais-books:{synthesis_id}"))
@@ -63,7 +221,7 @@ def synthesize(request_id, data):
         "paragraph_id": _uuid_value(paragraph_id, "paragraph_id") if paragraph_id else None,
         "duration_ms": audio_info["duration_ms"],
         "sample_rate": sample_rate,
-        "channels": 1,
+        "channels": audio_info["channels"],
         "voice_id": voice_id,
         "sha256": digest,
     }
@@ -74,7 +232,7 @@ def synthesize(request_id, data):
         "duration_ms": audio_info["duration_ms"],
         "sample_rate": sample_rate,
         "output_path": str(output_path),
-        "fallback_mode": "cpu_baseline",
+        **mode,
     }
     return output, [str(output_path)]
 
@@ -90,23 +248,236 @@ def _accentuate_word(word):
     return word
 
 
-def accentuate(data):
+def _model_accentuate(text, data, parameters):
+    model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="ruaccent-turbo2")
+    if force_cpu() or not has_package("ruaccent") or not resolve_model_files(model_id):
+        return None
+    try:
+        from ruaccent import RUAccent
+
+        engine = RUAccent()
+        engine.load(
+            omograph_model_size="turbo2", use_dictionary=False,
+            device="CUDA" if has_cuda() else "CPU", workdir=str(resolve_model_dir(model_id)),
+        )
+        acute = "\u0301"
+        vowels = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
+        marked = re.sub(f"([{vowels}]){acute}", r"+\1", text)
+        processed = engine.process_all(marked)
+        return re.sub(f"\\+([{vowels}])", lambda match: match.group(1) + acute, processed), model_id
+    except (Cancelled, InvalidRequest):
+        raise
+    except Exception as error:
+        raise DomainError(f"RUAccent inference failed: {error}") from error
+
+
+def accentuate(data, parameters=None):
+    parameters = parameters or {}
     text = data if isinstance(data, str) else data.get("text", "") if isinstance(data, dict) else ""
     if not isinstance(text, str) or not text.strip():
         raise InvalidRequest("accentuation text must not be empty")
+    model_result = _model_accentuate(text, data, parameters)
+    if model_result is not None:
+        accentuated, model_id = model_result
+        return {"text": accentuated, "accentuated_text": accentuated, **runtime_info("ruaccent", "cuda" if has_cuda() else "cpu", model_id)}
     accentuated = re.sub(
         r"[^\W\d_]+(?:[+\u0301][^\W\d_]*)*",
         lambda match: _accentuate_word(match.group()),
         text,
     )
-    return {
-        "text": accentuated,
-        "accentuated_text": accentuated,
-        "fallback_mode": "cpu_baseline",
-    }
+    return {"text": accentuated, "accentuated_text": accentuated, "fallback_mode": "cpu_baseline"}
 
 
-def voice_train(data):
+def _voice_dataset(root):
+    rows = []
+    for audio in sorted(root.rglob("*.wav")):
+        candidates = [audio.with_suffix(".txt"), audio.with_name(audio.name + ".txt")]
+        transcript = next((path for path in candidates if path.is_file()), None)
+        if transcript is not None and transcript.read_text(encoding="utf-8-sig").strip():
+            rows.append((audio, transcript.read_text(encoding="utf-8-sig").strip()))
+    return rows
+
+
+def _voice_embedding(hf, samples, device, dtype):
+    import torch
+    from qwen_tts.core.models.modeling_qwen3_tts import mel_spectrogram
+
+    with torch.no_grad():
+        mel = mel_spectrogram(
+            torch.from_numpy(samples).unsqueeze(0), n_fft=1024, num_mels=128,
+            sampling_rate=24000, hop_size=256, win_size=1024, fmin=0, fmax=12000,
+        ).transpose(1, 2)
+        embedding = hf.speaker_encoder(mel.to(device=device, dtype=dtype))
+    return embedding[0].float().cpu().numpy()
+
+
+def _voice_centroid(hf, rows, device, dtype):
+    import numpy as np
+
+    embeddings = []
+    for audio_path, _text in rows[:64]:
+        check_cancelled()
+        samples, _rate = read_audio_samples(audio_path, 24000)
+        if 3.0 <= len(samples) / 24000 <= 20.0:
+            embeddings.append(_voice_embedding(hf, samples, device, dtype))
+    if not embeddings:
+        samples, _rate = read_audio_samples(rows[0][0], 24000)
+        embeddings.append(_voice_embedding(hf, samples, device, dtype))
+    values = np.stack(embeddings).astype(np.float64)
+    norms = np.linalg.norm(values, axis=1)
+    direction = (values / np.maximum(norms[:, None], 1e-9)).mean(axis=0)
+    direction /= np.linalg.norm(direction) or 1.0
+    return (direction * float(np.median(norms))).astype(np.float32)
+
+
+def _teacher_forcing(sample, talker, config, device):
+    import torch
+
+    codec = sample["codec_ids"]
+    text_ids = sample["text_ids"]
+    token_type = text_ids.dtype
+    special = torch.tensor([[config.tts_bos_token_id, config.tts_eos_token_id, config.tts_pad_token_id]], device=device, dtype=token_type)
+    tts_bos, tts_eos, tts_pad = talker.text_projection(talker.get_text_embeddings()(special)).chunk(3, dim=1)
+    role = talker.text_projection(talker.get_text_embeddings()(text_ids[:, :3]))
+    talker_config = config.talker_config
+    language_id = talker_config.codec_language_id.get(sample["language"]) if talker_config.codec_language_id else None
+    prefill = [[talker_config.codec_think_id, talker_config.codec_think_bos_id, language_id, talker_config.codec_think_eos_id]] if language_id is not None else [[talker_config.codec_nothink_id, talker_config.codec_think_bos_id, talker_config.codec_think_eos_id]]
+    embeddings = talker.get_input_embeddings()
+    prefix = embeddings(torch.tensor(prefill, device=device, dtype=token_type))
+    suffix = embeddings(torch.tensor([[talker_config.codec_pad_id, talker_config.codec_bos_id]], device=device, dtype=token_type))
+    codec_embed = torch.cat([prefix, sample["speaker"].view(1, 1, -1).to(prefix.dtype), suffix], dim=1)
+    count = codec_embed.shape[1]
+    tts_prefix = torch.cat([tts_pad.expand(-1, count - 2, -1), tts_bos], dim=1)
+    parts = [torch.cat([role, tts_prefix + codec_embed[:, :-1]], dim=1)]
+    content = text_ids[:, 3:-5]
+    content_embed = talker.text_projection(talker.get_text_embeddings()(content))
+    pad_ids = torch.full((1, content.shape[1] + 1), talker_config.codec_pad_id, device=device, dtype=token_type)
+    parts.append(torch.cat([content_embed, tts_eos], dim=1) + embeddings(pad_ids))
+    parts.append(tts_pad + embeddings(torch.tensor([[talker_config.codec_bos_id]], device=device, dtype=token_type)))
+    prefill_embeds = torch.cat(parts, dim=1)
+    prefill_length = prefill_embeds.shape[1]
+    groups = [embeddings(codec[:, :1])]
+    for group in range(1, talker_config.num_code_groups):
+        groups.append(talker.code_predictor.get_input_embeddings()[group - 1](codec[:, group:group + 1]))
+    audio = (torch.cat(groups, dim=1).sum(dim=1) + tts_pad.squeeze(0)).unsqueeze(0)
+    eos = tts_pad.squeeze(0) + embeddings(torch.tensor([[talker_config.codec_eos_token_id]], device=device, dtype=token_type)).squeeze(0)
+    full = torch.cat([prefill_embeds, audio, eos.unsqueeze(0).to(audio.dtype)], dim=1)
+    labels = torch.full((1, prefill_length + codec.shape[0] + 1), -100, device=device, dtype=torch.long)
+    labels[0, prefill_length:prefill_length + codec.shape[0]] = codec[:, 0]
+    labels[0, prefill_length + codec.shape[0]] = talker_config.codec_eos_token_id
+    return full, labels, prefill_length
+
+
+def _voice_loss(sample, hf, talker, device):
+    import torch.nn.functional as F
+
+    full, labels, prefill_length = _teacher_forcing(sample, talker, hf.config, device)
+    hidden = talker.model(inputs_embeds=full, use_cache=False).last_hidden_state
+    logits = talker.codec_head(hidden)
+    primary = F.cross_entropy(logits[:, :-1, :].reshape(-1, logits.size(-1)).float(), labels[:, 1:].reshape(-1), ignore_index=-100)
+    codec = sample["codec_ids"]
+    _hidden, secondary = talker.forward_sub_talker_finetune(codec, hidden[0, prefill_length - 1:prefill_length + codec.shape[0] - 1, :])
+    return primary + 0.3 * secondary
+
+
+def _train_voice_model(request_id, data, model_id, manifest_path):
+    if force_cpu() or not has_torch() or not has_package("peft") or not has_package("qwen_tts") or not resolve_model_files(model_id):
+        return None
+    dataset = data.get("dataset", data.get("dataset_root", data.get("dataset_path")))
+    if not dataset:
+        raise DomainError("voice training requires a dataset directory")
+    rows = _voice_dataset(Path(dataset).expanduser())
+    if not rows:
+        raise DomainError("voice training found no WAV clips with transcripts")
+    model = _load_tts(model_id)
+    if model is None:
+        return None
+    try:
+        import random
+        import torch
+        from peft import LoraConfig, get_peft_model
+
+        import numpy as np
+
+        device = "cuda" if has_cuda() else "cpu"
+        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        hf = model.model
+        hf.to(device)
+        for parameter in hf.parameters():
+            parameter.requires_grad_(False)
+        centroid = _voice_centroid(hf, rows, device, dtype)
+        speaker = torch.from_numpy(centroid).to(device=device, dtype=dtype).unsqueeze(0)
+        samples = []
+        for index, (audio_path, transcript) in enumerate(rows):
+            check_cancelled()
+            wav, _rate = read_audio_samples(audio_path, 24000)
+            with torch.no_grad():
+                codec = hf.speech_tokenizer.encode(wav, sr=24000).audio_codes[0].to(device)
+                prompt = f"<|im_start|>assistant\n{transcript}<|im_end|>\n<|im_start|>assistant\n"
+                ids = model.processor(text=prompt, return_tensors="pt", padding=True)["input_ids"]
+            if ids.dim() == 1:
+                ids = ids.unsqueeze(0)
+            cyrillic = sum("\u0400" <= character <= "\u04ff" for character in transcript)
+            letters = sum(character.isalpha() for character in transcript)
+            language = "russian" if letters and cyrillic * 2 >= letters else "english"
+            samples.append({"codec_ids": codec, "text_ids": ids.to(device), "speaker": speaker, "language": language})
+            emit_progress(request_id, 0.05 * (index + 1) / len(rows), "preparing", f"encoded clip {index + 1}/{len(rows)}")
+        rank = int(data.get("rank", 32))
+        talker = get_peft_model(hf.talker, LoraConfig(
+            r=rank, lora_alpha=int(data.get("alpha", 128)),
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"], lora_dropout=0.05, bias="none",
+        ))
+        hf.talker = talker
+        base_talker = talker.base_model.model
+        trainable = [parameter for parameter in talker.parameters() if parameter.requires_grad]
+        for parameter in trainable:
+            parameter.data = parameter.data.float()
+        optimizer = torch.optim.AdamW(trainable, lr=float(data.get("learning_rate", data.get("lr", 2e-6))), weight_decay=0.01)
+        epochs = int(data.get("epochs", 2))
+        accumulation = max(1, int(data.get("grad_accum", 8)) * int(data.get("batch_size", 1)))
+        total = max(1, epochs * len(samples))
+        completed = 0
+        losses = []
+        talker.train()
+        for epoch in range(epochs):
+            order = samples[:]
+            random.Random(int(data.get("seed", 1234)) + epoch).shuffle(order)
+            optimizer.zero_grad(set_to_none=True)
+            for batch_index, sample in enumerate(order, 1):
+                check_cancelled()
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+                    loss = _voice_loss(sample, hf, base_talker, device)
+                (loss / accumulation).backward()
+                if batch_index % accumulation == 0 or batch_index == len(order):
+                    torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                completed += 1
+                losses.append(float(loss.detach().cpu()))
+                emit_progress(request_id, 0.05 + 0.9 * completed / total, "training", f"voice step {completed}/{total}")
+        adapter_dir = Path(data.get("output_dir") or data.get("output_directory") or (manifest_path.parent / "voice-lora" if manifest_path else "voice-lora"))
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        talker.save_pretrained(str(adapter_dir), safe_serialization=True)
+        from safetensors.numpy import save_file
+        import shutil
+
+        save_file({"speaker_embedding": centroid.astype(np.float32)}, str(adapter_dir / "speaker_centroid.safetensors"))
+        shutil.copy2(rows[0][0], adapter_dir / "ref_sample.wav")
+        (adapter_dir / "training_meta.json").write_text(json.dumps({"ref_sample_text": rows[0][1], "steps": len(losses), "final_loss": losses[-1]}, ensure_ascii=False, indent=2), encoding="utf-8")
+        adapter = adapter_dir / "adapter_model.safetensors"
+        if not adapter.is_file():
+            raise RuntimeError("PEFT did not save adapter_model.safetensors")
+        return adapter_dir, adapter, losses
+    except DomainError:
+        raise
+    except (Cancelled, InvalidRequest):
+        raise
+    except Exception as error:
+        raise DomainError(f"voice LoRA training failed: {error}") from error
+
+
+def voice_train(request_id, data, parameters=None):
+    parameters = parameters or {}
     if not isinstance(data, dict):
         raise InvalidRequest("voice training input must be an object")
     dataset = data.get("dataset", data.get("dataset_root", data.get("dataset_path")))
@@ -117,42 +488,53 @@ def voice_train(data):
         manifest_path = _required_path(output_path_value, "output_path")
     elif output_dir_value is not None:
         manifest_path = _required_path(output_dir_value, "output_dir") / "voice-training-manifest.json"
-
-    manifest = {
-        "schema": "meais-books-voice-train-v1",
-        "dataset": dataset,
-        "voice_id": data.get("voice_id", data.get("speaker")),
-        "dry_run": True,
-        "fallback_mode": "cpu_baseline",
-    }
-    artifacts = []
+    model_id = request_model_id(data, parameters, "model_id", "base_model_id", default="qwen3-tts-1.7b-base")
+    real = _train_voice_model(request_id, data, model_id, manifest_path)
+    if real is None:
+        manifest = {
+            "schema": "meais-books-voice-train-v1", "dataset": dataset,
+            "voice_id": data.get("voice_id", data.get("speaker")), "dry_run": True, "fallback_mode": "cpu_baseline",
+        }
+        output = {
+            "status": "completed", "dry_run": True, "dataset": dataset,
+            "manifest_path": str(manifest_path) if manifest_path else None,
+            "output_path": str(manifest_path) if manifest_path else None, "fallback_mode": "cpu_baseline",
+        }
+        artifacts = []
+    else:
+        adapter_dir, adapter, losses = real
+        manifest = {
+            "schema": "meais-books-voice-train-v1", "dataset": dataset,
+            "voice_id": data.get("voice_id", data.get("speaker")), "dry_run": False,
+            "base_model_id": model_id, "adapter_path": str(adapter),
+            "steps_completed": len(losses), "final_loss": losses[-1] if losses else None,
+            **runtime_info("peft", "cuda" if has_cuda() else "cpu", model_id),
+        }
+        output = {
+            "status": "completed", "dry_run": False, "dataset": dataset,
+            "manifest_path": str(manifest_path) if manifest_path else None,
+            "output_path": str(manifest_path) if manifest_path else None,
+            "adapter_path": str(adapter), "adapter_dir": str(adapter_dir),
+            "steps_completed": len(losses), "final_loss": losses[-1] if losses else None,
+            **runtime_info("peft", "cuda" if has_cuda() else "cpu", model_id),
+        }
+        artifacts = [str(adapter)]
     if manifest_path is not None:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         artifacts.append(str(manifest_path))
-    output = {
-        "status": "completed",
-        "dry_run": True,
-        "dataset": dataset,
-        "manifest_path": str(manifest_path) if manifest_path else None,
-        "output_path": str(manifest_path) if manifest_path else None,
-        "fallback_mode": "cpu_baseline",
-    }
     return output, artifacts
 
 
-def dispatch(request_id, operation, data, _parameters):
+def dispatch(request_id, operation, data, parameters):
     if operation == "qwen3_tts.synthesize":
-        return synthesize(request_id, data)
+        return synthesize(request_id, data, parameters)
     if operation == "books.accentuate":
         emit_progress(request_id, 0.5, "accentuating")
-        return accentuate(data)
+        return accentuate(data, parameters)
     if operation == "books.voice_train":
         emit_progress(request_id, 0.5, "preparing_manifest")
-        return voice_train(data)
+        return voice_train(request_id, data, parameters)
     raise InvalidRequest(f"unsupported operation: {operation}")
 
 

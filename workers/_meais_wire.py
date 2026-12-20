@@ -348,11 +348,14 @@ def run_worker(dispatch_fn, target_name):
                 check_cancelled()
                 payload = envelope["payload"]
                 emit_progress(current_request_id, 0.0, "starting", target_name)
+                parameters = dict(payload["parameters"])
+                if payload.get("model_id") is not None:
+                    parameters["_model_id"] = payload["model_id"]
                 returned = dispatch_fn(
                     current_request_id,
                     payload["operation"],
                     payload["input"],
-                    payload["parameters"],
+                    parameters,
                 )
                 if isinstance(returned, tuple) and len(returned) == 2:
                     output, artifacts = returned
