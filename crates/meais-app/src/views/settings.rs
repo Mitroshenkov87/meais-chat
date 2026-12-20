@@ -16,6 +16,7 @@ pub enum SettingsAction {
     SaveSession,
     RestoreSession,
     DiscardRestore,
+    ExportProject,
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
@@ -70,6 +71,38 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
         );
         if icon_text_button(ui, OrbIcon::Info, tr("Open setup wizard")).clicked() {
             state.open_setup_wizard();
+        }
+    });
+    ui.add_space(SPACE_3);
+    show_card(ui, |ui| {
+        section_header(
+            ui,
+            tr("Project archive"),
+            Some(tr("Bundle finished books, generated images, dubbed media, and metadata into one ZIP archive.")),
+        );
+        ui.label(tr("Archive output path"));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.settings.project_export_output)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(SPACE_2);
+        let running = state
+            .jobs
+            .export
+            .progress
+            .as_ref()
+            .is_some_and(crate::ui::JobProgress::is_running);
+        if ui
+            .add_enabled(!running, egui::Button::new(tr("Export project archive")))
+            .clicked()
+        {
+            action = Some(SettingsAction::ExportProject);
+        }
+        if let Some(progress) = state.jobs.export.progress.clone() {
+            ui.add_space(SPACE_2);
+            if crate::ui::job_progress_card(ui, language, &progress, state.reduce_motion()) {
+                state.jobs.cancel_export();
+            }
         }
     });
     ui.add_space(SPACE_3);

@@ -467,6 +467,11 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
         description: "Show keyboard shortcuts",
     },
     ActionSpec {
+        name: "export-project",
+        usage: "export-project [path]",
+        description: "Export finished project outputs as one ZIP archive",
+    },
+    ActionSpec {
         name: "retry-job",
         usage: "retry-job <id>",
         description: "Retry a saved job with its original parameters and current validation",
@@ -567,6 +572,7 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
 enum NamedAction {
     App(AppAction),
     CommandPalette,
+    ExportProject(Option<PathBuf>),
     RetryJob(String),
     CancelJob(String),
     ValidateForge,
@@ -601,6 +607,11 @@ fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
         "toggle-left-panel" => no_args(NamedAction::App(AppAction::ToggleSidebar)),
         "toggle-right-panel" => no_args(NamedAction::App(AppAction::ToggleSetupGuide)),
         "open-command-palette" => no_args(NamedAction::CommandPalette),
+        "export-project" => match args {
+            [] => Ok(NamedAction::ExportProject(None)),
+            [path] if !path.is_empty() => Ok(NamedAction::ExportProject(Some(PathBuf::from(path)))),
+            _ => Err("Action `export-project` accepts at most one non-empty path".into()),
+        },
         "show-shortcuts" => no_args(NamedAction::App(AppAction::ShowShortcuts)),
         "validate-forge" => no_args(NamedAction::ValidateForge),
         "start-training" => no_args(NamedAction::StartTraining),
@@ -662,6 +673,10 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
         NamedAction::CommandPalette => {
             app.state.open_command_palette();
             Ok(json!({"action": name}))
+        }
+        NamedAction::ExportProject(output) => {
+            let job_id = app.state.start_project_export(output)?;
+            Ok(json!({"action": name, "job_id": job_id}))
         }
         NamedAction::RetryJob(id) => {
             let job_id = app.state.retry_job(&id)?;
@@ -925,6 +940,15 @@ mod tests {
         }
         assert!(parse_action("missing", &[]).is_err());
         assert!(parse_action("new-chat", &["unexpected".into()]).is_err());
+        assert_eq!(
+            parse_action("export-project", &[]).expect("default export path"),
+            NamedAction::ExportProject(None)
+        );
+        assert_eq!(
+            parse_action("export-project", &["project.zip".into()]).expect("explicit export path"),
+            NamedAction::ExportProject(Some(PathBuf::from("project.zip")))
+        );
+        assert!(parse_action("export-project", &["one.zip".into(), "two.zip".into()]).is_err());
         assert_eq!(
             parse_action("send-chat", &[]).expect_err("text is required"),
             "Action `send-chat` requires exactly one non-empty argument"

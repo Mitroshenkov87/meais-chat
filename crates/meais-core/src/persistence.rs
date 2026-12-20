@@ -162,12 +162,12 @@ fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     fs::rename(source, target).map_err(|error| contextual("replacing", target, error))
 }
 
 #[cfg(windows)]
-fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     use std::time::Duration;
 
     let mut last_error = None;

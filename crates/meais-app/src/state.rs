@@ -431,6 +431,13 @@ impl AppState {
         let books = BooksViewState::new(&paths);
         let models = ModelsViewState::new(&paths);
         let jobs = JobsState::new(&paths);
+        let mut settings = SettingsViewState::default();
+        settings.project_export_output = paths
+            .home()
+            .join("exports")
+            .join("meais-project.zip")
+            .to_string_lossy()
+            .into_owned();
         let hardware = HardwareSnapshot::probe();
         let gpu_lock = GpuLockSnapshot::read(&paths);
         let wizard = crate::setup_wizard::SetupWizardState::new(&paths, &hardware);
@@ -452,7 +459,7 @@ impl AppState {
             dubbing: DubbingViewState::default(),
             viewer: ViewerViewState::default(),
             models,
-            settings: SettingsViewState::default(),
+            settings,
             wizard,
             jobs,
             thumbnails: ThumbnailCache::default(),
@@ -2172,6 +2179,7 @@ pub struct SettingsViewState {
     pub language: Language,
     pub autosave_enabled: bool,
     pub autosave_interval_seconds: u64,
+    pub project_export_output: String,
 }
 
 impl Default for SettingsViewState {
@@ -2184,6 +2192,7 @@ impl Default for SettingsViewState {
             language: Language::detect(),
             autosave_enabled: true,
             autosave_interval_seconds: 30,
+            project_export_output: String::new(),
         }
     }
 }

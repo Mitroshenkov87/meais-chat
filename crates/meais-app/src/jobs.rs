@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use meais_books::audiobook::voice_training::{voice_id, VoiceTrainingConfig};
 use meais_chat_engine::CancellationToken as DubbingCancellationToken;
+use meais_core::export::ExportProjectRequest;
 use meais_core::job_history::{
     JobHistoryEntry, JobHistoryStatus, JobHistoryStore, JOB_HISTORY_LIMIT,
 };
@@ -51,6 +54,13 @@ pub struct DubbingRuntimeState {
     pub progress: Option<JobProgress>,
     pub cancellation: Option<DubbingCancellationToken>,
     pub(crate) pending_checkpoint: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct ExportJobState {
+    pub progress: Option<JobProgress>,
+    pub(crate) pending: Option<ExportProjectRequest>,
+    pub(crate) cancellation: Arc<AtomicBool>,
 }
 
 pub struct FfmpegJobRequest {
@@ -153,6 +163,7 @@ pub struct JobsState {
     pub lora: LoraJobState,
     pub voice: VoiceJobState,
     pub dubbing: DubbingRuntimeState,
+    pub export: ExportJobState,
     pub ffmpeg: FfmpegJobState,
     pub downloads: BTreeMap<Uuid, DownloadViewState>,
     pub download_form: DownloadFormState,
@@ -170,6 +181,7 @@ impl Default for JobsState {
             lora: LoraJobState::default(),
             voice: VoiceJobState::default(),
             dubbing: DubbingRuntimeState::default(),
+            export: ExportJobState::default(),
             ffmpeg: FfmpegJobState::default(),
             downloads: BTreeMap::new(),
             download_form: DownloadFormState::default(),
@@ -381,6 +393,34 @@ impl JobsState {
         }
     }
 
+    pub fn start_export(&mut self, request: ExportProjectRequest) -> Result<String, String> {
+        if self
+            .export
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return Err("Project export is already running".into());
+        }
+        let id = Uuid::new_v4().to_string();
+        self.export.cancellation.store(false, Ordering::Relaxed);
+        self.export.progress = Some(JobProgress::start_with_id(
+            &id,
+            "Project archive export",
+            "Collecting finished outputs",
+            Instant::now(),
+        ));
+        self.export.pending = Some(request);
+        Ok(id)
+    }
+
+    pub fn cancel_export(&mut self) {
+        self.export.cancellation.store(true, Ordering::Relaxed);
+        if let Some(progress) = &mut self.export.progress {
+            progress.set_step("Cancellation requested");
+        }
+    }
+
     pub fn start_ffmpeg(&mut self, tools: PathBuf) -> Result<Uuid, String> {
         if self
             .ffmpeg
@@ -487,6 +527,7 @@ impl JobsState {
             ("lora", self.lora.progress.as_ref()),
             ("voice", self.voice.progress.as_ref()),
             ("dubbing", self.dubbing.progress.as_ref()),
+            ("export", self.export.progress.as_ref()),
             ("ffmpeg", self.ffmpeg.progress.as_ref()),
         ] {
             if let Some(progress) = progress {
@@ -517,6 +558,7 @@ impl JobsState {
             "lora" => self.cancel_lora(),
             "voice" => self.cancel_voice(),
             "dubbing" => self.cancel_dubbing(),
+            "export" => self.cancel_export(),
             "ffmpeg" => self.cancel_ffmpeg(),
             "download" => {
                 if let Ok(id) = Uuid::parse_str(id) {
@@ -545,6 +587,11 @@ impl JobsState {
                 .is_some_and(JobProgress::is_running)
             || self
                 .dubbing
+                .progress
+                .as_ref()
+                .is_some_and(JobProgress::is_running)
+            || self
+                .export
                 .progress
                 .as_ref()
                 .is_some_and(JobProgress::is_running)
@@ -661,6 +708,27 @@ mod tests {
                 .expect("completed entry")
                 .output_paths,
             vec![PathBuf::from("images/output.png")]
+        );
+    }
+
+    #[test]
+    fn export_jobs_track_progress_and_cancellation() {
+        let mut jobs = JobsState::default();
+        let request = ExportProjectRequest::new(r"C:\MEAIS\exports\project.zip");
+        let id = jobs.start_export(request.clone()).expect("start export");
+        assert!(jobs.export.pending.is_some());
+        assert!(jobs
+            .export
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running));
+        assert!(jobs.snapshot(&id).is_some());
+        jobs.cancel_export();
+        assert!(jobs.export.cancellation.load(Ordering::Relaxed));
+        assert!(jobs.has_running_jobs());
+        assert_eq!(
+            jobs.start_export(request).expect_err("duplicate export"),
+            "Project export is already running"
         );
     }
 

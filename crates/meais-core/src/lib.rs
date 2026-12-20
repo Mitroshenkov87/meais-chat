@@ -1,5 +1,6 @@
 pub mod automode;
 pub mod error;
+pub mod export;
 pub mod gpu_lock;
 pub mod gui_control;
 pub mod hardware;

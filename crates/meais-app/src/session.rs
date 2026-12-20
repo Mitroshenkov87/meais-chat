@@ -174,6 +174,8 @@ pub struct SettingsSnapshot {
     pub language: Language,
     pub autosave_enabled: bool,
     pub autosave_interval_seconds: u64,
+    #[serde(default)]
+    pub project_export_output: String,
 }
 
 impl SessionSnapshot {
@@ -288,6 +290,7 @@ impl SessionSnapshot {
                 language: state.settings.language,
                 autosave_enabled: state.settings.autosave_enabled,
                 autosave_interval_seconds: state.settings.autosave_interval_seconds,
+                project_export_output: state.settings.project_export_output.clone(),
             },
         }
     }
@@ -414,6 +417,9 @@ impl SessionSnapshot {
         state.settings.autosave_enabled = self.settings.autosave_enabled;
         state.settings.autosave_interval_seconds =
             self.settings.autosave_interval_seconds.clamp(5, 3_600);
+        if !self.settings.project_export_output.trim().is_empty() {
+            state.settings.project_export_output = self.settings.project_export_output;
+        }
         Ok(())
     }
 }

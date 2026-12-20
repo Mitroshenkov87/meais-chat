@@ -37,6 +37,7 @@ enum Command {
     Books(commands::books::BooksArgs),
     Images(commands::images::ImagesArgs),
     Dubbing(commands::dubbing::DubbingArgs),
+    Export(commands::export::ExportArgs),
     Viewer(commands::viewer::ViewerArgs),
     Models(commands::models::ModelsArgs),
     Gui(commands::gui::GuiArgs),
@@ -53,6 +54,7 @@ impl Command {
             Self::Books(_) => "books",
             Self::Images(_) => "images",
             Self::Dubbing(_) => "dubbing",
+            Self::Export(_) => "export",
             Self::Viewer(_) => "viewer",
             Self::Models(_) => "models",
             Self::Gui(_) => "gui",
@@ -82,6 +84,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Books(args) => commands::books::run(args, &paths, cli.json).await,
         Command::Images(args) => commands::images::run(args, &paths, cli.json).await,
         Command::Dubbing(args) => commands::dubbing::run(args, &paths, cli.json).await,
+        Command::Export(args) => commands::export::run(args, &paths, cli.json).await,
         Command::Viewer(args) => commands::viewer::run(args, &paths, cli.json).await,
         Command::Models(args) => commands::models::run(args, &paths, cli.json).await,
         Command::Gui(args) => commands::gui::run(args, &paths, cli.json).await,
@@ -118,6 +121,33 @@ mod tests {
             vec!["meais", "jobs", "retry", "job-id"],
             vec!["meais", "gui", "open", "jobs"],
             vec!["meais", "gui", "action", "retry-job", "job-id"],
+            vec!["meais", "gui", "action", "export-project"],
+            vec!["meais", "gui", "action", "export-project", "project.zip"],
+            vec![
+                "meais",
+                "export",
+                "project",
+                "--output",
+                "project.zip",
+                "--json",
+            ],
+            vec![
+                "meais",
+                "export",
+                "project",
+                "--output",
+                "project.zip",
+                "--books-dir",
+                "books",
+                "--images-dir",
+                "images",
+                "--dubbing-dir",
+                "dubbing",
+                "--model",
+                "canvas-model",
+                "--language",
+                "ru",
+            ],
             vec!["meais", "session", "status", "--json"],
             vec!["meais", "session", "restore"],
             vec!["meais", "session", "discard"],
@@ -150,6 +180,11 @@ mod tests {
         ] {
             Cli::try_parse_from(arguments).expect("new CLI command should parse");
         }
+    }
+
+    #[test]
+    fn export_project_requires_an_output_archive() {
+        assert!(Cli::try_parse_from(["meais", "export", "project"]).is_err());
     }
 
     #[test]

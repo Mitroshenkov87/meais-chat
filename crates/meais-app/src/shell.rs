@@ -678,19 +678,21 @@ impl MeaisApp {
             SettingsAction::SaveSession => self
                 .session
                 .save_now(&mut self.state)
+                .map(|_| ())
                 .map_err(|error| error.to_string()),
             SettingsAction::RestoreSession if self.state.jobs.has_running_jobs() => {
                 Err("Wait for running jobs to finish before restoring a session".into())
             }
-            SettingsAction::RestoreSession => self.session.restore_now(&mut self.state),
-            SettingsAction::DiscardRestore => self.session.discard(&mut self.state),
+            SettingsAction::RestoreSession => self.session.restore_now(&mut self.state).map(|_| ()),
+            SettingsAction::DiscardRestore => self.session.discard(&mut self.state).map(|_| ()),
+            SettingsAction::ExportProject => self.state.start_project_export(None).map(|_| ()),
         };
         match result {
-            Ok(_) => {
-                if action == SettingsAction::SaveSession {
-                    self.state.success_toast("Session saved");
-                }
-            }
+            Ok(()) => match action {
+                SettingsAction::SaveSession => self.state.success_toast("Session saved"),
+                SettingsAction::ExportProject => self.state.success_toast("Project export queued"),
+                SettingsAction::RestoreSession | SettingsAction::DiscardRestore => {}
+            },
             Err(error) => self.state.error_toast(error),
         }
     }

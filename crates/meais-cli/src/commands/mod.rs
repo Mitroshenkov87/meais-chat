@@ -2,6 +2,7 @@ pub mod books;
 pub mod chat;
 pub mod doctor;
 pub mod dubbing;
+pub mod export;
 pub mod gui;
 pub mod images;
 pub mod jobs;

@@ -10,6 +10,7 @@ pub enum AppAction {
     SelectStudio(StudioTab),
     NewChat,
     OpenViewerFolder,
+    ExportProject,
     ToggleModels,
     ToggleJobLog,
     ToggleSettings,
@@ -88,6 +89,12 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
             "Open viewer folder",
             "Actions",
             "browse images scan path",
+        ),
+        Command::new(
+            AppAction::ExportProject,
+            "Export project archive",
+            "Actions",
+            "export zip book images dubbing archive",
         ),
         Command::new(
             AppAction::ToggleModels,
@@ -353,6 +360,90 @@ impl AppState {
         Ok(id)
     }
 
+    pub fn start_project_export(&mut self, output: Option<PathBuf>) -> Result<String, String> {
+        let output =
+            output.unwrap_or_else(|| PathBuf::from(self.settings.project_export_output.trim()));
+        if output.as_os_str().is_empty() {
+            return Err("Choose a project archive output path".into());
+        }
+        self.settings.project_export_output = output.to_string_lossy().into_owned();
+        let mut request =
+            meais_core::export::ExportProjectRequest::with_default_directories(&self.paths, output);
+        request.language = self.settings.language.as_str().into();
+        for path in [
+            self.books.audiobook_output.trim(),
+            self.books.manuscript_output.trim(),
+        ] {
+            if !path.is_empty() {
+                request.add_file(path, meais_core::export::ExportKind::Book);
+            }
+        }
+        for path in &self.images.gallery {
+            request.add_file(path, meais_core::export::ExportKind::Image);
+        }
+        if !self.dubbing.output_path.trim().is_empty() {
+            request.add_file(
+                self.dubbing.output_path.trim(),
+                meais_core::export::ExportKind::Dubbing,
+            );
+        }
+        if let Some(job) = &self.dubbing.state {
+            request.add_file(
+                &job.config.output_path,
+                meais_core::export::ExportKind::Dubbing,
+            );
+            for stage in &job.stages {
+                for path in [
+                    stage.artifacts.mixed_audio.as_ref(),
+                    stage.artifacts.dubbed_dialogue.as_ref(),
+                    stage.artifacts.output.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    request.add_file(path, meais_core::export::ExportKind::Dubbing);
+                }
+            }
+        }
+        request.models_used = vec![
+            self.images.job.base_model_id.clone(),
+            self.images.training.base_model.model_id().into(),
+            self.voices.config.base_model_id.clone(),
+        ];
+        if let Some(session) = &self.chat.session {
+            request.models_used.push(session.metadata.model_id.clone());
+        }
+        if let Some(job) = &self.dubbing.state {
+            request.models_used.extend([
+                job.config.models.separation.clone(),
+                job.config.models.asr.clone(),
+                job.config.models.diarization.clone(),
+                job.config.models.tts.clone(),
+                job.config.models.translation.clone(),
+            ]);
+        }
+        request.settings = serde_json::json!({
+            "books": {
+                "audiobook_format": self.books.audiobook_format.extension(),
+                "manuscript_format": self.books.manuscript_format.extension(),
+                "normalize_text": self.books.normalize_text,
+                "russian_stress": self.books.apply_russian_stress,
+            },
+            "canvas": {
+                "base_model_id": self.images.job.base_model_id,
+                "width": self.images.job.width,
+                "height": self.images.job.height,
+                "output_format": self.images.job.output_format.extension(),
+            },
+            "dubbing": {
+                "source_language": self.dubbing.source_language,
+                "target_language": self.dubbing.target_language,
+                "models": self.dubbing.state.as_ref().map(|job| &job.config.models),
+            }
+        });
+        self.jobs.start_export(request)
+    }
+
     pub fn retry_job(&mut self, id: &str) -> Result<String, String> {
         let entry = self
             .jobs
@@ -437,6 +528,12 @@ impl AppState {
                 self.active_tab = StudioTab::Dubbing;
                 Ok(id.to_string())
             }
+            "export" => {
+                let request: meais_core::export::ExportProjectRequest =
+                    parse_job_parameters(&entry)?;
+                self.settings.project_export_output = request.output.to_string_lossy().into_owned();
+                self.jobs.start_export(request)
+            }
             "ffmpeg" => {
                 let parameters: crate::jobs::FfmpegJobParameters = parse_job_parameters(&entry)?;
                 let id = self.jobs.start_ffmpeg(parameters.tools)?.to_string();
@@ -477,6 +574,7 @@ impl AppState {
                     self.viewer.scan();
                 }
             }
+            AppAction::ExportProject => self.overlay = Some(Overlay::Settings),
             AppAction::ToggleModels => self.toggle_overlay(Overlay::Models),
             AppAction::ToggleJobLog => self.toggle_overlay(Overlay::JobLog),
             AppAction::ToggleSettings => self.toggle_overlay(Overlay::Settings),
@@ -616,6 +714,42 @@ mod tests {
             state.jobs.pending_downloads[0].destination,
             PathBuf::from(r"C:\MEAIS\models\model.bin")
         );
+    }
+
+    #[test]
+    fn export_retry_reuses_all_saved_paths_with_a_new_job_id() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        let mut request =
+            meais_core::export::ExportProjectRequest::new(directory.path().join("archive.zip"));
+        request.images_dir = Some(directory.path().join("images"));
+        request.add_file(
+            directory.path().join("book.epub"),
+            meais_core::export::ExportKind::Book,
+        );
+        request.models_used = vec!["canvas-model".into()];
+        state
+            .jobs
+            .history
+            .push(meais_core::job_history::JobHistoryEntry::new(
+                "old-export",
+                "export",
+                "Project archive export",
+                meais_core::job_history::JobHistoryStatus::Failed,
+                chrono::Utc::now(),
+                serde_json::to_value(&request).expect("serialize request"),
+            ));
+
+        let new_id = state.retry_job("old-export").expect("retry export");
+        assert_ne!(new_id, "old-export");
+        assert_eq!(state.jobs.export.pending, Some(request));
+        assert!(state
+            .jobs
+            .export
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running));
     }
 
     #[test]

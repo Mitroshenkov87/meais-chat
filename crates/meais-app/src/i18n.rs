@@ -123,6 +123,49 @@ fn dynamic_message(english: &str) -> Option<String> {
     {
         return Some(format!("Сборка запланирована: {minutes} мин."));
     }
+    if let Some(path) = english.strip_prefix("Project archive exported: ") {
+        return Some(format!("Архив проекта экспортирован: {path}"));
+    }
+    if let Some(error) = english.strip_prefix("Project export failed: ") {
+        return Some(format!(
+            "Не удалось экспортировать проект: {}",
+            message(Language::Russian, error)
+        ));
+    }
+    if let Some(count) = english
+        .strip_prefix("Preparing ")
+        .and_then(|rest| rest.strip_suffix(" output file(s)"))
+    {
+        return Some(format!("Подготовка файлов результатов: {count}"));
+    }
+    if let Some(name) = english.strip_prefix("Unsafe archive member name `") {
+        if let Some((name, _)) = name.split_once('`') {
+            return Some(format!(
+                "Небезопасное имя файла в архиве `{name}`; используйте относительный путь, совместимый с Windows, без `..`"
+            ));
+        }
+    }
+    if let Some(name) = english.strip_prefix("Duplicate archive member name `") {
+        if let Some((name, _)) = name.split_once('`') {
+            return Some(format!(
+                "Имя файла в архиве `{name}` повторяется для разных результатов"
+            ));
+        }
+    }
+    if let Some(error) = english.strip_prefix("Invalid project export output path: ") {
+        return Some(format!("Некорректный путь архива проекта: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("I/O error while ") {
+        return Some(format!("Ошибка ввода-вывода: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("ZIP archive error: ") {
+        return Some(format!("Ошибка ZIP-архива: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Unable to serialize project export metadata: ") {
+        return Some(format!(
+            "Не удалось сериализовать метаданные экспорта проекта: {error}"
+        ));
+    }
     if let Some(path) = english.strip_prefix("Exported ") {
         return Some(format!("Экспортировано: {path}"));
     }
@@ -1056,6 +1099,20 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("The ffmpeg installer disconnected", "Процесс установки ffmpeg отключился"),
     ("This file already has a running download", "Загрузка этого файла уже выполняется"),
     ("Download requires explicit confirmation", "Для загрузки требуется явное подтверждение"),
+    ("Export project archive", "Экспортировать архив проекта"),
+    ("Project archive", "Архив проекта"),
+    ("Bundle finished books, generated images, dubbed media, and metadata into one ZIP archive.", "Объединить готовые книги, созданные изображения, дублированные медиа и метаданные в один ZIP-архив."),
+    ("Archive output path", "Путь к архиву результатов"),
+    ("Project archive export", "Экспорт архива проекта"),
+    ("Collecting finished outputs", "Сбор готовых результатов"),
+    ("Project export queued", "Экспорт проекта поставлен в очередь"),
+    ("Project export is already running", "Экспорт проекта уже выполняется"),
+    ("Choose a project archive output path", "Укажите путь для архива проекта"),
+    ("Project archive saved", "Архив проекта сохранён"),
+    ("Project export cancelled", "Экспорт проекта отменён"),
+    ("The project export worker disconnected", "Процесс экспорта проекта отключился"),
+    ("Nothing is available to export. Add finished book, image, or dubbing outputs and try again.", "Нет доступных результатов для экспорта. Добавьте готовые книги, изображения или файлы дубляжа и повторите."),
+    ("The project export was cancelled", "Экспорт проекта был отменён"),
 ];
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ meais gui action validate-forge
 meais gui action start-training
 meais gui action cancel-job <id>
 meais gui action retry-job <id>
+meais gui action export-project [path]
 meais gui action save-session
 meais gui action restore-session
 meais gui action discard-restore
@@ -116,6 +117,22 @@ meais gui open jobs
 `list`, `status`, and `cancel` use the running GUI's job state. JSON records include `id`, `kind`, `status`, `fraction`, `step`, `elapsed_seconds`, and `eta_seconds`.
 
 The Job log stores the last 500 terminal jobs in `<data>/jobs/history.json`, with a previous-copy backup, atomic writes, parameters, output paths, timestamps, and failure hints. It remains available after restart. `jobs history` reads this file directly and works without the GUI; `--clear` clears both the file and the running GUI's in-memory history when present. `jobs retry` uses the saved parameters through the original start and validation path, launching the GUI when necessary. The GUI Job log provides the same history and Retry actions.
+
+## Project archive export
+
+```bash
+meais export project --output ./meais-project.zip [--json]
+meais export project --output ./meais-project.zip \
+  --books-dir ./books --images-dir ./canvas-output --dubbing-dir ./dubbing-output
+meais export project --output ./meais-project.zip --model z-image-turbo --language ru
+meais gui action export-project [path]
+```
+
+By default, the CLI scans `<data>/outputs/books`, `<data>/outputs/images`, and `<data>/outputs/dubbing`. The directory options replace those defaults individually. Repeat `--model <id>` to record models used for the outputs; `--language` overrides the locale-derived metadata language. The GUI uses the same default directories plus the current manuscript and audiobook paths, Canvas gallery, and finished dubbing outputs. Choose the destination in Theme & Settings or with `gui action export-project`; the command palette opens the same export controls.
+
+The ZIP contains `books/`, `images/`, and `dubbing/` members that exist, plus `metadata.json` with the MEAIS version, timestamp, file kinds and byte sizes, absent sections, known models, settings, and language. Any subset can be exported; an empty export fails without creating an archive. Members are restricted to recognized finished-output formats and portable relative paths. The archive is synced to a temporary file next to the destination before atomic replacement.
+
+GUI exports show progress and notifications in Theme & Settings. Both CLI and GUI runs persist an `export` entry in the Job log, including all source parameters for Retry. `meais jobs retry <id>` therefore works for export history as well.
 
 ## Model VRAM fit
 

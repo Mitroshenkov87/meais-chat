@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use meais_core::export::{export_project_with_progress, ExportError, ExportProgress, ExportReport};
 use meais_core::gpu_lock::GpuLock;
 use meais_core::mdl::{DownloadJob, DownloadProgress};
 use meais_core::worker::{
@@ -29,6 +31,7 @@ pub struct JobRuntime {
     lora: Option<ActiveJob<LoraEvent>>,
     voice: Option<ActiveJob<VoiceEvent>>,
     dubbing: Option<ActiveJob<DubbingEvent>>,
+    export: Option<ActiveJob<ExportEvent>>,
     ffmpeg: Option<ActiveJob<FfmpegEvent>>,
     downloads: BTreeMap<Uuid, ActiveJob<DownloadEvent>>,
 }
@@ -63,6 +66,11 @@ enum DubbingEvent {
     Finished(Box<Result<DubbingJobState, String>>),
 }
 
+enum ExportEvent {
+    Progress(ExportProgress),
+    Finished(Result<ExportReport, String>),
+}
+
 enum DownloadEvent {
     Progress(DownloadProgress),
     Finished(Box<DownloadFinished>),
@@ -83,12 +91,14 @@ impl JobRuntime {
         self.start_lora(state, runtime);
         self.start_voice(state, runtime);
         self.start_dubbing(state, runtime);
+        self.start_export(state);
         self.start_ffmpeg(state, runtime);
         self.start_downloads(state, runtime);
         self.poll_canvas(state);
         self.poll_lora(state);
         self.poll_voice(state);
         self.poll_dubbing(state);
+        self.poll_export(state);
         self.poll_ffmpeg(state);
         self.poll_downloads(state, runtime);
     }
@@ -98,6 +108,7 @@ impl JobRuntime {
             || self.lora.is_some()
             || self.voice.is_some()
             || self.dubbing.is_some()
+            || self.export.is_some()
             || self.ffmpeg.is_some()
             || !self.downloads.is_empty()
     }
@@ -676,6 +687,118 @@ impl JobRuntime {
         }
     }
 
+    fn start_export(&mut self, state: &mut AppState) {
+        if self.export.is_some() {
+            return;
+        }
+        let Some(request) = state.jobs.export.pending.take() else {
+            return;
+        };
+        let parameters = serde_json::to_value(&request).unwrap_or(Value::Null);
+        let cancellation = state.jobs.export.cancellation.clone();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let result = export_project_with_progress(&request, |event| {
+                if cancellation.load(Ordering::Relaxed) {
+                    return Err(ExportError::Cancelled);
+                }
+                let _ = sender.send(ExportEvent::Progress(event));
+                Ok(())
+            })
+            .map_err(|error| error.to_string());
+            let _ = sender.send(ExportEvent::Finished(result));
+        });
+        self.export = Some(ActiveJob {
+            receiver,
+            parameters,
+        });
+    }
+
+    fn poll_export(&mut self, state: &mut AppState) {
+        let mut disconnected = false;
+        let mut finished = false;
+        let mut history_outputs = Vec::new();
+        let mut history_error = None;
+        let parameters = self
+            .export
+            .as_ref()
+            .map(|active| active.parameters.clone())
+            .unwrap_or(Value::Null);
+        if let Some(active) = &mut self.export {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(ExportEvent::Progress(event)) => {
+                        if let Some(progress) = &mut state.jobs.export.progress {
+                            if event.total > 0 {
+                                progress.set_fraction(event.completed as f32 / event.total as f32);
+                            }
+                            progress.set_step(match event.member {
+                                Some(member) => format!("Added {member}"),
+                                None => format!("Preparing {} output file(s)", event.total),
+                            });
+                        }
+                    }
+                    Ok(ExportEvent::Finished(result)) => {
+                        finished = true;
+                        match result {
+                            Ok(report) => {
+                                history_outputs = vec![report.output.clone()];
+                                if let Some(progress) = &mut state.jobs.export.progress {
+                                    progress.set_step("Project archive saved");
+                                    progress.complete(Instant::now());
+                                }
+                                state.success_toast(format!(
+                                    "Project archive exported: {}",
+                                    report.output.display()
+                                ));
+                            }
+                            Err(error) => {
+                                if let Some(progress) = &mut state.jobs.export.progress {
+                                    if error.to_ascii_lowercase().contains("cancel") {
+                                        progress.cancel(Instant::now());
+                                    } else {
+                                        history_error = Some(error.clone());
+                                        progress.fail(error.clone(), Instant::now());
+                                    }
+                                }
+                                if error.to_ascii_lowercase().contains("cancel") {
+                                    state.toast("Project export cancelled");
+                                } else {
+                                    state.error_toast(format!("Project export failed: {error}"));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected && !finished {
+            history_error = Some("The project export worker disconnected".into());
+            if let Some(progress) = &mut state.jobs.export.progress {
+                progress.fail("The project export worker disconnected", Instant::now());
+            }
+            state.error_toast("Project export failed: The project export worker disconnected");
+        }
+        if finished || disconnected {
+            record_history(
+                state,
+                "export",
+                state.jobs.export.progress.clone(),
+                parameters,
+                history_outputs,
+                history_error,
+            );
+            self.export = None;
+            state.jobs.export.pending = None;
+        }
+    }
+
     fn start_ffmpeg(&mut self, state: &mut AppState, runtime: &Runtime) {
         if self.ffmpeg.is_some() {
             return;
@@ -1100,5 +1223,44 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meais_core::export::{ExportKind, ExportProjectRequest};
+
+    #[test]
+    fn export_runtime_writes_an_archive_and_persistent_history() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path().join("data"));
+        let mut state = AppState::new(paths);
+        let image = directory.path().join("image.png");
+        std::fs::write(&image, b"image").unwrap();
+        let output = directory.path().join("project.zip");
+        let mut request = ExportProjectRequest::new(&output);
+        request.add_file(image, ExportKind::Image);
+        let id = state.jobs.start_export(request).expect("queue export");
+        let runtime = Runtime::new().expect("runtime");
+        let mut jobs = JobRuntime::default();
+
+        for _ in 0..1_000 {
+            jobs.poll(&mut state, &runtime);
+            if !jobs.is_active() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        assert!(output.is_file());
+        let entry = state.jobs.history_entry(&id).expect("export history");
+        assert_eq!(entry.kind, "export");
+        assert_eq!(
+            entry.status,
+            meais_core::job_history::JobHistoryStatus::Completed
+        );
+        assert_eq!(entry.output_paths, vec![output]);
+        assert_eq!(entry.parameters["files"][0]["kind"], "image");
     }
 }
