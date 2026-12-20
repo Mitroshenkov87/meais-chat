@@ -84,14 +84,15 @@ impl MeaisApp {
         }
     }
 
-    fn navigation(&mut self, ctx: &egui::Context) {
+    fn navigation(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let collapsed = self.state.sidebar_collapsed;
         let width = if collapsed { SIDEBAR_COLLAPSED_WIDTH } else { SIDEBAR_WIDTH };
-        egui::SidePanel::left("graphite-navigation")
+        egui::Panel::left("graphite-navigation")
             .resizable(false)
-            .exact_width(width)
-            .frame(egui::Frame::none().fill(CANVAS).inner_margin(SPACE_3))
-            .show(ctx, |ui| {
+            .exact_size(width)
+            .frame(egui::Frame::new().fill(CANVAS).inner_margin(SPACE_3))
+            .show(ui, |ui| {
                 if collapsed {
                     ui.vertical_centered(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
@@ -124,7 +125,7 @@ impl MeaisApp {
                     ui.add_space(SPACE_2);
                 }
                 let footer_height = if collapsed { 128.0 } else { 176.0 };
-                let footer_space = ctx.screen_rect().bottom() - SPACE_3 - ui.cursor().top() - footer_height;
+                let footer_space = ctx.content_rect().bottom() - SPACE_3 - ui.cursor().top() - footer_height;
                 ui.add_space(footer_space.max(0.0));
                 if navigation_item(ui, OrbIcon::Models, "Model Manager", "Model Manager · Ctrl+M", self.state.overlay == Some(Overlay::Models), collapsed) {
                     self.state.overlay = match self.state.overlay {
@@ -161,13 +162,14 @@ impl MeaisApp {
             });
     }
 
-    fn right_panel(&mut self, ctx: &egui::Context) {
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if self.state.right_panel.collapsed {
-            egui::SidePanel::right("graphite-setup-guide")
+            egui::Panel::right("graphite-setup-guide")
                 .resizable(false)
-                .exact_width(RIGHT_PANEL_COLLAPSED_WIDTH)
-                .frame(egui::Frame::none().fill(PANEL).inner_margin(SPACE_2))
-                .show(ctx, |ui| {
+                .exact_size(RIGHT_PANEL_COLLAPSED_WIDTH)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(SPACE_2))
+                .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         if icon_button(ui, OrbIcon::Expand, "Open setup guide", false).clicked() {
                             self.state.right_panel.collapsed = false;
@@ -181,14 +183,14 @@ impl MeaisApp {
             return;
         }
         let max_width = RIGHT_PANEL_MAX_WIDTH
-            .min((ctx.screen_rect().width() - 360.0).max(RIGHT_PANEL_MIN_WIDTH));
-        egui::SidePanel::right("graphite-setup-guide")
+            .min((ctx.content_rect().width() - 360.0).max(RIGHT_PANEL_MIN_WIDTH));
+        egui::Panel::right("graphite-setup-guide")
             .resizable(true)
-            .default_width(RIGHT_PANEL_WIDTH)
-            .min_width(RIGHT_PANEL_MIN_WIDTH)
-            .max_width(max_width)
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(SPACE_3))
-            .show(ctx, |ui| {
+            .default_size(RIGHT_PANEL_WIDTH)
+            .min_size(RIGHT_PANEL_MIN_WIDTH)
+            .max_size(max_width)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(SPACE_3))
+            .show(ui, |ui| {
                 views::right_panel::show(
                     ui,
                     &mut self.state.right_panel,
@@ -206,11 +208,11 @@ impl MeaisApp {
         }
     }
 
-    fn context_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("graphite-context")
-            .exact_height(56.0)
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(SPACE_4, SPACE_2)))
-            .show(ctx, |ui| {
+    fn context_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("graphite-context")
+            .exact_size(56.0)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_2 as i8)))
+            .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     let (title_rect, _) = ui.allocate_exact_size(Vec2::new(320.0, 40.0), egui::Sense::hover());
                     ui.painter().text(
@@ -253,10 +255,10 @@ impl MeaisApp {
             });
     }
 
-    fn central(&mut self, ctx: &egui::Context) {
+    fn central(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(CANVAS).inner_margin(SPACE_4))
-            .show(ctx, |ui| match self.state.active_tab {
+            .frame(egui::Frame::new().fill(CANVAS).inner_margin(SPACE_4))
+            .show(ui, |ui| match self.state.active_tab {
                 StudioTab::Chat => {
                     let commands = views::chat::show(ui, &mut self.state.chat, &self.state.chat_store);
                     for command in commands {
@@ -307,7 +309,7 @@ impl MeaisApp {
             Overlay::Models => "Model Manager · MDL",
             Overlay::Settings => "Theme & Settings",
         };
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let max_size = (screen.size() - Vec2::splat(64.0)).max(Vec2::new(320.0, 240.0));
         let default_size = (screen.size() * 0.8).min(max_size);
         let min_size = Vec2::new(700.0, 480.0).min(max_size);
@@ -467,8 +469,9 @@ impl MeaisApp {
 }
 
 impl eframe::App for MeaisApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_shortcuts(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_shortcuts(&ctx);
         self.state.poll_cross_tab();
         self.process_chat();
         self.process_model_verification();
@@ -477,11 +480,11 @@ impl eframe::App for MeaisApp {
             self.state.gpu_lock = crate::state::GpuLockSnapshot::read(&self.state.paths);
             self.last_status_refresh = Instant::now();
         }
-        self.navigation(ctx);
-        self.right_panel(ctx);
-        self.context_bar(ctx);
-        self.central(ctx);
-        self.overlays(ctx);
+        self.navigation(ui);
+        self.right_panel(ui);
+        self.context_bar(ui);
+        self.central(ui);
+        self.overlays(&ctx);
         ctx.request_repaint_after(if self.active_chat.is_some() {
             Duration::from_millis(80)
         } else {
@@ -507,10 +510,10 @@ fn navigation_item(
         Vec2::new(ui.available_width(), SIDEBAR_ROW_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(if active { ELEVATED } else { CANVAS })
-                .rounding(egui::Rounding::same(crate::theme::RADIUS))
-                .inner_margin(egui::Margin::symmetric(SPACE_1, 0.0))
+                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS as u8))
+                .inner_margin(egui::Margin::symmetric(SPACE_1 as i8, 0))
                 .show(ui, |ui| {
                     let mut clicked = icon_button(ui, icon, tooltip, active).clicked();
                     clicked |= ui

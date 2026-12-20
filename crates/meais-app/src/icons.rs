@@ -1,7 +1,7 @@
 use std::f32::consts::{PI, TAU};
 
 use egui::{
-    Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2,
+    Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::theme::{
@@ -76,7 +76,7 @@ pub fn paint_icon_tinted(
         }
         OrbIcon::Chat => {
             let body = Rect::from_center_size(point(0.0, -0.08), Vec2::splat(radius * 1.65));
-            painter.rect_stroke(body, RADIUS / 2.0, stroke);
+            painter.rect_stroke(body, RADIUS / 2.0, stroke, StrokeKind::Middle);
             painter.line(vec![point(-0.7, 0.68), point(-0.55, 1.0), point(0.05, 0.68)], stroke);
             for offset in [-0.42, 0.0, 0.42] {
                 painter.circle_filled(point(offset, -0.08), radius * 0.09, accent);
@@ -85,8 +85,8 @@ pub fn paint_icon_tinted(
         OrbIcon::Books => {
             let left = Rect::from_min_max(point(-1.0, -0.8), point(-0.08, 0.72));
             let right = Rect::from_min_max(point(0.08, -0.8), point(1.0, 0.72));
-            painter.rect_stroke(left, 2.0, stroke);
-            painter.rect_stroke(right, 2.0, accent_stroke);
+            painter.rect_stroke(left, 2.0, stroke, StrokeKind::Middle);
+            painter.rect_stroke(right, 2.0, accent_stroke, StrokeKind::Middle);
             painter.line_segment([point(0.0, -0.7), point(0.0, 0.72)], stroke);
             for side in [-1.0, 1.0] {
                 painter.line_segment([point(side * 0.24, -0.42), point(side * 0.78, -0.42)], stroke);
@@ -94,7 +94,7 @@ pub fn paint_icon_tinted(
         }
         OrbIcon::Images => {
             let frame = Rect::from_center_size(center, Vec2::splat(radius * 1.8));
-            painter.rect_stroke(frame, RADIUS / 2.0, stroke);
+            painter.rect_stroke(frame, RADIUS / 2.0, stroke, StrokeKind::Middle);
             painter.circle_stroke(point(0.35, -0.34), radius * 0.18, accent_stroke);
             painter.line(vec![point(-0.75, 0.72), point(-0.25, 0.02), point(0.08, 0.28), point(0.42, -0.02), point(0.78, 0.74)], accent_stroke);
         }
@@ -107,7 +107,7 @@ pub fn paint_icon_tinted(
         }
         OrbIcon::Dubbing => {
             let capsule = Rect::from_center_size(point(0.0, -0.18), Vec2::new(radius * 0.78, radius * 1.25));
-            painter.rect_stroke(capsule, radius * 0.38, stroke);
+            painter.rect_stroke(capsule, radius * 0.38, stroke, StrokeKind::Middle);
             painter.line_segment([point(0.0, 0.45), point(0.0, 0.92)], accent_stroke);
             painter.line_segment([point(-0.4, 0.92), point(0.4, 0.92)], accent_stroke);
             for side in [-1.0, 1.0] {
@@ -132,7 +132,7 @@ pub fn paint_icon_tinted(
         }
         OrbIcon::PanelRight => {
             let frame = Rect::from_center_size(center, Vec2::new(radius * 1.75, radius * 1.65));
-            painter.rect_stroke(frame, RADIUS / 2.0, stroke);
+            painter.rect_stroke(frame, RADIUS / 2.0, stroke, StrokeKind::Middle);
             painter.line_segment([point(0.30, -0.80), point(0.30, 0.80)], accent_stroke);
             painter.line_segment([point(0.48, -0.35), point(0.72, -0.35)], accent_stroke);
             painter.line_segment([point(0.48, 0.0), point(0.72, 0.0)], accent_stroke);
@@ -149,7 +149,7 @@ pub fn paint_icon_tinted(
         OrbIcon::GpuLock => {
             painter.circle_stroke(point(0.0, -0.28), radius * 0.51, stroke);
             let body = Rect::from_center_size(point(0.0, 0.27), Vec2::new(radius * 1.55, radius * 1.10));
-            painter.rect(body, RADIUS / 2.0, HONEY.gamma_multiply(0.12), accent_stroke);
+            painter.rect(body, RADIUS / 2.0, HONEY.gamma_multiply(0.12), accent_stroke, StrokeKind::Middle);
             painter.circle_filled(point(0.0, 0.20), radius * 0.12, accent);
             painter.line_segment([point(0.0, 0.30), point(0.0, 0.53)], accent_stroke);
         }
@@ -175,7 +175,7 @@ pub fn paint_icon_tinted(
             painter.circle_filled(point(-0.50, 0.0), radius * 0.10, accent);
         }
         OrbIcon::Stop => {
-            painter.rect_stroke(Rect::from_center_size(center, Vec2::splat(radius * 1.55)), RADIUS / 2.0, stroke);
+            painter.rect_stroke(Rect::from_center_size(center, Vec2::splat(radius * 1.55)), RADIUS / 2.0, stroke, StrokeKind::Middle);
             painter.circle_filled(center, radius * 0.16, accent);
         }
         OrbIcon::Send => {
@@ -183,7 +183,7 @@ pub fn paint_icon_tinted(
             painter.line_segment([point(-0.5, 0.0), point(0.9, 0.0)], accent_stroke);
         }
         OrbIcon::Save => {
-            painter.rect_stroke(Rect::from_center_size(center, Vec2::splat(radius * 1.8)), RADIUS / 2.0, stroke);
+            painter.rect_stroke(Rect::from_center_size(center, Vec2::splat(radius * 1.8)), RADIUS / 2.0, stroke, StrokeKind::Middle);
             painter.line(vec![point(-0.45, -0.82), point(-0.45, 0.05), point(0.45, 0.05), point(0.45, -0.82)], accent_stroke);
             painter.line_segment([point(-0.45, 0.48), point(0.45, 0.48)], accent_stroke);
         }
@@ -235,7 +235,7 @@ pub fn paint_icon_tinted(
             painter.line_segment([point(-0.55, 0.08), point(-0.22, 0.34)], accent_stroke);
         }
         OrbIcon::Delete => {
-            painter.rect_stroke(Rect::from_min_max(point(-0.60, -0.35), point(0.60, 0.85)), RADIUS / 2.0, stroke);
+            painter.rect_stroke(Rect::from_min_max(point(-0.60, -0.35), point(0.60, 0.85)), RADIUS / 2.0, stroke, StrokeKind::Middle);
             painter.line_segment([point(-0.85, -0.62), point(0.85, -0.62)], accent_stroke);
             painter.line_segment([point(-0.30, -0.88), point(0.30, -0.88)], accent_stroke);
             painter.line_segment([point(0.0, -0.15), point(0.0, 0.55)], accent_stroke);
@@ -256,7 +256,7 @@ pub fn icon_button(ui: &mut Ui, icon: OrbIcon, tooltip: &str, active: bool) -> R
         let hovered = response.hovered();
         let fill = if active || hovered { ELEVATED } else { CANVAS };
         let stroke = Stroke::new(1.0_f32, if active || hovered { HONEY } else { BORDER });
-        ui.painter().rect(rect, RADIUS, fill, stroke);
+        ui.painter().rect(rect, RADIUS, fill, stroke, StrokeKind::Middle);
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(24.0));
         paint_icon(ui.painter(), icon_rect, icon, active || hovered);
     }
@@ -284,7 +284,7 @@ fn styled_icon_text_button(ui: &mut Ui, icon: OrbIcon, label: &str, primary: boo
         } else {
             (ELEVATED, if hovered { HONEY } else { BORDER })
         };
-        ui.painter().rect(rect, RADIUS, fill, Stroke::new(1.0_f32, stroke));
+        ui.painter().rect(rect, RADIUS, fill, Stroke::new(1.0_f32, stroke), StrokeKind::Middle);
         let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + SPACE_3 + 10.0, rect.center().y), Vec2::splat(20.0));
         let icon_color = if primary { CANVAS } else if hovered { HONEY_HOVER } else { TEXT_PRIMARY };
         paint_icon_tinted(ui.painter(), icon_rect, icon, icon_color, icon_color);

@@ -1,5 +1,5 @@
 use egui::{
-    Button, Color32, Context, FontId, Frame, Margin, Response, RichText, Rounding, Stroke, Ui,
+    Button, Color32, Context, CornerRadius, FontId, Frame, Margin, Response, RichText, Stroke, Ui,
     Visuals,
 };
 use meais_core::theme::{ColorRgba, SpacingScale, ThemeMode, ThemeTokens, TypographyScale};
@@ -49,44 +49,44 @@ fn graphite_style() -> egui::Style {
     visuals.window_fill = PANEL;
     visuals.extreme_bg_color = CANVAS;
     visuals.faint_bg_color = ELEVATED;
-    visuals.code_bg_color = CANVAS;
+    visuals.code.bg_color = CANVAS;
     visuals.hyperlink_color = HONEY;
     visuals.warn_fg_color = WARNING;
     visuals.error_fg_color = ERROR;
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(201, 138, 18, 112);
     visuals.selection.stroke = Stroke::new(1.0_f32, HONEY);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.window_rounding = Rounding::same(RADIUS);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS as u8);
 
     visuals.widgets.noninteractive.bg_fill = PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = PANEL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.rounding = Rounding::same(RADIUS);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS as u8);
 
     visuals.widgets.inactive.bg_fill = ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = ELEVATED;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.rounding = Rounding::same(RADIUS);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS as u8);
 
     visuals.widgets.hovered.bg_fill = ELEVATED;
     visuals.widgets.hovered.weak_bg_fill = ELEVATED;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, HONEY);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, HONEY_HOVER);
-    visuals.widgets.hovered.rounding = Rounding::same(RADIUS);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS as u8);
 
     visuals.widgets.active.bg_fill = DEEP_HONEY;
     visuals.widgets.active.weak_bg_fill = DEEP_HONEY;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, HONEY_HOVER);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, CANVAS);
-    visuals.widgets.active.rounding = Rounding::same(RADIUS);
+    visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS as u8);
 
     visuals.widgets.open.bg_fill = ELEVATED;
     visuals.widgets.open.weak_bg_fill = ELEVATED;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, HONEY);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.open.rounding = Rounding::same(RADIUS);
+    visuals.widgets.open.corner_radius = CornerRadius::same(RADIUS as u8);
 
     let mut style = egui::Style {
         visuals,
@@ -98,8 +98,8 @@ fn graphite_style() -> egui::Style {
     style.spacing.indent = SPACE_4;
     style.spacing.scroll.bar_width = SPACE_2;
     style.spacing.scroll.handle_min_length = SPACE_8;
-    style.spacing.menu_margin = Margin::same(SPACE_2);
-    style.spacing.window_margin = Margin::same(SPACE_4);
+    style.spacing.menu_margin = Margin::same(SPACE_2 as i8);
+    style.spacing.window_margin = Margin::same(SPACE_4 as i8);
     style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
     style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
     style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
@@ -138,11 +138,11 @@ fn rgba(color: Color32) -> ColorRgba {
 }
 
 pub fn card_frame() -> Frame {
-    Frame::none()
+    Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .rounding(Rounding::same(RADIUS))
-        .inner_margin(Margin::same(SPACE_4))
+        .corner_radius(CornerRadius::same(RADIUS as u8))
+        .inner_margin(Margin::same(SPACE_4 as i8))
 }
 
 pub fn show_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
@@ -153,10 +153,10 @@ pub fn show_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 }
 
 pub fn nested_panel_frame() -> Frame {
-    Frame::none()
+    Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .inner_margin(Margin::same(SPACE_3))
+        .inner_margin(Margin::same(SPACE_3 as i8))
 }
 
 pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
@@ -187,11 +187,11 @@ pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
 }
 
 pub fn pill(ui: &mut Ui, text: impl Into<String>) -> Response {
-    Frame::none()
+    Frame::new()
         .fill(DEEP_HONEY.gamma_multiply(0.20))
         .stroke(Stroke::new(1.0_f32, DEEP_HONEY))
-        .rounding(Rounding::same(RADIUS))
-        .inner_margin(Margin::symmetric(SPACE_2, SPACE_1))
+        .corner_radius(CornerRadius::same(RADIUS as u8))
+        .inner_margin(Margin::symmetric(SPACE_2 as i8, SPACE_1 as i8))
         .show(ui, |ui| ui.label(RichText::new(text.into()).size(11.0).strong().color(HONEY_HOVER)))
         .inner
 }

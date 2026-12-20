@@ -14,13 +14,13 @@ use crate::theme::{
 pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> Vec<CrossTabCommand> {
     let mut action = None;
     let mut commands = Vec::new();
-    egui::SidePanel::left("chat-conversations")
+    egui::Panel::left("chat-conversations")
         .resizable(true)
-        .default_width(260.0)
-        .min_width(200.0)
-        .max_width(400.0)
+        .default_size(260.0)
+        .min_size(200.0)
+        .max_size(400.0)
         .frame(nested_panel_frame())
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             section_header(ui, "Conversations", Some("Local sessions and branches"));
             crate::views::text_edit_row(ui, &mut state.new_title, "New conversation", |ui| {
                 if icon_button(ui, OrbIcon::Add, "Create conversation", false).clicked() {
@@ -41,7 +41,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> 
             });
         });
 
-    egui::CentralPanel::default().frame(nested_panel_frame().fill(CANVAS)).show_inside(ui, |ui| {
+    egui::CentralPanel::default().frame(nested_panel_frame().fill(CANVAS)).show(ui, |ui| {
         ui.horizontal(|ui| {
             section_header(ui, "MEAIS Chat", Some(DEFAULT_MODEL_ID));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -226,7 +226,7 @@ fn render_content(ui: &mut egui::Ui, content: &str) {
         if let Some(end) = after.find("```") {
             let block = &after[..end];
             let code = block.split_once('\n').map(|(_, code)| code).unwrap_or(block);
-            egui::Frame::none().fill(CANVAS).inner_margin(SPACE_3).show(ui, |ui| {
+            egui::Frame::new().fill(CANVAS).inner_margin(SPACE_3).show(ui, |ui| {
                 ui.add(TextEdit::multiline(&mut code.to_owned()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false));
             });
             rest = &after[end + 3..];

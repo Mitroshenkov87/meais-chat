@@ -175,7 +175,7 @@ fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<
         let preview_height = (ui.available_height() - 64.0).max(240.0);
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(200.0), preview_height), egui::Sense::drag());
         ui.painter().rect_filled(rect, 8.0, crate::theme::CANVAS);
-        ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, crate::theme::BORDER));
+        ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, crate::theme::BORDER), egui::StrokeKind::Middle);
         if state.viewport.checkerboard.enabled {
             let cell = state.viewport.checkerboard.cell_size.max(4) as f32;
             let mut row = 0;

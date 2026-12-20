@@ -320,9 +320,9 @@ fn model_sources(
         }
         for model in &state.hf_results {
             ui.add_space(SPACE_1);
-            Frame::none()
+            Frame::new()
                 .fill(ELEVATED)
-                .rounding(RADIUS_SMALL)
+                .corner_radius(RADIUS_SMALL)
                 .inner_margin(SPACE_2)
                 .show(ui, |ui| {
                     ui.add(
@@ -349,10 +349,10 @@ fn suite_model_row(
     vram_gib: f64,
     installed: &[InstalledModel],
 ) {
-    Frame::none()
+    Frame::new()
         .fill(ELEVATED)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .rounding(RADIUS_SMALL)
+        .corner_radius(RADIUS_SMALL)
         .inner_margin(SPACE_2)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -409,11 +409,11 @@ fn fit_badge(ui: &mut egui::Ui, fit: ModelFit) {
         ModelFit::Tight => WARNING,
         ModelFit::TooLarge => ERROR,
     };
-    Frame::none()
+    Frame::new()
         .fill(color.gamma_multiply(0.12))
         .stroke(Stroke::new(1.0_f32, color))
-        .rounding(RADIUS_SMALL)
-        .inner_margin(egui::Margin::symmetric(SPACE_1, 2.0))
+        .corner_radius(RADIUS_SMALL)
+        .inner_margin(egui::Margin::symmetric(SPACE_1 as i8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(fit.label()).small().color(color));
         });
