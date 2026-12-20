@@ -1,14 +1,18 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use meais_books::audiobook::voice_training::{voice_id, VoiceTrainingConfig};
 use meais_chat_engine::CancellationToken as DubbingCancellationToken;
+use meais_core::job_history::{
+    JobHistoryEntry, JobHistoryStatus, JobHistoryStore, JOB_HISTORY_LIMIT,
+};
 use meais_core::mdl::{DownloadJob, DownloadQueue};
 use meais_images::canvas::CanvasJobSpec;
 use meais_images::forge::TrainingJob;
 use meais_images::CancellationToken as ImagesCancellationToken;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ui::{JobProgress, TrainingTelemetry};
@@ -58,7 +62,7 @@ pub struct DownloadViewState {
     pub(crate) cancel_sent: bool,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadFormState {
     pub model_id: String,
     pub url: String,
@@ -94,6 +98,38 @@ impl JobSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceJobParameters {
+    pub config: VoiceTrainingConfig,
+    pub output_root: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DubbingJobParameters {
+    pub checkpoint_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadJobParameters {
+    pub model_id: String,
+    pub url: String,
+    pub destination: PathBuf,
+    pub sha256: String,
+    pub expected_size: Option<u64>,
+}
+
+impl From<&DownloadJob> for DownloadJobParameters {
+    fn from(job: &DownloadJob) -> Self {
+        Self {
+            model_id: job.model_id.clone(),
+            url: job.url.clone(),
+            destination: job.destination.clone(),
+            sha256: job.sha256.clone(),
+            expected_size: job.expected_size,
+        }
+    }
+}
+
 pub struct JobsState {
     pub canvas: CanvasJobState,
     pub lora: LoraJobState,
@@ -101,6 +137,9 @@ pub struct JobsState {
     pub dubbing: DubbingRuntimeState,
     pub downloads: BTreeMap<Uuid, DownloadViewState>,
     pub download_form: DownloadFormState,
+    pub history: Vec<JobHistoryEntry>,
+    pub history_error: Option<String>,
+    history_store: Option<JobHistoryStore>,
     pub(crate) download_queue: DownloadQueue,
     pub(crate) pending_downloads: Vec<DownloadJob>,
 }
@@ -114,6 +153,9 @@ impl Default for JobsState {
             dubbing: DubbingRuntimeState::default(),
             downloads: BTreeMap::new(),
             download_form: DownloadFormState::default(),
+            history: Vec::new(),
+            history_error: None,
+            history_store: None,
             download_queue: DownloadQueue::new(),
             pending_downloads: Vec::new(),
         }
@@ -121,6 +163,85 @@ impl Default for JobsState {
 }
 
 impl JobsState {
+    pub fn new(paths: &meais_core::MeaisPaths) -> Self {
+        let store = JobHistoryStore::new(paths);
+        let (history, history_error) = match store.load() {
+            Ok(history) => (history.entries, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        Self {
+            history,
+            history_error,
+            history_store: Some(store),
+            ..Self::default()
+        }
+    }
+
+    pub fn record_terminal(
+        &mut self,
+        kind: &str,
+        progress: &JobProgress,
+        parameters: serde_json::Value,
+        output_paths: Vec<PathBuf>,
+        error: Option<&str>,
+    ) -> io::Result<()> {
+        let status = match progress.status {
+            crate::ui::JobStatus::Completed => JobHistoryStatus::Completed,
+            crate::ui::JobStatus::Failed => JobHistoryStatus::Failed,
+            crate::ui::JobStatus::Cancelled => JobHistoryStatus::Cancelled,
+            crate::ui::JobStatus::Queued | crate::ui::JobStatus::Running => return Ok(()),
+        };
+        let mut entry = JobHistoryEntry::new(
+            &progress.id,
+            kind,
+            &progress.title,
+            status,
+            progress.started_wall_at(),
+            parameters,
+        );
+        entry.output_paths = output_paths;
+        if status == JobHistoryStatus::Failed {
+            entry = entry.with_error(error.unwrap_or(&progress.step));
+        }
+        if let Some(store) = &self.history_store {
+            match store.record(entry) {
+                Ok(history) => {
+                    self.history = history.entries;
+                    self.history_error = None;
+                }
+                Err(error) => {
+                    self.history_error = Some(error.to_string());
+                    return Err(error);
+                }
+            }
+        } else {
+            if let Some(existing) = self
+                .history
+                .iter_mut()
+                .find(|existing| existing.id == entry.id)
+            {
+                *existing = entry;
+            } else {
+                self.history.insert(0, entry);
+            }
+            self.history.truncate(JOB_HISTORY_LIMIT);
+        }
+        Ok(())
+    }
+
+    pub fn clear_history(&mut self) -> io::Result<()> {
+        if let Some(store) = &self.history_store {
+            store.clear()?;
+        }
+        self.history.clear();
+        self.history_error = None;
+        Ok(())
+    }
+
+    pub fn history_entry(&self, id: &str) -> Option<&JobHistoryEntry> {
+        self.history.iter().find(|entry| entry.id == id)
+    }
+
     pub fn start_canvas(&mut self, job: CanvasJobSpec) {
         if self
             .canvas
@@ -423,6 +544,50 @@ mod tests {
         jobs.cancel_download(id);
         assert!(jobs.downloads[&id].cancel_requested);
         assert!(!jobs.downloads[&id].cancel_sent);
+    }
+
+    #[test]
+    fn terminal_jobs_are_persisted_with_outputs_and_fix_hints() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut jobs = JobsState::new(&paths);
+        let mut progress =
+            JobProgress::start_with_id("job-1", "Image generation", "Working", Instant::now());
+        progress.fail("CUDA out of memory", Instant::now());
+        jobs.record_terminal(
+            "canvas",
+            &progress,
+            serde_json::json!({"prompt": "A landscape"}),
+            Vec::new(),
+            Some("CUDA out of memory"),
+        )
+        .expect("record failed job");
+
+        let reopened = JobsState::new(&paths);
+        let entry = reopened.history_entry("job-1").expect("persisted entry");
+        assert_eq!(entry.status, JobHistoryStatus::Failed);
+        assert_eq!(entry.parameters["prompt"], "A landscape");
+        assert!(entry.hint.as_deref().unwrap_or_default().contains("16 GB"));
+
+        let mut completed =
+            JobProgress::start_with_id("job-2", "Image generation", "Working", Instant::now());
+        completed.complete(Instant::now());
+        jobs.record_terminal(
+            "canvas",
+            &completed,
+            serde_json::Value::Null,
+            vec![PathBuf::from("images/output.png")],
+            None,
+        )
+        .expect("record completed job");
+        assert_eq!(
+            JobHistoryStore::new(&paths)
+                .get("job-2")
+                .expect("read job")
+                .expect("completed entry")
+                .output_paths,
+            vec![PathBuf::from("images/output.png")]
+        );
     }
 
     #[test]

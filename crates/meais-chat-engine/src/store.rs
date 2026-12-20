@@ -86,7 +86,9 @@ pub struct StoredSession {
 
 impl StoredSession {
     pub fn message(&self, message_id: &str) -> Option<&StoredMessage> {
-        self.messages.iter().find(|message| message.id == message_id)
+        self.messages
+            .iter()
+            .find(|message| message.id == message_id)
     }
 
     pub fn children(&self, parent_id: Option<&str>) -> Vec<&StoredMessage> {
@@ -212,10 +214,7 @@ impl ChatStore {
             )));
         }
         let messages = read_messages(&directory.join(MESSAGES_FILE))?;
-        let session = StoredSession {
-            metadata,
-            messages,
-        };
+        let session = StoredSession { metadata, messages };
         validate_session(&session)?;
         Ok(session)
     }
@@ -274,11 +273,7 @@ impl ChatStore {
 
     pub fn active_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
         let session = self.load_session(session_id)?;
-        Ok(session
-            .active_path()?
-            .into_iter()
-            .cloned()
-            .collect())
+        Ok(session.active_path()?.into_iter().cloned().collect())
     }
 
     pub fn rename_session(
@@ -304,8 +299,14 @@ impl ChatStore {
 
     pub fn delete_session(&self, session_id: &str) -> Result<()> {
         let directory = self.session_dir(session_id)?;
-        fs::remove_dir_all(&directory)
-            .map_err(|error| ChatEngineError::io(format!("removing {}", directory.display()), error))
+        fs::remove_dir_all(&directory).map_err(|error| {
+            ChatEngineError::io(format!("removing {}", directory.display()), error)
+        })
+    }
+
+    pub fn restore_session(&self, session: &StoredSession) -> Result<()> {
+        validate_session(session)?;
+        self.save_session(session)
     }
 
     fn save_session(&self, session: &StoredSession) -> Result<()> {
@@ -322,9 +323,9 @@ impl ChatStore {
     fn session_dir(&self, session_id: &str) -> Result<PathBuf> {
         let valid = !session_id.is_empty()
             && session_id.len() <= 128
-            && session_id
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+            && session_id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            });
         if !valid {
             return Err(ChatEngineError::Store(format!(
                 "invalid session identifier `{session_id}`"
@@ -393,12 +394,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         ChatEngineError::Store(format!("{} has no parent directory", path.display()))
     })?;
-    fs::create_dir_all(parent).map_err(|error| {
-        ChatEngineError::io(format!("creating {}", parent.display()), error)
-    })?;
-    let file_name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
-        ChatEngineError::Store(format!("{} has an invalid file name", path.display()))
-    })?;
+    fs::create_dir_all(parent)
+        .map_err(|error| ChatEngineError::io(format!("creating {}", parent.display()), error))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            ChatEngineError::Store(format!("{} has an invalid file name", path.display()))
+        })?;
     let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
 
     let result = (|| -> Result<()> {
@@ -412,10 +415,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             ChatEngineError::io(format!("syncing {}", temporary.display()), error)
         })?;
         fs::rename(&temporary, path).map_err(|error| {
-            ChatEngineError::io(
-                format!("replacing {} atomically", path.display()),
-                error,
-            )
+            ChatEngineError::io(format!("replacing {} atomically", path.display()), error)
         })?;
         Ok(())
     })();

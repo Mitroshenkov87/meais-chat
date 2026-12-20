@@ -28,6 +28,7 @@ enum Screen {
     Dubbing,
     Viewer,
     Models,
+    Jobs,
     Settings,
 }
 
@@ -41,6 +42,7 @@ impl Screen {
             Self::Dubbing => "dubbing",
             Self::Viewer => "viewer",
             Self::Models => "models",
+            Self::Jobs => "jobs",
             Self::Settings => "settings",
         }
     }
@@ -158,6 +160,14 @@ pub async fn run(args: GuiArgs, paths: &MeaisPaths, json_output: bool) -> Result
     }
 }
 
+pub fn request_if_running(paths: &MeaisPaths, command: &str, args: Value) -> Result<Option<Value>> {
+    match raw_request(paths, command, args) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if is_not_running(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn request(paths: &MeaisPaths, command: &str, args: Value) -> Result<Value> {
     raw_request(paths, command, args).map_err(|error| {
         if error
@@ -178,7 +188,7 @@ fn raw_request(paths: &MeaisPaths, command: &str, args: Value) -> Result<Value> 
         .map_err(anyhow::Error::msg)
 }
 
-fn request_or_launch(paths: &MeaisPaths, command: &str, args: Value) -> Result<Value> {
+pub fn request_or_launch(paths: &MeaisPaths, command: &str, args: Value) -> Result<Value> {
     match raw_request(paths, command, args.clone()) {
         Ok(data) => Ok(data),
         Err(error) if is_not_running(&error) => {

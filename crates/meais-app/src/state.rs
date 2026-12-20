@@ -58,12 +58,14 @@ use meais_viewer::{
     ClarityMediaKind, ClarityRequest, EnlargeOutputFormat, EnlargeRequest, EnlargeScale,
     ViewportState,
 };
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::jobs::JobsState;
 use crate::ui::{ThumbnailCache, ToastCenter, ToastKind};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StudioTab {
     Chat,
     Books,
@@ -120,6 +122,7 @@ impl StudioTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
     Models,
+    JobLog,
     Settings,
     CommandPalette,
     Shortcuts,
@@ -417,6 +420,7 @@ impl AppState {
         let chat = ChatViewState::new(&chat_store);
         let books = BooksViewState::new(&paths);
         let models = ModelsViewState::new(&paths);
+        let jobs = JobsState::new(&paths);
         let hardware = HardwareSnapshot::probe();
         let gpu_lock = GpuLockSnapshot::read(&paths);
         Self {
@@ -437,7 +441,7 @@ impl AppState {
             viewer: ViewerViewState::default(),
             models,
             settings: SettingsViewState::default(),
-            jobs: JobsState::default(),
+            jobs,
             thumbnails: ThumbnailCache::default(),
             toasts: ToastCenter::default(),
         }
@@ -975,7 +979,8 @@ impl ChatViewState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BooksMode {
     Audiobook,
     Plotweaver,
@@ -1277,7 +1282,8 @@ impl BooksViewState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ModelForgeTab {
     ImageLora,
     Voices,
@@ -2145,12 +2151,26 @@ impl ModelsViewState {
     }
 }
 
-#[derive(Default)]
 pub struct SettingsViewState {
     pub command_query: String,
     pub command_selection: usize,
     pub license_gate: LicenseGate,
     pub reduce_motion: bool,
+    pub autosave_enabled: bool,
+    pub autosave_interval_seconds: u64,
+}
+
+impl Default for SettingsViewState {
+    fn default() -> Self {
+        Self {
+            command_query: String::new(),
+            command_selection: 0,
+            license_gate: LicenseGate::default(),
+            reduce_motion: false,
+            autosave_enabled: true,
+            autosave_interval_seconds: 30,
+        }
+    }
 }
 
 pub fn default_base_model_id() -> &'static str {

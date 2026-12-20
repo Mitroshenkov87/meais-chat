@@ -41,6 +41,7 @@ enum Command {
     Models(commands::models::ModelsArgs),
     Gui(commands::gui::GuiArgs),
     Jobs(commands::jobs::JobsArgs),
+    Session(commands::session::SessionArgs),
     Doctor(commands::doctor::DoctorArgs),
 }
 
@@ -55,6 +56,7 @@ impl Command {
             Self::Models(_) => "models",
             Self::Gui(_) => "gui",
             Self::Jobs(_) => "jobs",
+            Self::Session(_) => "session",
             Self::Doctor(_) => "doctor",
         }
     }
@@ -82,6 +84,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Models(args) => commands::models::run(args, &paths, cli.json).await,
         Command::Gui(args) => commands::gui::run(args, &paths, cli.json).await,
         Command::Jobs(args) => commands::jobs::run(args, &paths, cli.json).await,
+        Command::Session(args) => commands::session::run(args, &paths, cli.json).await,
         Command::Doctor(args) => commands::doctor::run(args, &paths, cli.json).await,
     }
 }
@@ -107,6 +110,19 @@ mod tests {
             vec!["meais", "gui", "notify", "saved", "--error"],
             vec!["meais", "jobs", "list", "--data-dir", "/tmp/meais"],
             vec!["meais", "jobs", "cancel", "job-id"],
+            vec!["meais", "jobs", "history", "--json"],
+            vec!["meais", "jobs", "history", "--clear"],
+            vec!["meais", "jobs", "retry", "job-id"],
+            vec!["meais", "gui", "open", "jobs"],
+            vec!["meais", "gui", "action", "retry-job", "job-id"],
+            vec!["meais", "session", "status", "--json"],
+            vec!["meais", "session", "restore"],
+            vec!["meais", "session", "discard"],
+            vec!["meais", "gui", "action", "save-session"],
+            vec!["meais", "gui", "action", "restore-session"],
+            vec!["meais", "gui", "action", "discard-restore"],
+            vec!["meais", "gui", "set", "autosave", "true"],
+            vec!["meais", "gui", "set", "autosave-interval", "30"],
         ] {
             Cli::try_parse_from(arguments).expect("new CLI command should parse");
         }

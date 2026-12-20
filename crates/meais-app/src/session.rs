@@ -1,0 +1,690 @@
+use std::io;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use meais_books::audiobook::assembly::AssemblyPlan;
+use meais_books::audiobook::model::{BookProject, ExportFormat};
+use meais_books::audiobook::voice_training::{
+    TrainingClip, VoiceTrainingConfig, VoiceTrainingPlan,
+};
+use meais_books::plotweaver::bible::PlotProject;
+use meais_books::plotweaver::continuity::ContinuityReport;
+use meais_books::plotweaver::export::ManuscriptFormat;
+use meais_chat_engine::{SessionMetadata, SidecarConfig, StoredSession};
+use meais_core::session::SessionStore;
+use meais_dubbing::media::MediaProbeResult;
+use meais_dubbing::segments::DiarizedTranscript;
+use meais_dubbing::{DubbingJobState, PipelineStage, TranslationOptions};
+use meais_images::canvas::CanvasJobSpec;
+use meais_images::forge::{
+    CaptionQueue, DatasetManifest, LoraRecord, LoraTrainingConfig, QualityGateConfig,
+};
+use meais_viewer::browser::{FolderIndex, FolderScanOptions};
+use meais_viewer::metadata::{ImageMetadata, ProvenanceBadge};
+use meais_viewer::{
+    BatchConvertConfig, BatchConvertPlan, ClarityRequest, EnlargeOutputFormat, EnlargeScale,
+    ViewportState,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::jobs::DownloadFormState;
+use crate::state::{AppState, BooksMode, ModelForgeTab, StudioTab};
+
+const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
+const SNAPSHOT_POLL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub active_tab: StudioTab,
+    pub sidebar_collapsed: bool,
+    pub right_panel: RightPanelSnapshot,
+    pub chat: ChatSnapshot,
+    pub books: BooksSnapshot,
+    pub images: ImagesSnapshot,
+    pub voices: VoicesSnapshot,
+    pub dubbing: DubbingSnapshot,
+    pub viewer: ViewerSnapshot,
+    pub download_form: DownloadFormState,
+    pub settings: SettingsSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RightPanelSnapshot {
+    pub collapsed: bool,
+    pub automatic: bool,
+    pub manual_settings: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSnapshot {
+    pub sessions: Vec<SessionMetadata>,
+    pub selected_session: Option<String>,
+    pub session: Option<StoredSession>,
+    pub composer: String,
+    pub viewer_asset_path: String,
+    pub new_title: String,
+    pub rename_title: String,
+    pub sampling_preset: meais_chat_engine::SamplingPreset,
+    pub sidecar_config: SidecarConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BooksSnapshot {
+    pub mode: BooksMode,
+    pub source_path: String,
+    pub book: Option<BookProject>,
+    pub selected_chapter: usize,
+    pub incoming_text: String,
+    pub selected_voice: Option<Uuid>,
+    pub apply_russian_stress: bool,
+    pub normalize_text: bool,
+    pub audiobook_output: String,
+    pub audiobook_format: ExportFormat,
+    pub assembly: Option<AssemblyPlan>,
+    pub plot: Option<PlotProject>,
+    pub plot_path: String,
+    pub plot_title: String,
+    pub plot_premise: String,
+    pub plot_genre: String,
+    pub entity_name: String,
+    pub entity_role: String,
+    pub entity_description: String,
+    pub draft_title: String,
+    pub draft_content: String,
+    pub continuity: Option<ContinuityReport>,
+    pub manuscript_format: ManuscriptFormat,
+    pub manuscript_output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImagesSnapshot {
+    pub forge_tab: ModelForgeTab,
+    pub job: CanvasJobSpec,
+    pub seed_input: String,
+    pub last_canvas_plan: Option<CanvasJobSpec>,
+    pub gallery: Vec<PathBuf>,
+    pub gallery_input: String,
+    pub training: LoraTrainingConfig,
+    pub model_age_input: String,
+    pub dataset: Option<DatasetManifest>,
+    pub captions: Option<CaptionQueue>,
+    pub likeness: QualityGateConfig,
+    pub lora_record_path: String,
+    pub lora_file_path: String,
+    pub trusted_public_key: String,
+    pub lora_record: Option<LoraRecord>,
+    pub signature_status: Option<String>,
+    pub incoming_caption: Option<(String, PathBuf)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicesSnapshot {
+    pub config: VoiceTrainingConfig,
+    pub clips: Vec<TrainingClip>,
+    pub plan: Option<VoiceTrainingPlan>,
+    pub manifest_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DubbingSnapshot {
+    pub input_path: String,
+    pub output_path: String,
+    pub work_dir: String,
+    pub source_language: String,
+    pub target_language: String,
+    pub probe: Option<MediaProbeResult>,
+    pub transcript_draft: Option<DiarizedTranscript>,
+    pub probe_json_path: String,
+    pub state: Option<DubbingJobState>,
+    pub selected_stage: PipelineStage,
+    pub checkpoint_path: String,
+    pub translation_options: TranslationOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewerSnapshot {
+    pub folder_path: String,
+    pub scan_options: FolderScanOptions,
+    pub index: Option<FolderIndex>,
+    pub filter_text: String,
+    pub viewport: ViewportState,
+    pub metadata: Option<ImageMetadata>,
+    pub provenance: Option<ProvenanceBadge>,
+    pub worker_model_id: String,
+    pub enlarge_output: String,
+    pub enlarge_scale: EnlargeScale,
+    pub enlarge_format: EnlargeOutputFormat,
+    pub enlarge_tiles: u32,
+    pub face_enhance: bool,
+    pub clarity_output: String,
+    pub clarity: ClarityRequest,
+    pub batch: BatchConvertConfig,
+    pub batch_plan: Option<BatchConvertPlan>,
+    pub inspector_open: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsSnapshot {
+    pub reduce_motion: bool,
+    pub autosave_enabled: bool,
+    pub autosave_interval_seconds: u64,
+}
+
+impl SessionSnapshot {
+    pub fn capture(state: &AppState) -> Self {
+        Self {
+            active_tab: state.active_tab,
+            sidebar_collapsed: state.sidebar_collapsed,
+            right_panel: RightPanelSnapshot {
+                collapsed: state.right_panel.collapsed,
+                automatic: state.right_panel.automatic,
+                manual_settings: state.right_panel.manual_settings,
+            },
+            chat: ChatSnapshot {
+                sessions: state.chat.sessions.clone(),
+                selected_session: state.chat.selected_session.clone(),
+                session: state.chat.session.clone(),
+                composer: state.chat.composer.clone(),
+                viewer_asset_path: state.chat.viewer_asset_path.clone(),
+                new_title: state.chat.new_title.clone(),
+                rename_title: state.chat.rename_title.clone(),
+                sampling_preset: state.chat.sampling_preset,
+                sidecar_config: state.chat.sidecar_config.clone(),
+            },
+            books: BooksSnapshot {
+                mode: state.books.mode,
+                source_path: state.books.source_path.clone(),
+                book: state.books.book.clone(),
+                selected_chapter: state.books.selected_chapter,
+                incoming_text: state.books.incoming_text.clone(),
+                selected_voice: state.books.selected_voice,
+                apply_russian_stress: state.books.apply_russian_stress,
+                normalize_text: state.books.normalize_text,
+                audiobook_output: state.books.audiobook_output.clone(),
+                audiobook_format: state.books.audiobook_format,
+                assembly: state.books.assembly.clone(),
+                plot: state.books.plot.clone(),
+                plot_path: state.books.plot_path.clone(),
+                plot_title: state.books.plot_title.clone(),
+                plot_premise: state.books.plot_premise.clone(),
+                plot_genre: state.books.plot_genre.clone(),
+                entity_name: state.books.entity_name.clone(),
+                entity_role: state.books.entity_role.clone(),
+                entity_description: state.books.entity_description.clone(),
+                draft_title: state.books.draft_title.clone(),
+                draft_content: state.books.draft_content.clone(),
+                continuity: state.books.continuity.clone(),
+                manuscript_format: state.books.manuscript_format,
+                manuscript_output: state.books.manuscript_output.clone(),
+            },
+            images: ImagesSnapshot {
+                forge_tab: state.images.forge_tab,
+                job: state.images.job.clone(),
+                seed_input: state.images.seed_input.clone(),
+                last_canvas_plan: state.images.last_canvas_plan.clone(),
+                gallery: state.images.gallery.clone(),
+                gallery_input: state.images.gallery_input.clone(),
+                training: state.images.training.clone(),
+                model_age_input: state.images.model_age_input.clone(),
+                dataset: state.images.dataset.clone(),
+                captions: state.images.captions.clone(),
+                likeness: state.images.likeness.clone(),
+                lora_record_path: state.images.lora_record_path.clone(),
+                lora_file_path: state.images.lora_file_path.clone(),
+                trusted_public_key: state.images.trusted_public_key.clone(),
+                lora_record: state.images.lora_record.clone(),
+                signature_status: state.images.signature_status.clone(),
+                incoming_caption: state.images.incoming_caption.clone(),
+            },
+            voices: VoicesSnapshot {
+                config: state.voices.config.clone(),
+                clips: state.voices.clips.clone(),
+                plan: state.voices.plan.clone(),
+                manifest_path: state.voices.manifest_path.clone(),
+            },
+            dubbing: DubbingSnapshot {
+                input_path: state.dubbing.input_path.clone(),
+                output_path: state.dubbing.output_path.clone(),
+                work_dir: state.dubbing.work_dir.clone(),
+                source_language: state.dubbing.source_language.clone(),
+                target_language: state.dubbing.target_language.clone(),
+                probe: state.dubbing.probe.clone(),
+                transcript_draft: state.dubbing.transcript_draft.clone(),
+                probe_json_path: state.dubbing.probe_json_path.clone(),
+                state: state.dubbing.state.clone(),
+                selected_stage: state.dubbing.selected_stage,
+                checkpoint_path: state.dubbing.checkpoint_path.clone(),
+                translation_options: state.dubbing.translation_options,
+            },
+            viewer: ViewerSnapshot {
+                folder_path: state.viewer.folder_path.clone(),
+                scan_options: state.viewer.scan_options,
+                index: state.viewer.index.clone(),
+                filter_text: state.viewer.filter_text.clone(),
+                viewport: state.viewer.viewport.clone(),
+                metadata: state.viewer.metadata.clone(),
+                provenance: state.viewer.provenance.clone(),
+                worker_model_id: state.viewer.worker_model_id.clone(),
+                enlarge_output: state.viewer.enlarge_output.clone(),
+                enlarge_scale: state.viewer.enlarge_scale,
+                enlarge_format: state.viewer.enlarge_format,
+                enlarge_tiles: state.viewer.enlarge_tiles,
+                face_enhance: state.viewer.face_enhance,
+                clarity_output: state.viewer.clarity_output.clone(),
+                clarity: state.viewer.clarity.clone(),
+                batch: state.viewer.batch.clone(),
+                batch_plan: state.viewer.batch_plan.clone(),
+                inspector_open: state.viewer.inspector_open,
+            },
+            download_form: state.jobs.download_form.clone(),
+            settings: SettingsSnapshot {
+                reduce_motion: state.settings.reduce_motion,
+                autosave_enabled: state.settings.autosave_enabled,
+                autosave_interval_seconds: state.settings.autosave_interval_seconds,
+            },
+        }
+    }
+
+    pub fn apply(self, state: &mut AppState) -> Result<(), String> {
+        state.active_tab = self.active_tab;
+        state.sidebar_collapsed = self.sidebar_collapsed;
+        state.right_panel.collapsed = self.right_panel.collapsed;
+        state.right_panel.set_automatic(self.right_panel.automatic);
+        state.right_panel.manual_settings = self.right_panel.manual_settings;
+
+        if let Some(saved) = self.chat.session {
+            let use_saved = match state.chat_store.load_session(&saved.metadata.id) {
+                Ok(current) => current.metadata.updated_at < saved.metadata.updated_at,
+                Err(_) => true,
+            };
+            if use_saved {
+                state
+                    .chat_store
+                    .restore_session(&saved)
+                    .map_err(|error| format!("restoring chat conversation: {error}"))?;
+            }
+        }
+        state.chat.sessions = self.chat.sessions;
+        state.chat.selected_session = self.chat.selected_session;
+        state.chat.composer = self.chat.composer;
+        state.chat.viewer_asset_path = self.chat.viewer_asset_path;
+        state.chat.new_title = self.chat.new_title;
+        state.chat.rename_title = self.chat.rename_title;
+        state.chat.sampling_preset = self.chat.sampling_preset;
+        state.chat.sidecar_config = self.chat.sidecar_config;
+        state.chat.refresh(&state.chat_store);
+        if let Some(selected) = state.chat.selected_session.clone() {
+            state.chat.select(&state.chat_store, &selected);
+        }
+
+        state.books.mode = self.books.mode;
+        state.books.source_path = self.books.source_path;
+        state.books.book = self.books.book;
+        state.books.selected_chapter = self.books.selected_chapter;
+        state.books.incoming_text = self.books.incoming_text;
+        state.books.selected_voice = self.books.selected_voice;
+        state.books.apply_russian_stress = self.books.apply_russian_stress;
+        state.books.normalize_text = self.books.normalize_text;
+        state.books.audiobook_output = self.books.audiobook_output;
+        state.books.audiobook_format = self.books.audiobook_format;
+        state.books.assembly = self.books.assembly;
+        state.books.plot = self.books.plot;
+        state.books.plot_path = self.books.plot_path;
+        state.books.plot_title = self.books.plot_title;
+        state.books.plot_premise = self.books.plot_premise;
+        state.books.plot_genre = self.books.plot_genre;
+        state.books.entity_name = self.books.entity_name;
+        state.books.entity_role = self.books.entity_role;
+        state.books.entity_description = self.books.entity_description;
+        state.books.draft_title = self.books.draft_title;
+        state.books.draft_content = self.books.draft_content;
+        state.books.continuity = self.books.continuity;
+        state.books.manuscript_format = self.books.manuscript_format;
+        state.books.manuscript_output = self.books.manuscript_output;
+
+        state.images.forge_tab = self.images.forge_tab;
+        state.images.job = self.images.job;
+        state.images.seed_input = self.images.seed_input;
+        state.images.last_canvas_plan = self.images.last_canvas_plan;
+        state.images.gallery = self.images.gallery;
+        state.images.gallery_input = self.images.gallery_input;
+        state.images.training = self.images.training;
+        state.images.model_age_input = self.images.model_age_input;
+        state.images.sync_model_age_input();
+        state.images.dataset = self.images.dataset;
+        state.images.captions = self.images.captions;
+        state.images.likeness = self.images.likeness;
+        state.images.lora_record_path = self.images.lora_record_path;
+        state.images.lora_file_path = self.images.lora_file_path;
+        state.images.trusted_public_key = self.images.trusted_public_key;
+        state.images.lora_record = self.images.lora_record;
+        state.images.signature_status = self.images.signature_status;
+        state.images.incoming_caption = self.images.incoming_caption;
+
+        state.voices.config = self.voices.config;
+        state.voices.clips = self.voices.clips;
+        state.voices.plan = self.voices.plan;
+        state.voices.manifest_path = self.voices.manifest_path;
+
+        state.dubbing.input_path = self.dubbing.input_path;
+        state.dubbing.output_path = self.dubbing.output_path;
+        state.dubbing.work_dir = self.dubbing.work_dir;
+        state.dubbing.source_language = self.dubbing.source_language;
+        state.dubbing.target_language = self.dubbing.target_language;
+        state.dubbing.probe = self.dubbing.probe;
+        state.dubbing.transcript_draft = self.dubbing.transcript_draft;
+        state.dubbing.probe_json_path = self.dubbing.probe_json_path;
+        state.dubbing.state = self.dubbing.state;
+        state.dubbing.selected_stage = self.dubbing.selected_stage;
+        state.dubbing.checkpoint_path = self.dubbing.checkpoint_path;
+        state.dubbing.translation_options = self.dubbing.translation_options;
+
+        state.viewer.folder_path = self.viewer.folder_path;
+        state.viewer.scan_options = self.viewer.scan_options;
+        state.viewer.index = self.viewer.index;
+        state.viewer.filter_text = self.viewer.filter_text;
+        state.viewer.viewport = self.viewer.viewport;
+        state.viewer.metadata = self.viewer.metadata;
+        state.viewer.provenance = self.viewer.provenance;
+        state.viewer.worker_model_id = self.viewer.worker_model_id;
+        state.viewer.enlarge_output = self.viewer.enlarge_output;
+        state.viewer.enlarge_scale = self.viewer.enlarge_scale;
+        state.viewer.enlarge_format = self.viewer.enlarge_format;
+        state.viewer.enlarge_tiles = self.viewer.enlarge_tiles;
+        state.viewer.face_enhance = self.viewer.face_enhance;
+        state.viewer.clarity_output = self.viewer.clarity_output;
+        state.viewer.clarity = self.viewer.clarity;
+        state.viewer.batch = self.viewer.batch;
+        state.viewer.batch_plan = self.viewer.batch_plan;
+        state.viewer.inspector_open = self.viewer.inspector_open;
+        if state.viewer.selected_path().is_some() {
+            state.viewer.inspect_selected();
+        }
+
+        state.jobs.download_form = self.download_form;
+        state.settings.reduce_motion = self.settings.reduce_motion;
+        state.settings.autosave_enabled = self.settings.autosave_enabled;
+        state.settings.autosave_interval_seconds =
+            self.settings.autosave_interval_seconds.clamp(5, 3_600);
+        Ok(())
+    }
+}
+
+pub struct SessionManager {
+    store: SessionStore,
+    unclean_shutdown: bool,
+    restored: bool,
+    recovered_from_backup: bool,
+    last_saved_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    last_observed: String,
+    pending_since: Option<Instant>,
+    last_poll: Instant,
+    last_save: Instant,
+    discarded: bool,
+    was_enabled: bool,
+    clean: bool,
+}
+
+impl SessionManager {
+    pub fn initialize(paths: &meais_core::MeaisPaths, state: &mut AppState) -> io::Result<Self> {
+        let store = SessionStore::new(paths);
+        let unclean_shutdown = store.begin()?;
+        let mut restored = false;
+        let mut recovered_from_backup = false;
+        let mut last_saved_at = None;
+        let mut last_error = None;
+        match store.load() {
+            Ok(recovered) => {
+                last_saved_at = Some(recovered.value.saved_at);
+                recovered_from_backup = recovered.recovered_from_backup;
+                match recovered.value.decode::<SessionSnapshot>() {
+                    Ok(snapshot) => match snapshot.apply(state) {
+                        Ok(()) => {
+                            restored = true;
+                            if unclean_shutdown {
+                                state.toast(
+                                    "Recovered the previous session after an unclean shutdown",
+                                );
+                            }
+                            if let Some(warning) = recovered.warning {
+                                state.toast(warning);
+                            }
+                        }
+                        Err(error) => last_error = Some(error),
+                    },
+                    Err(error) => last_error = Some(error.to_string()),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => last_error = Some(error.to_string()),
+        }
+        if let Some(error) = &last_error {
+            state.error_toast(format!("Session restore failed: {error}"));
+        }
+        let last_observed = snapshot_json(state)?;
+        let was_enabled = state.settings.autosave_enabled;
+        let now = Instant::now();
+        Ok(Self {
+            store,
+            unclean_shutdown,
+            restored,
+            recovered_from_backup,
+            last_saved_at,
+            last_error,
+            last_observed,
+            pending_since: None,
+            last_poll: now,
+            last_save: now,
+            discarded: false,
+            was_enabled,
+            clean: false,
+        })
+    }
+
+    pub fn poll(&mut self, state: &mut AppState) {
+        if self.clean || self.last_poll.elapsed() < SNAPSHOT_POLL {
+            return;
+        }
+        self.last_poll = Instant::now();
+        let serialized = match snapshot_json(state) {
+            Ok(serialized) => serialized,
+            Err(error) => {
+                self.remember_error(state, error.to_string());
+                return;
+            }
+        };
+        if serialized != self.last_observed {
+            self.last_observed = serialized;
+            self.pending_since = Some(Instant::now());
+            self.discarded = false;
+        }
+        let disabling = self.was_enabled && !state.settings.autosave_enabled;
+        let changed = self.pending_since.is_some_and(|changed| {
+            changed.elapsed() >= CHANGE_DEBOUNCE && (state.settings.autosave_enabled || disabling)
+        });
+        let periodic = state.settings.autosave_enabled
+            && !self.discarded
+            && self.last_save.elapsed()
+                >= Duration::from_secs(state.settings.autosave_interval_seconds.clamp(5, 3_600));
+        if changed || periodic {
+            if let Err(error) = self.save_now(state) {
+                self.remember_error(state, error.to_string());
+            }
+        }
+        self.was_enabled = state.settings.autosave_enabled;
+    }
+
+    pub fn save_now(&mut self, state: &mut AppState) -> io::Result<Value> {
+        let saved_at = self.store.save(&SessionSnapshot::capture(state))?;
+        self.last_saved_at = Some(saved_at);
+        self.last_save = Instant::now();
+        self.last_observed = snapshot_json(state)?;
+        self.pending_since = None;
+        self.discarded = false;
+        self.last_error = None;
+        self.was_enabled = state.settings.autosave_enabled;
+        self.clean = false;
+        Ok(json!({"saved": true, "saved_at": saved_at, "path": self.store.path()}))
+    }
+
+    pub fn restore_now(&mut self, state: &mut AppState) -> Result<Value, String> {
+        let recovered = self.store.load().map_err(|error| error.to_string())?;
+        let saved_at = recovered.value.saved_at;
+        let snapshot = recovered
+            .value
+            .decode::<SessionSnapshot>()
+            .map_err(|error| error.to_string())?;
+        snapshot.apply(state)?;
+        self.restored = true;
+        self.recovered_from_backup = recovered.recovered_from_backup;
+        self.last_saved_at = Some(saved_at);
+        self.last_observed = snapshot_json(state).map_err(|error| error.to_string())?;
+        self.pending_since = None;
+        self.discarded = false;
+        self.last_error = None;
+        state.success_toast("Session restored");
+        Ok(json!({
+            "restored": true,
+            "saved_at": saved_at,
+            "recovered_from_backup": self.recovered_from_backup,
+        }))
+    }
+
+    pub fn discard(&mut self, state: &mut AppState) -> Result<Value, String> {
+        self.store.discard().map_err(|error| error.to_string())?;
+        self.last_observed = snapshot_json(state).map_err(|error| error.to_string())?;
+        self.pending_since = None;
+        self.last_save = Instant::now();
+        self.last_saved_at = None;
+        self.restored = false;
+        self.recovered_from_backup = false;
+        self.discarded = true;
+        self.last_error = None;
+        state.toast("Saved session discarded; new changes will be autosaved");
+        Ok(json!({"discarded": true}))
+    }
+
+    pub fn clean_shutdown(&mut self, state: &mut AppState) {
+        if self.clean {
+            return;
+        }
+        let save_final_state = !self.discarded
+            && (state.settings.autosave_enabled
+                || (self.was_enabled && !state.settings.autosave_enabled));
+        if save_final_state {
+            if let Err(error) = self.save_now(state) {
+                self.remember_error(state, format!("Final autosave failed: {error}"));
+            }
+        }
+        if let Err(error) = self.store.clean_exit() {
+            self.remember_error(state, error.to_string());
+        }
+        self.clean = true;
+    }
+
+    pub fn status(&self, state: &AppState) -> Value {
+        json!({
+            "enabled": state.settings.autosave_enabled,
+            "interval_seconds": state.settings.autosave_interval_seconds,
+            "unclean_shutdown": self.unclean_shutdown,
+            "restored": self.restored,
+            "recovered_from_backup": self.recovered_from_backup,
+            "last_saved_at": self.last_saved_at,
+            "last_error": self.last_error,
+            "disk": self.store.status(),
+        })
+    }
+
+    fn remember_error(&mut self, state: &mut AppState, error: String) {
+        if self.last_error.as_deref() != Some(error.as_str()) {
+            state.error_toast(error.clone());
+        }
+        self.last_error = Some(error);
+    }
+}
+
+fn snapshot_json(state: &AppState) -> io::Result<String> {
+    serde_json::to_string(&SessionSnapshot::capture(state)).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use meais_core::session::SessionEnvelope;
+
+    use super::*;
+
+    #[test]
+    fn snapshot_round_trip_preserves_model_age_and_windows_paths() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        state.active_tab = StudioTab::ModelForge;
+        state.chat.composer = "Draft text".into();
+        state.images.training.model_age = Some(18);
+        state.images.model_age_input = "18".into();
+        state.images.training.dataset_root = PathBuf::from(r"C:\MEAIS\dataset");
+        state.viewer.folder_path = r"C:\Users\example\Pictures".into();
+        let snapshot = SessionSnapshot::capture(&state);
+        let envelope = SessionEnvelope::new(&snapshot).expect("serialize session");
+        let restored = envelope
+            .decode::<SessionSnapshot>()
+            .expect("decode session");
+        restored.apply(&mut state).expect("apply session");
+
+        assert_eq!(state.active_tab, StudioTab::ModelForge);
+        assert_eq!(state.chat.composer, "Draft text");
+        assert_eq!(state.images.training.model_age, Some(18));
+        assert_eq!(
+            state.images.training.dataset_root,
+            PathBuf::from(r"C:\MEAIS\dataset")
+        );
+        assert_eq!(state.viewer.folder_path, r"C:\Users\example\Pictures");
+    }
+
+    #[test]
+    fn clean_shutdown_respects_discard_and_saves_an_autosave_disable_change() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        let mut manager = SessionManager::initialize(&state.paths.clone(), &mut state)
+            .expect("initialize session");
+        manager.save_now(&mut state).expect("save session");
+        manager.discard(&mut state).expect("discard session");
+        manager.clean_shutdown(&mut state);
+        assert!(!manager.store.path().exists());
+        assert!(!manager.store.marker_path().exists());
+
+        let mut manager =
+            SessionManager::initialize(&state.paths.clone(), &mut state).expect("restart session");
+        state.settings.autosave_enabled = false;
+        manager.clean_shutdown(&mut state);
+        let saved = manager.store.load().expect("load final settings");
+        let snapshot = saved
+            .value
+            .decode::<SessionSnapshot>()
+            .expect("decode settings");
+        assert!(!snapshot.settings.autosave_enabled);
+    }
+
+    #[test]
+    fn discard_waits_for_new_changes_before_autosaving_again() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        let mut manager = SessionManager::initialize(&state.paths.clone(), &mut state)
+            .expect("initialize session");
+        manager.save_now(&mut state).expect("save session");
+        manager.discard(&mut state).expect("discard session");
+        assert!(!manager.store.path().exists());
+        assert!(manager.discarded);
+        state.chat.composer = "new work".into();
+        manager.last_poll = Instant::now() - SNAPSHOT_POLL;
+        manager.poll(&mut state);
+        assert!(manager.pending_since.is_some());
+        assert!(!manager.discarded);
+    }
+}

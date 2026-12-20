@@ -5,6 +5,7 @@ pub mod control;
 pub mod icons;
 pub mod job_runtime;
 pub mod jobs;
+pub mod session;
 pub mod shell;
 pub mod shortcuts;
 pub mod state;

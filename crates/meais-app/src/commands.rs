@@ -10,6 +10,7 @@ pub enum AppAction {
     NewChat,
     OpenViewerFolder,
     ToggleModels,
+    ToggleJobLog,
     ToggleSettings,
     ToggleReduceMotion,
     ToggleSidebar,
@@ -94,6 +95,12 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
             "models download install",
         )
         .shortcut(ShortcutId::Models),
+        Command::new(
+            AppAction::ToggleJobLog,
+            "Open Job log",
+            "Jobs",
+            "history retry errors outputs",
+        ),
         Command::new(
             AppAction::ToggleSettings,
             "Open Theme & Settings",
@@ -340,6 +347,108 @@ impl AppState {
         Ok(id)
     }
 
+    pub fn retry_job(&mut self, id: &str) -> Result<String, String> {
+        let entry = self
+            .jobs
+            .history_entry(id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown job history entry: {id}"))?;
+        match entry.kind.as_str() {
+            "canvas" => {
+                if is_running(self.jobs.canvas.progress.as_ref()) {
+                    return Err("Image generation is already running".into());
+                }
+                let mut job: meais_images::canvas::CanvasJobSpec = parse_job_parameters(&entry)?;
+                job.id = uuid::Uuid::new_v4();
+                self.images.job = job;
+                self.images.seed_input = self.images.job.seed_display();
+                let job = self.images.prepare_canvas_job().ok_or_else(|| {
+                    self.images
+                        .notice
+                        .clone()
+                        .unwrap_or_else(|| "Image generation validation failed".into())
+                })?;
+                let id = job.id.to_string();
+                self.images.last_canvas_plan = Some(job.clone());
+                self.jobs.start_canvas(job);
+                self.active_tab = StudioTab::CanvasStudio;
+                Ok(id)
+            }
+            "lora" => {
+                self.images.training = parse_job_parameters(&entry)?;
+                self.images.model_age_input = self
+                    .images
+                    .training
+                    .model_age
+                    .map(|age| age.to_string())
+                    .unwrap_or_default();
+                self.images.sync_model_age_input();
+                if !self.images.training.dataset_root.as_os_str().is_empty() {
+                    self.images.scan_forge_dataset();
+                }
+                let id = self.start_lora_training()?.to_string();
+                self.active_tab = StudioTab::ModelForge;
+                Ok(id)
+            }
+            "voice" => {
+                if is_running(self.jobs.voice.progress.as_ref()) {
+                    return Err("Voice training is already running".into());
+                }
+                let parameters: crate::jobs::VoiceJobParameters = parse_job_parameters(&entry)?;
+                self.voices.config = parameters.config;
+                self.jobs
+                    .start_voice(self.voices.config.clone(), parameters.output_root)?;
+                let id = self
+                    .jobs
+                    .voice
+                    .progress
+                    .as_ref()
+                    .map(|progress| progress.id.clone())
+                    .ok_or_else(|| "Voice training was not accepted".to_owned())?;
+                self.active_tab = StudioTab::ModelForge;
+                self.images.forge_tab = ModelForgeTab::Voices;
+                Ok(id)
+            }
+            "dubbing" => {
+                if is_running(self.jobs.dubbing.progress.as_ref()) {
+                    return Err("Dubbing is already running".into());
+                }
+                let parameters: crate::jobs::DubbingJobParameters = parse_job_parameters(&entry)?;
+                self.dubbing.checkpoint_path =
+                    parameters.checkpoint_path.to_string_lossy().into_owned();
+                self.dubbing.state = None;
+                self.dubbing.load_checkpoint();
+                if self.dubbing.state.is_none() {
+                    return Err(self
+                        .dubbing
+                        .notice
+                        .clone()
+                        .unwrap_or_else(|| "Dubbing checkpoint could not be loaded".into()));
+                }
+                let id = uuid::Uuid::new_v4();
+                self.jobs
+                    .start_dubbing(PathBuf::from(self.dubbing.checkpoint_path.trim()), id);
+                self.active_tab = StudioTab::Dubbing;
+                Ok(id.to_string())
+            }
+            "download" => {
+                let parameters: crate::jobs::DownloadJobParameters = parse_job_parameters(&entry)?;
+                self.jobs.download_form.model_id = parameters.model_id;
+                self.jobs.download_form.url = parameters.url;
+                self.jobs.download_form.destination =
+                    parameters.destination.to_string_lossy().into_owned();
+                self.jobs.download_form.sha256 = parameters.sha256;
+                self.jobs.download_form.expected_size = parameters
+                    .expected_size
+                    .map(|size| size.to_string())
+                    .unwrap_or_default();
+                let id = self.jobs.start_download()?.to_string();
+                Ok(id)
+            }
+            kind => Err(format!("Job kind `{kind}` does not support retry")),
+        }
+    }
+
     pub fn run_action(&mut self, action: AppAction) {
         self.overlay = None;
         match action {
@@ -358,6 +467,7 @@ impl AppState {
                 }
             }
             AppAction::ToggleModels => self.toggle_overlay(Overlay::Models),
+            AppAction::ToggleJobLog => self.toggle_overlay(Overlay::JobLog),
             AppAction::ToggleSettings => self.toggle_overlay(Overlay::Settings),
             AppAction::ToggleReduceMotion => {
                 self.set_reduce_motion(!self.reduce_motion());
@@ -420,9 +530,82 @@ impl AppState {
     }
 }
 
+fn parse_job_parameters<T: serde::de::DeserializeOwned>(
+    entry: &meais_core::job_history::JobHistoryEntry,
+) -> Result<T, String> {
+    serde_json::from_value(entry.parameters.clone()).map_err(|error| {
+        format!(
+            "Saved parameters for job `{}` are invalid: {error}",
+            entry.id
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_forge_retry_uses_the_existing_age_validation() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        let config = meais_images::forge::LoraTrainingConfig {
+            mode: meais_images::forge::LoraTrainingMode::Continue,
+            output_directory: directory.path().join("output"),
+            adult_context: meais_images::policy::AdultContext::Sexual,
+            model_age: None,
+            ..Default::default()
+        };
+        let mut entry = meais_core::job_history::JobHistoryEntry::new(
+            "restricted-job",
+            "lora",
+            "LoRA training",
+            meais_core::job_history::JobHistoryStatus::Failed,
+            chrono::Utc::now(),
+            serde_json::to_value(config).expect("serialize config"),
+        );
+        entry.error = Some("training stopped".into());
+        state.jobs.history.push(entry);
+
+        let error = state.retry_job("restricted-job").expect_err("age gate");
+        assert!(error.contains("NSFW LoRA requires Model age 18 or more"));
+        assert!(state.jobs.lora.pending.is_none());
+    }
+
+    #[test]
+    fn download_retry_reuses_parameters_with_a_new_job_id() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        let parameters = crate::jobs::DownloadJobParameters {
+            model_id: "model".into(),
+            url: "https://huggingface.co/example/model.bin".into(),
+            destination: PathBuf::from(r"C:\MEAIS\models\model.bin"),
+            sha256: "ab".repeat(32),
+            expected_size: Some(42),
+        };
+        state
+            .jobs
+            .history
+            .push(meais_core::job_history::JobHistoryEntry::new(
+                "old-download",
+                "download",
+                "Downloading model",
+                meais_core::job_history::JobHistoryStatus::Failed,
+                chrono::Utc::now(),
+                serde_json::to_value(parameters).expect("serialize parameters"),
+            ));
+
+        let new_id = state.retry_job("old-download").expect("retry download");
+        assert_ne!(new_id, "old-download");
+        assert_eq!(state.jobs.download_form.expected_size, "42");
+        assert_eq!(state.jobs.pending_downloads.len(), 1);
+        assert_eq!(
+            state.jobs.pending_downloads[0].destination,
+            PathBuf::from(r"C:\MEAIS\models\model.bin")
+        );
+    }
 
     #[test]
     fn command_search_supports_substrings_fuzzy_terms_and_rejections() {

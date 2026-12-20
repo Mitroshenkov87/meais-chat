@@ -10,7 +10,15 @@ use crate::theme::{
 };
 use crate::views::notice;
 
-pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction {
+    SaveSession,
+    RestoreSession,
+    DiscardRestore,
+}
+
+pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
+    let mut action = None;
     page_header(
         ui,
         "Theme & Settings",
@@ -32,6 +40,44 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 .small()
                 .color(TEXT_SECONDARY),
         );
+    });
+    ui.add_space(SPACE_3);
+    show_card(ui, |ui| {
+        section_header(
+            ui,
+            "Session autosave",
+            Some("Restore the last session silently after a clean exit and with a notification after a crash"),
+        );
+        ui.checkbox(
+            &mut state.settings.autosave_enabled,
+            "Autosave open projects",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Interval (seconds)");
+            ui.add_enabled(
+                state.settings.autosave_enabled,
+                egui::DragValue::new(&mut state.settings.autosave_interval_seconds)
+                    .range(5..=3_600)
+                    .speed(5),
+            );
+        });
+        ui.label(
+            RichText::new(state.paths.home().join("autosave").display().to_string())
+                .monospace()
+                .small()
+                .color(TEXT_SECONDARY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if icon_text_button(ui, OrbIcon::Save, "Save session now").clicked() {
+                action = Some(SettingsAction::SaveSession);
+            }
+            if icon_text_button(ui, OrbIcon::Refresh, "Restore saved session").clicked() {
+                action = Some(SettingsAction::RestoreSession);
+            }
+            if crate::theme::secondary_button(ui, "Discard saved session").clicked() {
+                action = Some(SettingsAction::DiscardRestore);
+            }
+        });
     });
     ui.add_space(SPACE_3);
     ui.columns(2, |columns| {
@@ -140,6 +186,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         .is_empty()
         .then_some("Use Ctrl+K to search studios, settings, and actions.".to_owned());
     notice(ui, &message);
+    action
 }
 
 fn paths(ui: &mut egui::Ui, paths: &MeaisPaths) {

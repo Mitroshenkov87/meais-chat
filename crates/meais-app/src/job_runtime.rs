@@ -34,6 +34,7 @@ pub struct JobRuntime {
 
 struct ActiveJob<T> {
     receiver: mpsc::UnboundedReceiver<T>,
+    parameters: Value,
 }
 
 enum CanvasEvent {
@@ -109,6 +110,7 @@ impl JobRuntime {
             GpuLock::from_paths(&state.paths),
             Arc::new(FailClosedAgeEstimator),
         );
+        let parameters = serde_json::to_value(&job).unwrap_or(Value::Null);
         let (sender, receiver) = mpsc::unbounded_channel();
         let (progress, mut worker_events) = mpsc::unbounded_channel();
         let event_sender = sender.clone();
@@ -126,12 +128,22 @@ impl JobRuntime {
                 .map_err(|error| error.to_string());
             let _ = sender.send(CanvasEvent::Finished(result));
         });
-        self.canvas = Some(ActiveJob { receiver });
+        self.canvas = Some(ActiveJob {
+            receiver,
+            parameters,
+        });
     }
 
     fn poll_canvas(&mut self, state: &mut AppState) {
         let mut disconnected = false;
         let mut finished = false;
+        let mut history_outputs = Vec::new();
+        let mut history_error = None;
+        let parameters = self
+            .canvas
+            .as_ref()
+            .map(|active| active.parameters.clone())
+            .unwrap_or(Value::Null);
         if let Some(active) = &mut self.canvas {
             loop {
                 match active.receiver.try_recv() {
@@ -149,6 +161,7 @@ impl JobRuntime {
                         finished = true;
                         match result {
                             Ok(result) => {
+                                history_outputs = result.artifacts.clone();
                                 state.images.gallery.extend(result.artifacts);
                                 state.images.notice = Some("Image generation completed".into());
                                 if let Some(progress) = &mut state.jobs.canvas.progress {
@@ -158,6 +171,7 @@ impl JobRuntime {
                                 state.success_toast("Image generation completed");
                             }
                             Err(error) => {
+                                history_error = Some(error.clone());
                                 finish_image_error(
                                     &mut state.jobs.canvas.progress,
                                     &error,
@@ -175,6 +189,7 @@ impl JobRuntime {
             }
         }
         if disconnected && !finished {
+            history_error = Some("The Canvas worker disconnected".into());
             finish_image_error(
                 &mut state.jobs.canvas.progress,
                 "The Canvas worker disconnected",
@@ -182,6 +197,14 @@ impl JobRuntime {
             );
         }
         if finished || disconnected {
+            record_history(
+                state,
+                "canvas",
+                state.jobs.canvas.progress.clone(),
+                parameters,
+                history_outputs,
+                history_error,
+            );
             self.canvas = None;
             state.jobs.canvas.cancellation = None;
         }
@@ -203,6 +226,7 @@ impl JobRuntime {
             GpuLock::from_paths(&state.paths),
             Arc::new(FailClosedAgeEstimator),
         );
+        let parameters = serde_json::to_value(&job.config).unwrap_or(Value::Null);
         let (sender, receiver) = mpsc::unbounded_channel();
         let (progress, mut worker_events) = mpsc::unbounded_channel();
         let event_sender = sender.clone();
@@ -220,12 +244,22 @@ impl JobRuntime {
                 .map_err(|error| error.to_string());
             let _ = sender.send(LoraEvent::Finished(result));
         });
-        self.lora = Some(ActiveJob { receiver });
+        self.lora = Some(ActiveJob {
+            receiver,
+            parameters,
+        });
     }
 
     fn poll_lora(&mut self, state: &mut AppState) {
         let mut disconnected = false;
         let mut finished = false;
+        let mut history_outputs = Vec::new();
+        let mut history_error = None;
+        let parameters = self
+            .lora
+            .as_ref()
+            .map(|active| active.parameters.clone())
+            .unwrap_or(Value::Null);
         if let Some(active) = &mut self.lora {
             loop {
                 match active.receiver.try_recv() {
@@ -252,6 +286,12 @@ impl JobRuntime {
                         finished = true;
                         match result {
                             Ok(result) => {
+                                history_outputs = result
+                                    .checkpoints
+                                    .iter()
+                                    .chain(result.previews.iter())
+                                    .cloned()
+                                    .collect();
                                 state.jobs.lora.telemetry.record_lora_result(
                                     result.checkpoints.clone(),
                                     result.previews.clone(),
@@ -273,6 +313,7 @@ impl JobRuntime {
                                 state.success_toast("LoRA training completed");
                             }
                             Err(error) => {
+                                history_error = Some(error.clone());
                                 finish_image_error(
                                     &mut state.jobs.lora.progress,
                                     &error,
@@ -290,6 +331,7 @@ impl JobRuntime {
             }
         }
         if disconnected && !finished {
+            history_error = Some("The LoRA training worker disconnected".into());
             finish_image_error(
                 &mut state.jobs.lora.progress,
                 "The LoRA training worker disconnected",
@@ -297,6 +339,14 @@ impl JobRuntime {
             );
         }
         if finished || disconnected {
+            record_history(
+                state,
+                "lora",
+                state.jobs.lora.progress.clone(),
+                parameters,
+                history_outputs,
+                history_error,
+            );
             self.lora = None;
             state.jobs.lora.cancellation = None;
         }
@@ -334,6 +384,15 @@ impl JobRuntime {
             }),
             parameters: Default::default(),
         };
+        let parameters = serde_json::to_value(crate::jobs::VoiceJobParameters {
+            config: request.config.clone(),
+            output_root: request
+                .output_dir
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+        })
+        .unwrap_or(Value::Null);
         let cancellation = request.cancellation;
         let (sender, receiver) = mpsc::unbounded_channel();
         runtime.spawn(async move {
@@ -341,12 +400,22 @@ impl JobRuntime {
                 run_voice_worker(supervisor, worker_request, cancellation, sender.clone()).await;
             let _ = sender.send(VoiceEvent::Finished(result));
         });
-        self.voice = Some(ActiveJob { receiver });
+        self.voice = Some(ActiveJob {
+            receiver,
+            parameters,
+        });
     }
 
     fn poll_voice(&mut self, state: &mut AppState) {
         let mut disconnected = false;
         let mut finished = false;
+        let mut history_outputs = Vec::new();
+        let mut history_error = None;
+        let parameters = self
+            .voice
+            .as_ref()
+            .map(|active| active.parameters.clone())
+            .unwrap_or(Value::Null);
         if let Some(active) = &mut self.voice {
             loop {
                 match active.receiver.try_recv() {
@@ -369,6 +438,7 @@ impl JobRuntime {
                         finished = true;
                         match result {
                             Ok(result) => {
+                                history_outputs = result.artifacts.clone();
                                 state
                                     .jobs
                                     .voice
@@ -396,6 +466,7 @@ impl JobRuntime {
                                 state.success_toast("Voice training completed");
                             }
                             Err(error) => {
+                                history_error = Some(error.clone());
                                 finish_voice_error(state, &error);
                             }
                         }
@@ -409,9 +480,18 @@ impl JobRuntime {
             }
         }
         if disconnected && !finished {
+            history_error = Some("The voice training worker disconnected".into());
             finish_voice_error(state, "The voice training worker disconnected");
         }
         if finished || disconnected {
+            record_history(
+                state,
+                "voice",
+                state.jobs.voice.progress.clone(),
+                parameters,
+                history_outputs,
+                history_error,
+            );
             self.voice = None;
             state.jobs.voice.cancellation = None;
         }
@@ -427,6 +507,10 @@ impl JobRuntime {
         let Some(cancellation) = state.jobs.dubbing.cancellation.clone() else {
             return;
         };
+        let parameters = serde_json::to_value(crate::jobs::DubbingJobParameters {
+            checkpoint_path: checkpoint.clone(),
+        })
+        .unwrap_or(Value::Null);
         let worker = DubbingWorkerBridge::new(
             python_worker_spec("dubbing_worker.py"),
             GpuLock::from_paths(&state.paths),
@@ -442,6 +526,14 @@ impl JobRuntime {
                 if let Some(progress) = &mut state.jobs.dubbing.progress {
                     progress.fail(error.to_string(), Instant::now());
                 }
+                record_history(
+                    state,
+                    "dubbing",
+                    state.jobs.dubbing.progress.clone(),
+                    parameters,
+                    Vec::new(),
+                    Some(error.to_string()),
+                );
                 return;
             }
         };
@@ -456,12 +548,22 @@ impl JobRuntime {
                 .map_err(|error| error.to_string());
             let _ = sender.send(DubbingEvent::Finished(Box::new(result)));
         });
-        self.dubbing = Some(ActiveJob { receiver });
+        self.dubbing = Some(ActiveJob {
+            receiver,
+            parameters,
+        });
     }
 
     fn poll_dubbing(&mut self, state: &mut AppState) {
         let mut disconnected = false;
         let mut finished = false;
+        let mut history_outputs = Vec::new();
+        let mut history_error = None;
+        let parameters = self
+            .dubbing
+            .as_ref()
+            .map(|active| active.parameters.clone())
+            .unwrap_or(Value::Null);
         if let Some(active) = &mut self.dubbing {
             loop {
                 match active.receiver.try_recv() {
@@ -508,6 +610,7 @@ impl JobRuntime {
                         finished = true;
                         match *result {
                             Ok(job) => {
+                                history_outputs = vec![job.config.output_path.clone()];
                                 state.dubbing.state = Some(job);
                                 state.dubbing.notice = Some("Dubbing pipeline completed".into());
                                 if let Some(progress) = &mut state.jobs.dubbing.progress {
@@ -517,6 +620,9 @@ impl JobRuntime {
                                 state.success_toast("Dubbing pipeline completed");
                             }
                             Err(error) => {
+                                if !error.to_ascii_lowercase().contains("cancel") {
+                                    history_error = Some(error.clone());
+                                }
                                 if let Ok(job) =
                                     DubbingJobState::load(state.dubbing.checkpoint_path.trim())
                                 {
@@ -542,12 +648,21 @@ impl JobRuntime {
             }
         }
         if disconnected && !finished {
+            history_error = Some("The dubbing worker disconnected".into());
             state.dubbing.notice = Some("The dubbing worker disconnected".into());
             if let Some(progress) = &mut state.jobs.dubbing.progress {
                 progress.fail("The dubbing worker disconnected", Instant::now());
             }
         }
         if finished || disconnected {
+            record_history(
+                state,
+                "dubbing",
+                state.jobs.dubbing.progress.clone(),
+                parameters,
+                history_outputs,
+                history_error,
+            );
             self.dubbing = None;
             state.jobs.dubbing.cancellation = None;
         }
@@ -582,7 +697,17 @@ impl JobRuntime {
                     result,
                 })));
             });
-            self.downloads.insert(id, ActiveJob { receiver });
+            let parameters = serde_json::to_value(crate::jobs::DownloadJobParameters::from(
+                &state.jobs.downloads[&id].job,
+            ))
+            .unwrap_or(Value::Null);
+            self.downloads.insert(
+                id,
+                ActiveJob {
+                    receiver,
+                    parameters,
+                },
+            );
         }
     }
 
@@ -635,6 +760,7 @@ impl JobRuntime {
                     }
                     Ok(DownloadEvent::Finished(finished)) => {
                         let DownloadFinished { job, result } = *finished;
+                        let mut history_error = None;
                         if let Some(download) = state.jobs.downloads.get_mut(id) {
                             if let Some(job) = job {
                                 download.downloaded_bytes = job.downloaded_bytes;
@@ -656,11 +782,28 @@ impl JobRuntime {
                                     {
                                         download.progress.cancel(Instant::now());
                                     } else {
+                                        history_error = Some(error.clone());
                                         download.progress.fail(error.clone(), Instant::now());
                                     }
                                     state.models.notice = Some(error);
                                 }
                             }
+                        }
+                        if let Some(download) = state.jobs.downloads.get(id) {
+                            let output_paths =
+                                if download.progress.status == crate::ui::JobStatus::Completed {
+                                    vec![download.job.destination.clone()]
+                                } else {
+                                    Vec::new()
+                                };
+                            record_history(
+                                state,
+                                "download",
+                                Some(download.progress.clone()),
+                                active.parameters.clone(),
+                                output_paths,
+                                history_error,
+                            );
                         }
                         completed.push(*id);
                         break;
@@ -673,17 +816,48 @@ impl JobRuntime {
                 }
             }
             if disconnected {
-                if let Some(download) = state.jobs.downloads.get_mut(id) {
+                let progress = if let Some(download) = state.jobs.downloads.get_mut(id) {
                     download
                         .progress
                         .fail("The download worker disconnected", Instant::now());
-                }
+                    Some(download.progress.clone())
+                } else {
+                    None
+                };
+                record_history(
+                    state,
+                    "download",
+                    progress,
+                    active.parameters.clone(),
+                    Vec::new(),
+                    Some("The download worker disconnected".into()),
+                );
                 completed.push(*id);
             }
         }
         for id in completed {
             self.downloads.remove(&id);
         }
+    }
+}
+
+fn record_history(
+    state: &mut AppState,
+    kind: &str,
+    progress: Option<crate::ui::JobProgress>,
+    parameters: Value,
+    output_paths: Vec<PathBuf>,
+    error: Option<String>,
+) {
+    let Some(progress) = progress else {
+        return;
+    };
+    if let Err(save_error) =
+        state
+            .jobs
+            .record_terminal(kind, &progress, parameters, output_paths, error.as_deref())
+    {
+        state.error_toast(format!("Unable to save job history: {save_error}"));
     }
 }
 

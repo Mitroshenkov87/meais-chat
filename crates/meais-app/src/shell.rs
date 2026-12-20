@@ -11,6 +11,7 @@ use tokio::runtime::Runtime;
 use crate::control::{ControlServer, PendingControl};
 use crate::icons::{icon_button, icon_button_with_shortcut, paint_icon, OrbIcon};
 use crate::job_runtime::JobRuntime;
+use crate::session::SessionManager;
 use crate::shortcuts::{shortcut_tooltip, ShortcutId, SHORTCUTS};
 use crate::state::{AppState, ChatControl, ChatSendRequest, Overlay, StudioTab};
 use crate::theme::{
@@ -28,6 +29,7 @@ pub struct MeaisApp {
     sidecar: Option<LlamaSidecar>,
     active_chat: Option<ActiveChat>,
     job_runtime: JobRuntime,
+    pub(crate) session: SessionManager,
     last_status_refresh: Instant,
     last_active_tab: StudioTab,
     tab_fade: Fade,
@@ -58,7 +60,8 @@ impl MeaisApp {
             .build()?;
         let (control_server, control_receiver) =
             ControlServer::start(paths.clone(), creation.egui_ctx.clone())?;
-        let state = AppState::new(paths);
+        let mut state = AppState::new(paths);
+        let session = SessionManager::initialize(&state.paths.clone(), &mut state)?;
         let now = Instant::now();
         let last_active_tab = state.active_tab;
         Ok(Self {
@@ -67,6 +70,7 @@ impl MeaisApp {
             sidecar: None,
             active_chat: None,
             job_runtime: JobRuntime::default(),
+            session,
             last_status_refresh: now,
             last_active_tab,
             tab_fade: Fade::finished(now, TAB_CHANGE),
@@ -202,10 +206,22 @@ impl MeaisApp {
                     }
                     ui.add_space(SPACE_2);
                 }
-                let footer_height = if collapsed { 128.0 } else { 176.0 };
+                let footer_height = if collapsed { 176.0 } else { 224.0 };
                 let footer_space =
                     ctx.content_rect().bottom() - SPACE_3 - ui.cursor().top() - footer_height;
                 ui.add_space(footer_space.max(0.0));
+                if navigation_item(
+                    ui,
+                    OrbIcon::Info,
+                    "Job log",
+                    "Job log",
+                    None,
+                    self.state.overlay == Some(Overlay::JobLog),
+                    collapsed,
+                ) {
+                    self.state.toggle_overlay(Overlay::JobLog);
+                }
+                ui.add_space(SPACE_2);
                 if navigation_item(
                     ui,
                     OrbIcon::Models,
@@ -504,11 +520,12 @@ impl MeaisApp {
                 crate::shortcuts::show_overlay(ctx, &mut self.state, opacity);
                 return;
             }
-            Overlay::Models | Overlay::Settings => {}
+            Overlay::Models | Overlay::JobLog | Overlay::Settings => {}
         }
         let mut open = true;
         let title = match overlay {
             Overlay::Models => "Model Manager · MDL",
+            Overlay::JobLog => "Job log",
             Overlay::Settings => "Theme & Settings",
             Overlay::CommandPalette | Overlay::Shortcuts => unreachable!(),
         };
@@ -540,12 +557,41 @@ impl MeaisApp {
                         &self.state.hardware,
                         self.state.settings.reduce_motion,
                     ),
-                    Overlay::Settings => views::settings::show(ui, &mut self.state),
+                    Overlay::JobLog => views::job_log::show(ui, &mut self.state),
+                    Overlay::Settings => {
+                        if let Some(action) = views::settings::show(ui, &mut self.state) {
+                            self.apply_settings_action(action);
+                        }
+                    }
                     Overlay::CommandPalette | Overlay::Shortcuts => unreachable!(),
                 }
             });
         if !open {
             self.state.close_overlay();
+        }
+    }
+
+    fn apply_settings_action(&mut self, action: views::settings::SettingsAction) {
+        use views::settings::SettingsAction;
+
+        let result = match action {
+            SettingsAction::SaveSession => self
+                .session
+                .save_now(&mut self.state)
+                .map_err(|error| error.to_string()),
+            SettingsAction::RestoreSession if self.state.jobs.has_running_jobs() => {
+                Err("Wait for running jobs to finish before restoring a session".into())
+            }
+            SettingsAction::RestoreSession => self.session.restore_now(&mut self.state),
+            SettingsAction::DiscardRestore => self.session.discard(&mut self.state),
+        };
+        match result {
+            Ok(_) => {
+                if action == SettingsAction::SaveSession {
+                    self.state.success_toast("Session saved");
+                }
+            }
+            Err(error) => self.state.error_toast(error),
         }
     }
 
@@ -728,6 +774,7 @@ impl eframe::App for MeaisApp {
         self.central(ui);
         self.overlays(&ctx);
         self.state.toasts.show(&ctx, self.state.reduce_motion());
+        self.session.poll(&mut self.state);
         paint_focus_ring(&ctx);
         ctx.request_repaint_after(
             if self.active_chat.is_some()
@@ -739,6 +786,12 @@ impl eframe::App for MeaisApp {
                 Duration::from_millis(500)
             },
         );
+    }
+}
+
+impl Drop for MeaisApp {
+    fn drop(&mut self) {
+        self.session.clean_shutdown(&mut self.state);
     }
 }
 

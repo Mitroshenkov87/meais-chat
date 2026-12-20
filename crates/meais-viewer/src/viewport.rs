@@ -387,12 +387,7 @@ impl ShortcutBinding {
         })
     }
 
-    pub fn with_modifiers(
-        mut self,
-        control: bool,
-        alt: bool,
-        shift: bool,
-    ) -> Self {
+    pub fn with_modifiers(mut self, control: bool, alt: bool, shift: bool) -> Self {
         self.control = control;
         self.alt = alt;
         self.shift = shift;
@@ -402,7 +397,37 @@ impl ShortcutBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutMap {
+    #[serde(with = "shortcut_bindings")]
     bindings: BTreeMap<ShortcutBinding, ShortcutAction>,
+}
+
+mod shortcut_bindings {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{ShortcutAction, ShortcutBinding};
+
+    pub fn serialize<S>(
+        bindings: &std::collections::BTreeMap<ShortcutBinding, ShortcutAction>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        bindings.iter().collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<std::collections::BTreeMap<ShortcutBinding, ShortcutAction>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(
+            Vec::<(ShortcutBinding, ShortcutAction)>::deserialize(deserializer)?
+                .into_iter()
+                .collect(),
+        )
+    }
 }
 
 impl ShortcutMap {
@@ -451,7 +476,11 @@ impl Default for ShortcutMap {
             ("0", Some((true, false, false)), ShortcutAction::FitToWindow),
             ("1", Some((true, false, false)), ShortcutAction::ActualSize),
             ("r", None, ShortcutAction::RotateClockwise),
-            ("r", Some((false, false, true)), ShortcutAction::RotateCounterClockwise),
+            (
+                "r",
+                Some((false, false, true)),
+                ShortcutAction::RotateCounterClockwise,
+            ),
             ("h", None, ShortcutAction::FlipHorizontal),
             ("v", None, ShortcutAction::FlipVertical),
             ("space", None, ShortcutAction::ToggleSlideshow),
@@ -550,11 +579,7 @@ impl ViewportState {
         self.pan.validate()
     }
 
-    pub fn effective_scale(
-        &self,
-        image: ImageDimensions,
-        window: ImageDimensions,
-    ) -> f32 {
+    pub fn effective_scale(&self, image: ImageDimensions, window: ImageDimensions) -> f32 {
         if image.width == 0 || image.height == 0 || window.width == 0 || window.height == 0 {
             return 1.0;
         }
@@ -583,7 +608,12 @@ impl ViewportState {
         Ok(scale)
     }
 
-    pub fn zoom_by(&mut self, factor: f32, image: ImageDimensions, window: ImageDimensions) -> Result<f32> {
+    pub fn zoom_by(
+        &mut self,
+        factor: f32,
+        image: ImageDimensions,
+        window: ImageDimensions,
+    ) -> Result<f32> {
         let current = self.effective_scale(image, window);
         self.set_custom_zoom(current * factor)
     }
@@ -693,11 +723,20 @@ mod tests {
     #[test]
     fn fit_modes_account_for_rotation() {
         let mut viewport = ViewportState::default();
-        assert_eq!(viewport.effective_scale(dimensions(200, 100), dimensions(100, 100)), 0.5);
+        assert_eq!(
+            viewport.effective_scale(dimensions(200, 100), dimensions(100, 100)),
+            0.5
+        );
         viewport.rotation = Rotation::Deg90;
-        assert_eq!(viewport.effective_scale(dimensions(200, 100), dimensions(100, 100)), 0.5);
+        assert_eq!(
+            viewport.effective_scale(dimensions(200, 100), dimensions(100, 100)),
+            0.5
+        );
         viewport.zoom = ZoomMode::ActualSize;
-        assert_eq!(viewport.effective_scale(dimensions(200, 100), dimensions(100, 100)), 1.0);
+        assert_eq!(
+            viewport.effective_scale(dimensions(200, 100), dimensions(100, 100)),
+            1.0
+        );
     }
 
     #[test]
@@ -707,7 +746,9 @@ mod tests {
         viewport
             .zoom_wheel(1_000_000.0, dimensions(100, 100), dimensions(100, 100))
             .expect("wheel zoom");
-        assert!(matches!(viewport.zoom, ZoomMode::Custom(scale) if scale == viewport.zoom_step.powf(10.0) && scale < viewport.max_zoom));
+        assert!(
+            matches!(viewport.zoom, ZoomMode::Custom(scale) if scale == viewport.zoom_step.powf(10.0) && scale < viewport.max_zoom)
+        );
         for _ in 0..10 {
             viewport
                 .zoom_wheel(1_000_000.0, dimensions(100, 100), dimensions(100, 100))
@@ -753,6 +794,19 @@ mod tests {
         slideshow.loop_playback = true;
         slideshow.resume();
         assert_eq!(slideshow.next(), Some(0));
+    }
+
+    #[test]
+    fn shortcut_bindings_round_trip_as_json_arrays() {
+        let mut shortcuts = ShortcutMap::default();
+        let binding = ShortcutBinding::new("K")
+            .expect("key")
+            .with_modifiers(true, false, false);
+        shortcuts.bind(binding.clone(), ShortcutAction::ActualSize);
+        let json = serde_json::to_string(&shortcuts).expect("JSON shortcuts");
+        assert!(json.contains("\"key\":\"k\""));
+        let restored: ShortcutMap = serde_json::from_str(&json).expect("restore shortcuts");
+        assert_eq!(restored.action(&binding), Some(ShortcutAction::ActualSize));
     }
 
     #[test]

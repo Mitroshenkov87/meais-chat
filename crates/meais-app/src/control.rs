@@ -205,6 +205,7 @@ pub fn handle_pending(app: &mut MeaisApp, pending: PendingControl, ctx: &egui::C
         return;
     }
     if request.command == "quit" {
+        app.session.clean_shutdown(&mut app.state);
         let _ = reply.send(ControlResponse::success(json!({"quitting": true})));
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         return;
@@ -226,6 +227,21 @@ fn dispatch_request(
         "notify" => notify(app, &request.args),
         "set" => set_setting(app, &request.args),
         "jobs.list" => Ok(json!({"jobs": app.state.jobs.snapshots()})),
+        "jobs.history" => Ok(json!({
+            "entries": app.state.jobs.history.clone(),
+            "count": app.state.jobs.history.len(),
+        })),
+        "jobs.history.clear" => app
+            .state
+            .jobs
+            .clear_history()
+            .map(|()| json!({"cleared": true}))
+            .map_err(|error| error.to_string()),
+        "jobs.retry" => string_arg(&request.args, "id").and_then(|id| {
+            app.state
+                .retry_job(id)
+                .map(|new_id| json!({"retried": id, "job_id": new_id}))
+        }),
         "jobs.status" => string_arg(&request.args, "id").and_then(|id| {
             app.state
                 .jobs
@@ -300,13 +316,17 @@ fn open_screen(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
             reject_path(screen, path)?;
             app.state.overlay = Some(Overlay::Models);
         }
+        "jobs" => {
+            reject_path(screen, path)?;
+            app.state.overlay = Some(Overlay::JobLog);
+        }
         "settings" => {
             reject_path(screen, path)?;
             app.state.overlay = Some(Overlay::Settings);
         }
         _ => {
             return Err(format!(
-                "Unknown screen `{screen}`; expected chat, books, canvas, forge, dubbing, viewer, models, or settings"
+                "Unknown screen `{screen}`; expected chat, books, canvas, forge, dubbing, viewer, models, jobs, or settings"
             ));
         }
     }
@@ -326,6 +346,7 @@ fn status(app: &MeaisApp) -> Value {
     let overlay = state.overlay.map(overlay_name);
     let screen = match state.overlay {
         Some(Overlay::Models) => "models",
+        Some(Overlay::JobLog) => "jobs",
         Some(Overlay::Settings) => "settings",
         _ => tab_name(state.active_tab),
     };
@@ -352,8 +373,10 @@ fn status(app: &MeaisApp) -> Value {
             "viewer_inspector": state.viewer.inspector_open,
         },
         "reduce_motion": state.reduce_motion(),
+        "autosave": app.session.status(state),
         "toasts": toasts,
         "jobs": state.jobs.snapshots(),
+        "job_history_count": state.jobs.history.len(),
         "selected_paths": {
             "chat_session": state.chat.selected_session,
             "books_source": state.books.source_path,
@@ -385,6 +408,7 @@ fn tab_name(tab: StudioTab) -> &'static str {
 fn overlay_name(overlay: Overlay) -> &'static str {
     match overlay {
         Overlay::Models => "models",
+        Overlay::JobLog => "jobs",
         Overlay::Settings => "settings",
         Overlay::CommandPalette => "command-palette",
         Overlay::Shortcuts => "shortcuts",
@@ -425,6 +449,11 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
         description: "Show keyboard shortcuts",
     },
     ActionSpec {
+        name: "retry-job",
+        usage: "retry-job <id>",
+        description: "Retry a saved job with its original parameters and current validation",
+    },
+    ActionSpec {
         name: "cancel-job",
         usage: "cancel-job <id>",
         description: "Cancel a running GUI job",
@@ -454,18 +483,37 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
         usage: "dismiss-toasts",
         description: "Dismiss all visible notifications",
     },
+    ActionSpec {
+        name: "save-session",
+        usage: "save-session",
+        description: "Atomically save the current workspace session",
+    },
+    ActionSpec {
+        name: "restore-session",
+        usage: "restore-session",
+        description: "Restore the saved workspace session when no jobs are running",
+    },
+    ActionSpec {
+        name: "discard-restore",
+        usage: "discard-restore",
+        description: "Discard the saved session and its backup",
+    },
 ];
 
 #[derive(Debug, PartialEq, Eq)]
 enum NamedAction {
     App(AppAction),
     CommandPalette,
+    RetryJob(String),
     CancelJob(String),
     ValidateForge,
     StartTraining,
     SendChat(String),
     SelectImage(PathBuf),
     DismissToasts,
+    SaveSession,
+    RestoreSession,
+    DiscardRestore,
 }
 
 fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
@@ -485,6 +533,10 @@ fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
         "validate-forge" => no_args(NamedAction::ValidateForge),
         "start-training" => no_args(NamedAction::StartTraining),
         "dismiss-toasts" => no_args(NamedAction::DismissToasts),
+        "save-session" => no_args(NamedAction::SaveSession),
+        "restore-session" => no_args(NamedAction::RestoreSession),
+        "discard-restore" => no_args(NamedAction::DiscardRestore),
+        "retry-job" => one_arg(name, args).map(|id| NamedAction::RetryJob(id.into())),
         "cancel-job" => one_arg(name, args).map(|id| NamedAction::CancelJob(id.into())),
         "send-chat" => one_arg(name, args).map(|text| NamedAction::SendChat(text.into())),
         "select-image" => one_arg(name, args).map(|path| NamedAction::SelectImage(path.into())),
@@ -525,6 +577,10 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
         NamedAction::CommandPalette => {
             app.state.open_command_palette();
             Ok(json!({"action": name}))
+        }
+        NamedAction::RetryJob(id) => {
+            let job_id = app.state.retry_job(&id)?;
+            Ok(json!({"action": name, "retried": id, "job_id": job_id}))
         }
         NamedAction::CancelJob(id) => {
             if app.state.jobs.cancel_by_id(&id) {
@@ -581,6 +637,24 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
             app.state.toasts.clear();
             Ok(json!({"action": name}))
         }
+        NamedAction::SaveSession => {
+            let data = app
+                .session
+                .save_now(&mut app.state)
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"action": name, "session": data}))
+        }
+        NamedAction::RestoreSession => {
+            if app.state.jobs.has_running_jobs() {
+                return Err("Wait for running jobs to finish before restoring a session".into());
+            }
+            let data = app.session.restore_now(&mut app.state)?;
+            Ok(json!({"action": name, "session": data}))
+        }
+        NamedAction::DiscardRestore => {
+            let data = app.session.discard(&mut app.state)?;
+            Ok(json!({"action": name, "session": data}))
+        }
     }
 }
 
@@ -608,9 +682,13 @@ fn set_setting(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
         }
         "left-panel" => app.state.sidebar_collapsed = !parse_open(value)?,
         "right-panel" => app.state.set_right_panel_collapsed(!parse_open(value)?),
+        "autosave" => app.state.settings.autosave_enabled = parse_bool(value)?,
+        "autosave-interval" => {
+            app.state.settings.autosave_interval_seconds = parse_autosave_interval(value)?;
+        }
         _ => {
             return Err(format!(
-                "Unknown setting `{setting}`; expected reduce-motion, left-panel, or right-panel"
+                "Unknown setting `{setting}`; expected reduce-motion, left-panel, right-panel, autosave, or autosave-interval"
             ));
         }
     }
@@ -622,6 +700,17 @@ fn parse_bool(value: &str) -> Result<bool, String> {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(format!("Expected true or false, got `{value}`")),
+    }
+}
+
+fn parse_autosave_interval(value: &str) -> Result<u64, String> {
+    let seconds = value
+        .parse::<u64>()
+        .map_err(|error| format!("Expected an autosave interval in seconds: {error}"))?;
+    if (5..=3_600).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err("Autosave interval must be between 5 and 3600 seconds".into())
     }
 }
 
@@ -696,7 +785,7 @@ mod tests {
     fn registry_entries_parse_with_their_documented_arity() {
         for spec in ACTION_REGISTRY {
             let args = match spec.name {
-                "cancel-job" => vec!["job-id".into()],
+                "retry-job" | "cancel-job" => vec!["job-id".into()],
                 "send-chat" => vec!["hello".into()],
                 "select-image" => vec!["image.png".into()],
                 _ => Vec::new(),
@@ -717,5 +806,9 @@ mod tests {
         assert!(parse_bool("yes").is_err());
         assert_eq!(parse_open("closed"), Ok(false));
         assert!(parse_open("false").is_err());
+        assert_eq!(parse_autosave_interval("5"), Ok(5));
+        assert_eq!(parse_autosave_interval("3600"), Ok(3_600));
+        assert!(parse_autosave_interval("4").is_err());
+        assert!(parse_autosave_interval("soon").is_err());
     }
 }

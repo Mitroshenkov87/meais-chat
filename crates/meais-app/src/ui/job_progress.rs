@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::theme::{
@@ -24,6 +25,7 @@ pub struct JobProgress {
     pub fraction: Option<f32>,
     pub status: JobStatus,
     started_at: Instant,
+    started_wall_at: DateTime<Utc>,
     finished_at: Option<Instant>,
 }
 
@@ -45,6 +47,7 @@ impl JobProgress {
             fraction: None,
             status: JobStatus::Queued,
             started_at: now,
+            started_wall_at: Utc::now(),
             finished_at: None,
         }
     }
@@ -84,6 +87,10 @@ impl JobProgress {
 
     pub fn is_running(&self) -> bool {
         matches!(self.status, JobStatus::Queued | JobStatus::Running)
+    }
+
+    pub fn started_wall_at(&self) -> DateTime<Utc> {
+        self.started_wall_at
     }
 
     pub fn elapsed_at(&self, now: Instant) -> Duration {

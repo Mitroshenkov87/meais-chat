@@ -6,4 +6,5 @@ pub mod gui;
 pub mod images;
 pub mod jobs;
 pub mod models;
+pub mod session;
 pub mod viewer;
