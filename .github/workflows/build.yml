@@ -1,0 +1,90 @@
+# Builds the MEAIS Chat desktop app and CLI on free GitHub-hosted runners.
+# The public repository uses standard runners at no cost. No secrets are used.
+# Windows and Linux release binaries are uploaded as workflow artifacts.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build (${{ matrix.os }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - name: Build release
+        run: cargo build --release --locked -p meais-app -p meais-cli
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/meais-chat
+          cp "target/release/meais-app${{ matrix.exe }}" dist/meais-chat/
+          cp "target/release/meais${{ matrix.exe }}" dist/meais-chat/
+          cp -r assets dist/meais-chat/
+          cp -r workers dist/meais-chat/
+          cp LICENSE README.md ATTRIBUTION.md dist/meais-chat/
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "meais-chat-${{ matrix.target }}.zip" meais-chat >/dev/null
+          else
+            tar -czf "meais-chat-${{ matrix.target }}.tar.gz" meais-chat
+          fi
+          ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meais-chat-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
