@@ -314,7 +314,11 @@ pub fn is_supported_image(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    static NEXT_TEST_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn fitted_images_keep_aspect_ratio_and_stay_inside_the_tile() {
@@ -330,7 +334,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "meais-thumbnail-test-{}-{}.png",
             std::process::id(),
-            std::thread::current().name().unwrap_or("unnamed")
+            NEXT_TEST_FILE_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let image = image::RgbaImage::from_pixel(320, 160, image::Rgba([20, 40, 60, 255]));
         image.save(&path).expect("save test image");

@@ -204,16 +204,20 @@ pub fn drop_notice(selection: &DropSelection, subject: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    static NEXT_TEST_DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
 
     struct TestDirectory(PathBuf);
 
     impl TestDirectory {
         fn new(name: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
-                "meais-drop-{name}-{}-{:?}",
+                "meais-drop-{name}-{}-{}",
                 std::process::id(),
-                std::thread::current().id()
+                NEXT_TEST_DIRECTORY_ID.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&path).expect("test directory");
             Self(path)
