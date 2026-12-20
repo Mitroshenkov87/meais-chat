@@ -42,6 +42,7 @@ enum Command {
     Gui(commands::gui::GuiArgs),
     Jobs(commands::jobs::JobsArgs),
     Session(commands::session::SessionArgs),
+    Setup(commands::setup::SetupArgs),
     Doctor(commands::doctor::DoctorArgs),
 }
 
@@ -57,6 +58,7 @@ impl Command {
             Self::Gui(_) => "gui",
             Self::Jobs(_) => "jobs",
             Self::Session(_) => "session",
+            Self::Setup(_) => "setup",
             Self::Doctor(_) => "doctor",
         }
     }
@@ -85,6 +87,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Gui(args) => commands::gui::run(args, &paths, cli.json).await,
         Command::Jobs(args) => commands::jobs::run(args, &paths, cli.json).await,
         Command::Session(args) => commands::session::run(args, &paths, cli.json).await,
+        Command::Setup(args) => commands::setup::run(args, &paths, cli.json).await,
         Command::Doctor(args) => commands::doctor::run(args, &paths, cli.json).await,
     }
 }
@@ -126,6 +129,24 @@ mod tests {
             vec!["meais", "gui", "set", "language", "en"],
             vec!["meais", "gui", "set", "language", "ru"],
             vec!["meais", "gui", "action", "toggle-language"],
+            vec!["meais", "gui", "open", "setup-wizard"],
+            vec!["meais", "gui", "action", "open-setup-wizard"],
+            vec!["meais", "gui", "action", "wizard-next"],
+            vec!["meais", "gui", "action", "wizard-back"],
+            vec!["meais", "gui", "action", "wizard-skip"],
+            vec!["meais", "gui", "action", "wizard-finish"],
+            vec!["meais", "gui", "action", "wizard-download-ffmpeg"],
+            vec![
+                "meais",
+                "gui",
+                "action",
+                "wizard-download-model",
+                "z-image-turbo",
+            ],
+            vec!["meais", "gui", "action", "wizard-example", "viewer"],
+            vec!["meais", "setup", "status", "--json"],
+            vec!["meais", "setup", "reset", "--json"],
+            vec!["meais", "setup", "plan", "--json"],
         ] {
             Cli::try_parse_from(arguments).expect("new CLI command should parse");
         }

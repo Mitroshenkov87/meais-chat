@@ -53,6 +53,19 @@ pub struct DubbingRuntimeState {
     pub(crate) pending_checkpoint: Option<PathBuf>,
 }
 
+pub struct FfmpegJobRequest {
+    pub id: Uuid,
+    pub tools: PathBuf,
+    pub cancellation: DubbingCancellationToken,
+}
+
+#[derive(Default)]
+pub struct FfmpegJobState {
+    pub progress: Option<JobProgress>,
+    pub cancellation: Option<DubbingCancellationToken>,
+    pub(crate) pending: Option<FfmpegJobRequest>,
+}
+
 pub struct DownloadViewState {
     pub job: DownloadJob,
     pub progress: JobProgress,
@@ -110,6 +123,11 @@ pub struct DubbingJobParameters {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FfmpegJobParameters {
+    pub tools: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadJobParameters {
     pub model_id: String,
     pub url: String,
@@ -135,6 +153,7 @@ pub struct JobsState {
     pub lora: LoraJobState,
     pub voice: VoiceJobState,
     pub dubbing: DubbingRuntimeState,
+    pub ffmpeg: FfmpegJobState,
     pub downloads: BTreeMap<Uuid, DownloadViewState>,
     pub download_form: DownloadFormState,
     pub history: Vec<JobHistoryEntry>,
@@ -151,6 +170,7 @@ impl Default for JobsState {
             lora: LoraJobState::default(),
             voice: VoiceJobState::default(),
             dubbing: DubbingRuntimeState::default(),
+            ffmpeg: FfmpegJobState::default(),
             downloads: BTreeMap::new(),
             download_form: DownloadFormState::default(),
             history: Vec::new(),
@@ -361,6 +381,38 @@ impl JobsState {
         }
     }
 
+    pub fn start_ffmpeg(&mut self, tools: PathBuf) -> Result<Uuid, String> {
+        if self
+            .ffmpeg
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return Err("ffmpeg installation is already running".into());
+        }
+        let id = Uuid::new_v4();
+        let cancellation = DubbingCancellationToken::new();
+        self.ffmpeg.cancellation = Some(cancellation.clone());
+        self.ffmpeg.progress = Some(JobProgress::start_with_id(
+            id.to_string(),
+            "ffmpeg installation",
+            "Waiting for the ffmpeg installer",
+            Instant::now(),
+        ));
+        self.ffmpeg.pending = Some(FfmpegJobRequest {
+            id,
+            tools,
+            cancellation,
+        });
+        Ok(id)
+    }
+
+    pub fn cancel_ffmpeg(&mut self) {
+        if let Some(cancellation) = &self.ffmpeg.cancellation {
+            cancellation.cancel();
+        }
+    }
+
     pub fn start_download(&mut self) -> Result<Uuid, String> {
         let expected_size = if self.download_form.expected_size.trim().is_empty() {
             None
@@ -380,17 +432,32 @@ impl JobsState {
             self.download_form.sha256.trim(),
             expected_size,
         );
+        self.queue_download(job)
+    }
+
+    pub fn queue_download(&mut self, job: DownloadJob) -> Result<Uuid, String> {
         if job.model_id.is_empty() || job.url.is_empty() || job.destination.as_os_str().is_empty() {
             return Err("Model ID, download URL, and destination are required".into());
         }
+        if self.downloads.values().any(|download| {
+            download.progress.is_running() && download.job.destination == job.destination
+        }) {
+            return Err("This file already has a running download".into());
+        }
         let id = job.id;
         let total_bytes = job.expected_size;
+        let title = job
+            .destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| format!("Downloading {} · {name}", job.model_id))
+            .unwrap_or_else(|| format!("Downloading {}", job.model_id));
         self.downloads.insert(
             id,
             DownloadViewState {
                 progress: JobProgress::start_with_id(
                     id.to_string(),
-                    format!("Downloading {}", job.model_id),
+                    title,
                     "Waiting for the download queue",
                     Instant::now(),
                 ),
@@ -420,6 +487,7 @@ impl JobsState {
             ("lora", self.lora.progress.as_ref()),
             ("voice", self.voice.progress.as_ref()),
             ("dubbing", self.dubbing.progress.as_ref()),
+            ("ffmpeg", self.ffmpeg.progress.as_ref()),
         ] {
             if let Some(progress) = progress {
                 snapshots.push(JobSnapshot::new(kind, progress, now));
@@ -449,6 +517,7 @@ impl JobsState {
             "lora" => self.cancel_lora(),
             "voice" => self.cancel_voice(),
             "dubbing" => self.cancel_dubbing(),
+            "ffmpeg" => self.cancel_ffmpeg(),
             "download" => {
                 if let Ok(id) = Uuid::parse_str(id) {
                     self.cancel_download(id);
@@ -476,6 +545,11 @@ impl JobsState {
                 .is_some_and(JobProgress::is_running)
             || self
                 .dubbing
+                .progress
+                .as_ref()
+                .is_some_and(JobProgress::is_running)
+            || self
+                .ffmpeg
                 .progress
                 .as_ref()
                 .is_some_and(JobProgress::is_running)

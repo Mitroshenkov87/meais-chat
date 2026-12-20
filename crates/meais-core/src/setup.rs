@@ -1,0 +1,418 @@
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::automode::{LORA_BASE_MODEL, TURBO_16GB_MODEL, TURBO_MODEL};
+use crate::hardware::HardwareProfile;
+use crate::mdl::{
+    LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelStore, SuiteCatalog,
+    SuiteModelDescriptor,
+};
+use crate::persistence::{
+    backup_path, read_json_with_backup, remove_with_backup, write_json_atomically,
+    write_json_with_backup,
+};
+use crate::MeaisPaths;
+
+pub const SETUP_MARKER_SCHEMA: &str = "meais-setup-wizard/1";
+pub const DEFAULT_CHAT_MODEL_ID: &str = "meais-gemma-4-12b-abliterated-q4_k_m";
+pub const DEFAULT_DUBBING_MODEL_IDS: [&str; 4] = [
+    "meais-demucs-hybrid",
+    "meais-whisper-large-v3",
+    "meais-pyannote-diarization",
+    "meais-xtts-v2",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupOutcome {
+    Completed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupMarker {
+    pub schema: String,
+    pub outcome: SetupOutcome,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SetupMarker {
+    pub fn new(outcome: SetupOutcome) -> Self {
+        Self {
+            schema: SETUP_MARKER_SCHEMA.into(),
+            outcome,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupMarkerStore {
+    path: PathBuf,
+}
+
+impl SetupMarkerStore {
+    pub fn new(paths: &MeaisPaths) -> Self {
+        Self::from_path(paths.home().join("setup").join("wizard.json"))
+    }
+
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn backup_path(&self) -> PathBuf {
+        backup_path(&self.path)
+    }
+
+    pub fn load(&self) -> io::Result<Option<SetupMarker>> {
+        match read_json_with_backup::<SetupMarker>(&self.path) {
+            Ok(recovered) if recovered.value.schema == SETUP_MARKER_SCHEMA => {
+                Ok(Some(recovered.value))
+            }
+            Ok(recovered) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported setup marker schema `{}`",
+                    recovered.value.schema
+                ),
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn record(&self, outcome: SetupOutcome) -> io::Result<SetupMarker> {
+        let marker = SetupMarker::new(outcome);
+        write_json_with_backup(&self.path, &marker)?;
+        Ok(marker)
+    }
+
+    pub fn reset(&self) -> io::Result<()> {
+        remove_with_backup(&self.path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VramTier {
+    Below16,
+    From16To23,
+    AtLeast24,
+}
+
+impl VramTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Below16 => "below16",
+            Self::From16To23 => "from16_to23",
+            Self::AtLeast24 => "at_least24",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupRecommendation {
+    pub tier: VramTier,
+    pub image_model_id: String,
+    pub image_precision: String,
+    pub image_steps: u32,
+    pub cpu_offload: bool,
+    pub chat_model_id: String,
+    pub dubbing_model_ids: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+pub fn recommend_for_vram(total_vram_mb: u64) -> SetupRecommendation {
+    const GIB_MB: u64 = 1024;
+    let (tier, image_model_id, image_precision, image_steps, cpu_offload, tier_note) =
+        if total_vram_mb < 16 * GIB_MB {
+            (
+                VramTier::Below16,
+                TURBO_MODEL,
+                "nf4",
+                6,
+                true,
+                "Use quantized Z-Image-Turbo with CPU offload, smaller images, and one GPU job at a time.",
+            )
+        } else if total_vram_mb < 24 * GIB_MB {
+            (
+                VramTier::From16To23,
+                TURBO_16GB_MODEL,
+                "fp8",
+                8,
+                false,
+                "The 16 GB Z-Image-Turbo preset fits 16 GB and leaves room for the existing chat and dubbing defaults when sections run one at a time.",
+            )
+        } else {
+            (
+                VramTier::AtLeast24,
+                LORA_BASE_MODEL,
+                "fp8",
+                28,
+                false,
+                "24 GB adds headroom for the Z-Image base model, larger images, and less aggressive offloading.",
+            )
+        };
+    SetupRecommendation {
+        tier,
+        image_model_id: image_model_id.into(),
+        image_precision: image_precision.into(),
+        image_steps,
+        cpu_offload,
+        chat_model_id: DEFAULT_CHAT_MODEL_ID.into(),
+        dubbing_model_ids: DEFAULT_DUBBING_MODEL_IDS
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        notes: vec![
+            tier_note.into(),
+            "Chat and dubbing keep their existing default models; run GPU-heavy sections separately."
+                .into(),
+        ],
+    }
+}
+
+pub fn recommendation_for_profile(profile: Option<&HardwareProfile>) -> SetupRecommendation {
+    let vram_mb = profile
+        .and_then(|profile| profile.gpus.iter().map(|gpu| gpu.total_vram_mb).max())
+        .unwrap_or(0);
+    recommend_for_vram(vram_mb)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupDownloadFile {
+    pub path: String,
+    pub destination: PathBuf,
+    pub url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupModelPlan {
+    pub id: String,
+    pub purpose: String,
+    pub installed: bool,
+    pub size_bytes: Option<u64>,
+    pub download_available: bool,
+    pub files: Vec<SetupDownloadFile>,
+}
+
+pub fn model_download_plan(
+    paths: &MeaisPaths,
+    recommendation: &SetupRecommendation,
+) -> Vec<SetupModelPlan> {
+    let catalog = SuiteCatalog::bundled().ok();
+    let store = ModelStore::new(paths.models());
+    let installed = store.list_installed().unwrap_or_default();
+    let mut purposes = Vec::new();
+    purposes.push((recommendation.chat_model_id.clone(), "Chat"));
+    purposes.extend(
+        recommendation
+            .dubbing_model_ids
+            .iter()
+            .map(|id| (id.clone(), "Dubbing")),
+    );
+    purposes.push((recommendation.image_model_id.clone(), "Images"));
+    let mut seen = BTreeSet::new();
+    purposes
+        .into_iter()
+        .filter(|(id, _)| seen.insert(id.clone()))
+        .map(|(id, purpose)| {
+            let installed = installed.iter().any(|model| model.descriptor.id == id);
+            let descriptor = catalog.as_ref().and_then(|catalog| catalog.model(&id));
+            let files = descriptor
+                .map(|descriptor| {
+                    descriptor
+                        .files
+                        .iter()
+                        .filter_map(|file| {
+                            let mirror = descriptor
+                                .mirrors
+                                .iter()
+                                .find_map(|mirror| mirror.download_url(&file.path));
+                            mirror.map(|url| SetupDownloadFile {
+                                path: file.path.clone(),
+                                destination: paths.models().join(&id).join(&file.path),
+                                url,
+                                sha256: file.sha256.clone(),
+                                size_bytes: file.size,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            SetupModelPlan {
+                id,
+                purpose: purpose.into(),
+                installed,
+                size_bytes: descriptor.map(SuiteModelDescriptor::size_bytes),
+                download_available: descriptor.is_some_and(|descriptor| {
+                    !descriptor.files.is_empty() && files.len() == descriptor.files.len()
+                }),
+                files,
+            }
+        })
+        .collect()
+}
+
+pub fn finalize_model_if_ready(paths: &MeaisPaths, model_id: &str) -> io::Result<bool> {
+    let catalog = SuiteCatalog::bundled().map_err(io::Error::other)?;
+    let Some(descriptor) = catalog.model(model_id) else {
+        return Ok(false);
+    };
+    let root = paths.models().join(model_id);
+    let ready = descriptor.files.iter().all(|file| {
+        std::fs::metadata(root.join(&file.path))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == file.size)
+    });
+    if !ready {
+        return Ok(false);
+    }
+    let model_descriptor = runtime_descriptor(descriptor);
+    write_json_atomically(
+        &root.join(crate::mdl::types::MODEL_DESCRIPTOR_FILE),
+        &model_descriptor,
+    )?;
+    Ok(true)
+}
+
+fn runtime_descriptor(descriptor: &SuiteModelDescriptor) -> ModelDescriptor {
+    let kind = match descriptor.task.as_str() {
+        "text-generation" => ModelKind::Llm,
+        "text-to-speech" => ModelKind::Tts,
+        "automatic-speech-recognition" => ModelKind::Asr,
+        "text-to-image" | "image-to-image" => ModelKind::Diffusion,
+        _ => ModelKind::Other,
+    };
+    let mut metadata = std::collections::BTreeMap::new();
+    metadata.insert(
+        "min_vram_gib".into(),
+        serde_json::Value::from(descriptor.tier.min_vram_gib),
+    );
+    metadata.insert(
+        "recommended_vram_gib".into(),
+        serde_json::Value::from(descriptor.tier.recommended_vram_gib),
+    );
+    ModelDescriptor {
+        schema: crate::mdl::types::MODEL_SCHEMA.into(),
+        id: descriptor.id.clone(),
+        name: descriptor.display_name.clone(),
+        version: "1.0.0".into(),
+        description: Some(descriptor.task.clone()),
+        kind,
+        license: LicenseInfo {
+            spdx: descriptor.license.clone(),
+            name: None,
+            url: None,
+        },
+        files: descriptor
+            .files
+            .iter()
+            .map(|file| ModelFile {
+                path: file.path.clone(),
+                sha256: file.sha256.clone(),
+                size_bytes: file.size,
+                media_type: None,
+                required: true,
+            })
+            .collect(),
+        tags: vec!["setup-wizard".into()],
+        metadata,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommendations_cover_the_vram_tiers_and_exact_boundaries() {
+        assert_eq!(recommend_for_vram(0).tier, VramTier::Below16);
+        assert_eq!(recommend_for_vram(16 * 1024 - 1).tier, VramTier::Below16);
+        let sixteen = recommend_for_vram(16 * 1024);
+        assert_eq!(sixteen.tier, VramTier::From16To23);
+        assert_eq!(sixteen.image_model_id, TURBO_16GB_MODEL);
+        assert!(!sixteen.cpu_offload);
+        assert_eq!(recommend_for_vram(23 * 1024).tier, VramTier::From16To23);
+        let twenty_four = recommend_for_vram(24 * 1024);
+        assert_eq!(twenty_four.tier, VramTier::AtLeast24);
+        assert_eq!(twenty_four.image_model_id, LORA_BASE_MODEL);
+        assert!(twenty_four.notes[0].contains("headroom"));
+
+        for recommendation in [recommend_for_vram(8 * 1024), sixteen.clone(), twenty_four] {
+            assert_eq!(recommendation.chat_model_id, DEFAULT_CHAT_MODEL_ID);
+            assert_eq!(recommendation.dubbing_model_ids, DEFAULT_DUBBING_MODEL_IDS);
+            assert!(recommendation.image_model_id.contains("z-image"));
+        }
+        assert!(recommend_for_vram(12 * 1024).cpu_offload);
+        assert_eq!(sixteen.image_steps, 8);
+    }
+
+    #[test]
+    fn completion_and_skip_markers_survive_reopening_and_reset() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = MeaisPaths::from_home(directory.path());
+        let store = SetupMarkerStore::new(&paths);
+        assert_eq!(store.load().expect("empty marker"), None);
+
+        let skipped = store.record(SetupOutcome::Skipped).expect("skip marker");
+        assert_eq!(skipped.outcome, SetupOutcome::Skipped);
+        assert!(store.path().is_file());
+        assert_eq!(
+            SetupMarkerStore::new(&paths)
+                .load()
+                .expect("reload skip")
+                .expect("marker")
+                .outcome,
+            SetupOutcome::Skipped
+        );
+
+        store
+            .record(SetupOutcome::Completed)
+            .expect("completion marker");
+        assert_eq!(
+            store
+                .load()
+                .expect("reload completion")
+                .expect("marker")
+                .outcome,
+            SetupOutcome::Completed
+        );
+        store.reset().expect("reset");
+        assert_eq!(store.load().expect("empty after reset"), None);
+        assert!(!store.backup_path().exists());
+        store.reset().expect("idempotent reset");
+    }
+
+    #[test]
+    fn plan_has_verified_z_image_sources_without_downloading() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = MeaisPaths::from_home(directory.path());
+        let plan = model_download_plan(&paths, &recommend_for_vram(16 * 1024));
+        let image = plan
+            .iter()
+            .find(|model| model.id == TURBO_16GB_MODEL)
+            .expect("image plan");
+        assert!(image.download_available);
+        assert!(!image.installed);
+        assert!(image.size_bytes.is_some());
+        assert!(image
+            .files
+            .iter()
+            .all(|file| file.url.starts_with("https://")));
+        assert!(plan
+            .iter()
+            .find(|model| model.id == DEFAULT_CHAT_MODEL_ID)
+            .is_some_and(|model| !model.download_available));
+        assert!(!paths.models().exists());
+    }
+}

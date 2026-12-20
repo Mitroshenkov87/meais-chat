@@ -127,7 +127,10 @@ impl MeaisApp {
         {
             self.state.show_shortcuts();
         }
-        if ctx.input(|input| input.key_pressed(Key::Escape)) && self.state.overlay.is_some() {
+        if ctx.input(|input| input.key_pressed(Key::Escape))
+            && self.state.overlay.is_some()
+            && self.state.overlay != Some(Overlay::SetupWizard)
+        {
             self.state.close_overlay();
         }
     }
@@ -550,6 +553,11 @@ impl MeaisApp {
                 crate::shortcuts::show_overlay(ctx, &mut self.state, opacity);
                 return;
             }
+            Overlay::SetupWizard => {
+                let actions = views::setup_wizard::show(ctx, &mut self.state, opacity);
+                self.apply_wizard_actions(actions);
+                return;
+            }
             Overlay::Models | Overlay::JobLog | Overlay::Settings => {}
         }
         let language = self.state.settings.language;
@@ -558,7 +566,7 @@ impl MeaisApp {
             Overlay::Models => t(language, "Model Manager · MDL"),
             Overlay::JobLog => t(language, "Job log"),
             Overlay::Settings => t(language, "Theme & Settings"),
-            Overlay::CommandPalette | Overlay::Shortcuts => unreachable!(),
+            Overlay::CommandPalette | Overlay::Shortcuts | Overlay::SetupWizard => unreachable!(),
         };
         let screen = ctx.content_rect();
         let max_size = (screen.size() - Vec2::splat(64.0)).max(Vec2::new(320.0, 240.0));
@@ -595,11 +603,71 @@ impl MeaisApp {
                             self.apply_settings_action(action);
                         }
                     }
-                    Overlay::CommandPalette | Overlay::Shortcuts => unreachable!(),
+                    Overlay::CommandPalette | Overlay::Shortcuts | Overlay::SetupWizard => {
+                        unreachable!()
+                    }
                 }
             });
         if !open {
             self.state.close_overlay();
+        }
+    }
+
+    fn apply_wizard_actions(&mut self, actions: Vec<views::setup_wizard::WizardUiAction>) {
+        use views::setup_wizard::WizardUiAction;
+
+        for action in actions {
+            let result = match action {
+                WizardUiAction::Back => {
+                    self.state.wizard_back();
+                    Ok(None)
+                }
+                WizardUiAction::Next => {
+                    self.state.wizard_next();
+                    Ok(None)
+                }
+                WizardUiAction::Skip => self
+                    .state
+                    .skip_setup_wizard()
+                    .map(|()| Some("Setup skipped"))
+                    .map_err(|error| error.to_string()),
+                WizardUiAction::Finish => self
+                    .state
+                    .finish_setup_wizard()
+                    .map(|()| Some("Setup completed"))
+                    .map_err(|error| error.to_string()),
+                WizardUiAction::RefreshHardware => {
+                    self.state.refresh_runtime_status();
+                    self.state
+                        .wizard
+                        .reopen(&self.state.paths, &self.state.hardware);
+                    Ok(None)
+                }
+                WizardUiAction::DownloadModel(model_id) => self
+                    .state
+                    .confirm_wizard_model_download(&model_id)
+                    .map(|_| Some("Model download queued")),
+                WizardUiAction::DownloadFfmpeg => self
+                    .state
+                    .confirm_wizard_ffmpeg_download()
+                    .map(|_| Some("ffmpeg installation queued")),
+                WizardUiAction::CancelDownload(id) => {
+                    self.state.jobs.cancel_download(id);
+                    Ok(None)
+                }
+                WizardUiAction::CancelFfmpeg => {
+                    self.state.jobs.cancel_ffmpeg();
+                    Ok(None)
+                }
+                WizardUiAction::Example(example) => {
+                    self.state.open_wizard_example(example).map(|()| None)
+                }
+            };
+            match result {
+                Ok(Some(message)) => self.state.success_toast(message),
+                Ok(None) => {}
+                Err(error) => self.state.error_toast(error),
+            }
         }
     }
 

@@ -32,7 +32,7 @@ pub async fn ensure_ffmpeg(cancellation: CancellationToken) -> Result<PathBuf> {
     ensure_ffmpeg_at(paths.tools(), cancellation).await
 }
 
-async fn ensure_ffmpeg_at(tools: PathBuf, cancellation: CancellationToken) -> Result<PathBuf> {
+pub async fn ensure_ffmpeg_at(tools: PathBuf, cancellation: CancellationToken) -> Result<PathBuf> {
     if let Some(program) = discover_ffmpeg(&tools) {
         return Ok(program);
     }

@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 
 use crate::commands::AppAction;
 use crate::i18n::Language;
+use crate::setup_wizard::WizardExample;
 use crate::shell::MeaisApp;
 use crate::state::{ModelForgeTab, Overlay, StudioTab};
 use crate::ui::ToastKind;
@@ -325,9 +326,13 @@ fn open_screen(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
             reject_path(screen, path)?;
             app.state.overlay = Some(Overlay::Settings);
         }
+        "setup-wizard" => {
+            reject_path(screen, path)?;
+            app.state.open_setup_wizard();
+        }
         _ => {
             return Err(format!(
-                "Unknown screen `{screen}`; expected chat, books, canvas, forge, dubbing, viewer, models, jobs, or settings"
+                "Unknown screen `{screen}`; expected chat, books, canvas, forge, dubbing, viewer, models, jobs, settings, or setup-wizard"
             ));
         }
     }
@@ -349,6 +354,7 @@ fn status(app: &MeaisApp) -> Value {
         Some(Overlay::Models) => "models",
         Some(Overlay::JobLog) => "jobs",
         Some(Overlay::Settings) => "settings",
+        Some(Overlay::SetupWizard) => "setup-wizard",
         _ => tab_name(state.active_tab),
     };
     let toasts = state
@@ -376,6 +382,15 @@ fn status(app: &MeaisApp) -> Value {
         "reduce_motion": state.reduce_motion(),
         "language": state.settings.language.as_str(),
         "autosave": app.session.status(state),
+        "setup_wizard": {
+            "open": state.overlay == Some(Overlay::SetupWizard),
+            "step": state.wizard.step,
+            "marker": state.wizard.marker,
+            "load_error": state.wizard.load_error,
+            "recommendation": state.wizard.recommendation,
+            "models": state.wizard.models,
+            "ffmpeg_path": state.wizard.ffmpeg_path,
+        },
         "toasts": toasts,
         "jobs": state.jobs.snapshots(),
         "job_history_count": state.jobs.history.len(),
@@ -414,6 +429,7 @@ fn overlay_name(overlay: Overlay) -> &'static str {
         Overlay::Settings => "settings",
         Overlay::CommandPalette => "command-palette",
         Overlay::Shortcuts => "shortcuts",
+        Overlay::SetupWizard => "setup-wizard",
     }
 }
 
@@ -505,6 +521,46 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
         usage: "discard-restore",
         description: "Discard the saved session and its backup",
     },
+    ActionSpec {
+        name: "open-setup-wizard",
+        usage: "open-setup-wizard",
+        description: "Open the first-run setup wizard",
+    },
+    ActionSpec {
+        name: "wizard-next",
+        usage: "wizard-next",
+        description: "Advance to the next setup wizard step",
+    },
+    ActionSpec {
+        name: "wizard-back",
+        usage: "wizard-back",
+        description: "Return to the previous setup wizard step",
+    },
+    ActionSpec {
+        name: "wizard-skip",
+        usage: "wizard-skip",
+        description: "Skip setup and persist the first-run marker",
+    },
+    ActionSpec {
+        name: "wizard-finish",
+        usage: "wizard-finish",
+        description: "Finish setup and persist the completion marker",
+    },
+    ActionSpec {
+        name: "wizard-download-ffmpeg",
+        usage: "wizard-download-ffmpeg",
+        description: "Confirm and queue the ffmpeg background installation",
+    },
+    ActionSpec {
+        name: "wizard-download-model",
+        usage: "wizard-download-model <model-id>",
+        description: "Confirm and queue verified files for a model in the setup plan",
+    },
+    ActionSpec {
+        name: "wizard-example",
+        usage: "wizard-example <chat|books|canvas|forge|dubbing|viewer>",
+        description: "Finish setup and open a safe local example",
+    },
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -522,6 +578,14 @@ enum NamedAction {
     SaveSession,
     RestoreSession,
     DiscardRestore,
+    OpenSetupWizard,
+    WizardNext,
+    WizardBack,
+    WizardSkip,
+    WizardFinish,
+    WizardDownloadFfmpeg,
+    WizardDownloadModel(String),
+    WizardExample(WizardExample),
 }
 
 fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
@@ -545,6 +609,18 @@ fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
         "save-session" => no_args(NamedAction::SaveSession),
         "restore-session" => no_args(NamedAction::RestoreSession),
         "discard-restore" => no_args(NamedAction::DiscardRestore),
+        "open-setup-wizard" => no_args(NamedAction::OpenSetupWizard),
+        "wizard-next" => no_args(NamedAction::WizardNext),
+        "wizard-back" => no_args(NamedAction::WizardBack),
+        "wizard-skip" => no_args(NamedAction::WizardSkip),
+        "wizard-finish" => no_args(NamedAction::WizardFinish),
+        "wizard-download-ffmpeg" => no_args(NamedAction::WizardDownloadFfmpeg),
+        "wizard-download-model" => {
+            one_arg(name, args).map(|model_id| NamedAction::WizardDownloadModel(model_id.into()))
+        }
+        "wizard-example" => one_arg(name, args)
+            .and_then(WizardExample::parse)
+            .map(NamedAction::WizardExample),
         "retry-job" => one_arg(name, args).map(|id| NamedAction::RetryJob(id.into())),
         "cancel-job" => one_arg(name, args).map(|id| NamedAction::CancelJob(id.into())),
         "send-chat" => one_arg(name, args).map(|text| NamedAction::SendChat(text.into())),
@@ -670,6 +746,42 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
         NamedAction::DiscardRestore => {
             let data = app.session.discard(&mut app.state)?;
             Ok(json!({"action": name, "session": data}))
+        }
+        NamedAction::OpenSetupWizard => {
+            app.state.open_setup_wizard();
+            Ok(json!({"action": name, "step": app.state.wizard.step}))
+        }
+        NamedAction::WizardNext => {
+            app.state.wizard_next();
+            Ok(json!({"action": name, "step": app.state.wizard.step}))
+        }
+        NamedAction::WizardBack => {
+            app.state.wizard_back();
+            Ok(json!({"action": name, "step": app.state.wizard.step}))
+        }
+        NamedAction::WizardSkip => {
+            app.state
+                .skip_setup_wizard()
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"action": name, "skipped": true}))
+        }
+        NamedAction::WizardFinish => {
+            app.state
+                .finish_setup_wizard()
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"action": name, "completed": true}))
+        }
+        NamedAction::WizardDownloadFfmpeg => {
+            let id = app.state.confirm_wizard_ffmpeg_download()?;
+            Ok(json!({"action": name, "job_id": id}))
+        }
+        NamedAction::WizardDownloadModel(model_id) => {
+            let ids = app.state.confirm_wizard_model_download(&model_id)?;
+            Ok(json!({"action": name, "model_id": model_id, "job_ids": ids}))
+        }
+        NamedAction::WizardExample(example) => {
+            app.state.open_wizard_example(example)?;
+            Ok(json!({"action": name, "example": example.as_str(), "screen": example.as_str()}))
         }
     }
 }
@@ -805,6 +917,8 @@ mod tests {
                 "retry-job" | "cancel-job" => vec!["job-id".into()],
                 "send-chat" => vec!["hello".into()],
                 "select-image" => vec!["image.png".into()],
+                "wizard-download-model" => vec!["z-image-turbo".into()],
+                "wizard-example" => vec!["chat".into()],
                 _ => Vec::new(),
             };
             parse_action(spec.name, &args).expect("registered action should parse");

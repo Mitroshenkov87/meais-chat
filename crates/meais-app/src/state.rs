@@ -133,6 +133,7 @@ pub enum Overlay {
     Settings,
     CommandPalette,
     Shortcuts,
+    SetupWizard,
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +418,7 @@ pub struct AppState {
     pub viewer: ViewerViewState,
     pub models: ModelsViewState,
     pub settings: SettingsViewState,
+    pub wizard: crate::setup_wizard::SetupWizardState,
     pub jobs: JobsState,
     pub thumbnails: ThumbnailCache,
     pub toasts: ToastCenter,
@@ -431,12 +433,14 @@ impl AppState {
         let jobs = JobsState::new(&paths);
         let hardware = HardwareSnapshot::probe();
         let gpu_lock = GpuLockSnapshot::read(&paths);
+        let wizard = crate::setup_wizard::SetupWizardState::new(&paths, &hardware);
+        let overlay = wizard.should_show().then_some(Overlay::SetupWizard);
         Self {
             paths,
             active_tab: StudioTab::Chat,
             sidebar_collapsed: false,
             right_panel: RightPanelViewState::new(),
-            overlay: None,
+            overlay,
             hardware,
             gpu_lock,
             cross_tab: CrossTabQueue::default(),
@@ -449,6 +453,7 @@ impl AppState {
             viewer: ViewerViewState::default(),
             models,
             settings: SettingsViewState::default(),
+            wizard,
             jobs,
             thumbnails: ThumbnailCache::default(),
             toasts: ToastCenter::default(),

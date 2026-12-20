@@ -7,6 +7,7 @@ pub mod job_log;
 pub mod models;
 pub mod right_panel;
 pub mod settings;
+pub mod setup_wizard;
 pub mod viewer;
 pub mod voices;
 

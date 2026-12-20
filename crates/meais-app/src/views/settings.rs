@@ -65,6 +65,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
     show_card(ui, |ui| {
         section_header(
             ui,
+            tr("First-run setup"),
+            Some(tr("Check hardware, review recommendations, download selected components, or open examples.")),
+        );
+        if icon_text_button(ui, OrbIcon::Info, tr("Open setup wizard")).clicked() {
+            state.open_setup_wizard();
+        }
+    });
+    ui.add_space(SPACE_3);
+    show_card(ui, |ui| {
+        section_header(
+            ui,
             tr("Session autosave"),
             Some(tr("Restore the last session silently after a clean exit and with a notification after a crash")),
         );

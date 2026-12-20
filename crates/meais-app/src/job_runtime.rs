@@ -29,6 +29,7 @@ pub struct JobRuntime {
     lora: Option<ActiveJob<LoraEvent>>,
     voice: Option<ActiveJob<VoiceEvent>>,
     dubbing: Option<ActiveJob<DubbingEvent>>,
+    ffmpeg: Option<ActiveJob<FfmpegEvent>>,
     downloads: BTreeMap<Uuid, ActiveJob<DownloadEvent>>,
 }
 
@@ -67,6 +68,10 @@ enum DownloadEvent {
     Finished(Box<DownloadFinished>),
 }
 
+enum FfmpegEvent {
+    Finished(Result<PathBuf, String>),
+}
+
 struct DownloadFinished {
     job: Option<DownloadJob>,
     result: Result<DownloadJob, String>,
@@ -78,11 +83,13 @@ impl JobRuntime {
         self.start_lora(state, runtime);
         self.start_voice(state, runtime);
         self.start_dubbing(state, runtime);
+        self.start_ffmpeg(state, runtime);
         self.start_downloads(state, runtime);
         self.poll_canvas(state);
         self.poll_lora(state);
         self.poll_voice(state);
         self.poll_dubbing(state);
+        self.poll_ffmpeg(state);
         self.poll_downloads(state, runtime);
     }
 
@@ -91,6 +98,7 @@ impl JobRuntime {
             || self.lora.is_some()
             || self.voice.is_some()
             || self.dubbing.is_some()
+            || self.ffmpeg.is_some()
             || !self.downloads.is_empty()
     }
 
@@ -668,6 +676,103 @@ impl JobRuntime {
         }
     }
 
+    fn start_ffmpeg(&mut self, state: &mut AppState, runtime: &Runtime) {
+        if self.ffmpeg.is_some() {
+            return;
+        }
+        let Some(request) = state.jobs.ffmpeg.pending.take() else {
+            return;
+        };
+        let parameters = serde_json::to_value(crate::jobs::FfmpegJobParameters {
+            tools: request.tools.clone(),
+        })
+        .unwrap_or(Value::Null);
+        if let Some(progress) = &mut state.jobs.ffmpeg.progress {
+            progress.set_fraction(0.0);
+            progress.set_indeterminate();
+            progress.set_step("Downloading and verifying ffmpeg");
+        }
+        let (sender, receiver) = mpsc::unbounded_channel();
+        runtime.spawn(async move {
+            let result =
+                meais_dubbing::ffmpeg::ensure_ffmpeg_at(request.tools, request.cancellation)
+                    .await
+                    .map_err(|error| error.to_string());
+            let _ = sender.send(FfmpegEvent::Finished(result));
+        });
+        self.ffmpeg = Some(ActiveJob {
+            receiver,
+            parameters,
+        });
+    }
+
+    fn poll_ffmpeg(&mut self, state: &mut AppState) {
+        let mut disconnected = false;
+        let mut finished = false;
+        let mut output = None;
+        let mut history_error = None;
+        let parameters = self
+            .ffmpeg
+            .as_ref()
+            .map(|active| active.parameters.clone())
+            .unwrap_or(Value::Null);
+        if let Some(active) = &mut self.ffmpeg {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(FfmpegEvent::Finished(result)) => {
+                        finished = true;
+                        match result {
+                            Ok(path) => {
+                                output = Some(path.clone());
+                                state.wizard.ffmpeg_path = Some(path);
+                                if let Some(progress) = &mut state.jobs.ffmpeg.progress {
+                                    progress.set_step("ffmpeg ready");
+                                    progress.complete(Instant::now());
+                                }
+                                state.success_toast("ffmpeg installation completed");
+                            }
+                            Err(error) => {
+                                state.dubbing.notice = Some(error.clone());
+                                if let Some(progress) = &mut state.jobs.ffmpeg.progress {
+                                    if error.to_ascii_lowercase().contains("cancel") {
+                                        progress.cancel(Instant::now());
+                                    } else {
+                                        history_error = Some(error.clone());
+                                        progress.fail(error, Instant::now());
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected && !finished {
+            history_error = Some("The ffmpeg installer disconnected".into());
+            if let Some(progress) = &mut state.jobs.ffmpeg.progress {
+                progress.fail("The ffmpeg installer disconnected", Instant::now());
+            }
+        }
+        if finished || disconnected {
+            record_history(
+                state,
+                "ffmpeg",
+                state.jobs.ffmpeg.progress.clone(),
+                parameters,
+                output.into_iter().collect(),
+                history_error,
+            );
+            self.ffmpeg = None;
+            state.jobs.ffmpeg.cancellation = None;
+        }
+    }
+
     fn start_downloads(&mut self, state: &mut AppState, runtime: &Runtime) {
         for job in std::mem::take(&mut state.jobs.pending_downloads) {
             let id = job.id;
@@ -734,6 +839,7 @@ impl JobRuntime {
         let mut completed = Vec::new();
         for (id, active) in &mut self.downloads {
             let mut disconnected = false;
+            let mut verified_model = None;
             loop {
                 match active.receiver.try_recv() {
                     Ok(DownloadEvent::Progress(event)) => {
@@ -771,6 +877,7 @@ impl JobRuntime {
                                 Ok(_) => {
                                     download.progress.set_step("Download verified");
                                     download.progress.complete(Instant::now());
+                                    verified_model = Some(download.job.model_id.clone());
                                     state.models.notice = Some(format!(
                                         "Downloaded and verified {}",
                                         download.job.destination.display()
@@ -786,6 +893,23 @@ impl JobRuntime {
                                         download.progress.fail(error.clone(), Instant::now());
                                     }
                                     state.models.notice = Some(error);
+                                }
+                            }
+                        }
+                        if let Some(model_id) = verified_model.take() {
+                            match meais_core::setup::finalize_model_if_ready(
+                                &state.paths,
+                                &model_id,
+                            ) {
+                                Ok(true) => {
+                                    state.models.refresh(&state.paths);
+                                    state.wizard.refresh_installed(&state.paths);
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    state.models.notice = Some(format!(
+                                        "Model files downloaded; descriptor finalization failed: {error}"
+                                    ));
                                 }
                             }
                         }

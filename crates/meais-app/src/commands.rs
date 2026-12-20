@@ -437,6 +437,11 @@ impl AppState {
                 self.active_tab = StudioTab::Dubbing;
                 Ok(id.to_string())
             }
+            "ffmpeg" => {
+                let parameters: crate::jobs::FfmpegJobParameters = parse_job_parameters(&entry)?;
+                let id = self.jobs.start_ffmpeg(parameters.tools)?.to_string();
+                Ok(id)
+            }
             "download" => {
                 let parameters: crate::jobs::DownloadJobParameters = parse_job_parameters(&entry)?;
                 self.jobs.download_form.model_id = parameters.model_id;

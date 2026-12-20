@@ -274,6 +274,16 @@ fn dynamic_message(english: &str) -> Option<String> {
     if let Some(rest) = english.strip_prefix("Source LoRA: ") {
         return Some(format!("Исходный LoRA: {rest}"));
     }
+    if let Some(count) = english.strip_suffix(" verified files") {
+        return Some(format!("Проверенных файлов: {count}"));
+    }
+    if let Some(rest) =
+        english.strip_prefix("Model files downloaded; descriptor finalization failed: ")
+    {
+        return Some(format!(
+            "Файлы модели загружены; не удалось завершить создание описания: {rest}"
+        ));
+    }
     if let Some(rest) = english.strip_prefix("Downloading ") {
         return Some(format!("Загрузка {rest}"));
     }
@@ -984,6 +994,68 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Training", "Обучение"),
     ("Working", "Выполняется"),
     ("Preflight", "Предварительная проверка"),
+    ("MEAIS first-run setup", "Первоначальная настройка MEAIS"),
+    ("A local setup plan for this computer", "План локальной настройки для этого компьютера"),
+    ("GPU check", "Проверка GPU"),
+    ("Recommendations", "Рекомендации"),
+    ("Examples", "Примеры"),
+    ("Back", "Назад"),
+    ("Next", "Далее"),
+    ("Skip", "Пропустить"),
+    ("Finish", "Завершить"),
+    ("First-run setup", "Первоначальная настройка"),
+    ("Check hardware, review recommendations, download selected components, or open examples.", "Проверьте оборудование, просмотрите рекомендации, загрузите выбранные компоненты или откройте примеры."),
+    ("Open setup wizard", "Открыть мастер настройки"),
+    ("Setup skipped", "Настройка пропущена"),
+    ("Setup completed", "Настройка завершена"),
+    ("MEAIS uses nvidia-smi to detect NVIDIA GPUs and available VRAM.", "MEAIS использует nvidia-smi для определения GPU NVIDIA и доступной видеопамяти."),
+    ("GPU detection failed. You can continue with CPU-only setup and retry detection later.", "Не удалось определить GPU. Можно продолжить настройку в режиме CPU и повторить проверку позже."),
+    ("No supported GPU was detected. CPU-only workers remain available; image generation and training will be slower.", "Поддерживаемый GPU не обнаружен. Обработка на CPU доступна; генерация изображений и обучение будут медленнее."),
+    ("Total VRAM", "Всего видеопамяти"),
+    ("Free VRAM", "Свободно видеопамяти"),
+    ("available", "доступно"),
+    ("Refresh hardware", "Обновить сведения об оборудовании"),
+    ("The 16 GB and 24 GB tiers target laptop RTX 4090 and RTX 3090 class hardware.", "Уровни 16 и 24 ГБ рассчитаны на ноутбучные RTX 4090 и видеокарты класса RTX 3090."),
+    ("Below 16 GB VRAM: lighter settings and offload", "Менее 16 ГБ видеопамяти: облегчённые настройки и выгрузка"),
+    ("16–23 GB VRAM: balanced local setup", "16–23 ГБ видеопамяти: сбалансированная локальная настройка"),
+    ("24 GB or more VRAM: extra quality headroom", "24 ГБ видеопамяти и более: запас для более высокого качества"),
+    ("Use quantized Z-Image-Turbo with CPU offload, smaller images, and one GPU job at a time.", "Используйте квантованную Z-Image-Turbo с выгрузкой на CPU, изображения меньшего размера и одну задачу GPU за раз."),
+    ("The 16 GB Z-Image-Turbo preset fits 16 GB and leaves room for the existing chat and dubbing defaults when sections run one at a time.", "Пресет Z-Image-Turbo для 16 ГБ помещается в 16 ГБ и оставляет место для текущих моделей чата и дубляжа при последовательной работе разделов."),
+    ("24 GB adds headroom for the Z-Image base model, larger images, and less aggressive offloading.", "24 ГБ дают запас для базовой модели Z-Image, изображений большего размера и менее интенсивной выгрузки."),
+    ("Chat and dubbing keep their existing default models; run GPU-heavy sections separately.", "В чате и дубляже сохраняются текущие модели по умолчанию; ресурсоёмкие разделы GPU запускайте по отдельности."),
+    ("The existing default chat model is retained.", "Текущая модель чата по умолчанию сохранена."),
+    ("The existing default dubbing models are retained.", "Текущие модели дубляжа по умолчанию сохранены."),
+    ("Nothing downloads until you press Download. Every transfer is cancellable, and Skip is always available.", "Ничего не загружается до нажатия «Загрузить». Любую передачу можно отменить, а кнопка «Пропустить» доступна всегда."),
+    ("Download", "Загрузить"),
+    ("Size unknown", "Размер неизвестен"),
+    ("No verified source for this default is in the bundled catalog. Install it through Model Manager; you can skip this step.", "Для этой модели по умолчанию нет проверенного источника во встроенном каталоге. Установите её через менеджер моделей или пропустите этот шаг."),
+    ("Open a small local example or instruction. These actions do not download models, start training, or start generation.", "Откройте небольшой локальный пример или инструкцию. Эти действия не загружают модели и не запускают обучение или генерацию."),
+    ("Load a short story prompt into Chat without sending it.", "Загрузить короткий запрос для рассказа в чат без отправки."),
+    ("Load a short paragraph into Books without queuing narration.", "Загрузить короткий абзац в книги без постановки озвучания в очередь."),
+    ("Load a landscape prompt and the recommended image settings without generating.", "Загрузить пейзажный запрос и рекомендуемые настройки изображения без генерации."),
+    ("Open a general Model Forge setup with Model age 18; no dataset is scanned and no training starts.", "Открыть обычную настройку Model Forge с возрастом модели 18; набор данных не проверяется и обучение не запускается."),
+    ("Open Dubbing with instructions for an existing local video.", "Открыть дубляж с инструкцией для существующего локального видео."),
+    ("Generate and open a small local sample image in Viewer.", "Создать и открыть небольшой локальный пример изображения в просмотре."),
+    ("Open example", "Открыть пример"),
+    ("Give me three ideas for a short story about a lighthouse.", "Предложи три идеи для короткого рассказа о маяке."),
+    ("Example prompt loaded; nothing was sent.", "Пример запроса загружен; ничего не отправлено."),
+    ("At dawn, the lighthouse keeper found a letter tucked beneath the door.", "На рассвете смотритель маяка нашёл письмо, просунутое под дверь."),
+    ("Example text loaded; narration has not been queued.", "Пример текста загружен; озвучание не поставлено в очередь."),
+    ("A quiet lighthouse on a rocky coast at sunrise, watercolor illustration.", "Тихий маяк на скалистом берегу на рассвете, акварельная иллюстрация."),
+    ("Example prompt loaded; image generation was not started.", "Пример запроса загружен; генерация изображения не запущена."),
+    ("Choose and scan a dataset, review Model age, then validate. Training was not started; NSFW modes still require Model age 18 or more.", "Выберите и проверьте набор данных, укажите возраст модели и выполните проверку. Обучение не запущено; для NSFW-режимов по-прежнему требуется возраст модели не менее 18."),
+    ("Choose an existing video, create a job plan, and inspect the stages. No pipeline was started.", "Выберите существующее видео, создайте план задачи и просмотрите этапы. Обработка не запущена."),
+    ("Generated example image opened locally.", "Созданный локально пример изображения открыт."),
+    ("ffmpeg installation", "Установка ffmpeg"),
+    ("Waiting for the ffmpeg installer", "Ожидание установщика ffmpeg"),
+    ("Downloading and verifying ffmpeg", "Загрузка и проверка ffmpeg"),
+    ("ffmpeg ready", "ffmpeg готов"),
+    ("ffmpeg installation completed", "Установка ffmpeg завершена"),
+    ("ffmpeg installation queued", "Установка ffmpeg поставлена в очередь"),
+    ("ffmpeg installation is already running", "Установка ffmpeg уже выполняется"),
+    ("The ffmpeg installer disconnected", "Процесс установки ffmpeg отключился"),
+    ("This file already has a running download", "Загрузка этого файла уже выполняется"),
+    ("Download requires explicit confirmation", "Для загрузки требуется явное подтверждение"),
 ];
 
 #[cfg(test)]
@@ -1042,6 +1114,7 @@ mod tests {
     #[test]
     fn static_ui_calls_have_russian_translations() {
         let sources = [
+            include_str!("setup_wizard.rs"),
             include_str!("commands.rs"),
             include_str!("shell.rs"),
             include_str!("shortcuts.rs"),
@@ -1061,6 +1134,7 @@ mod tests {
             include_str!("views/models.rs"),
             include_str!("views/right_panel.rs"),
             include_str!("views/settings.rs"),
+            include_str!("views/setup_wizard.rs"),
             include_str!("views/viewer.rs"),
             include_str!("views/voices.rs"),
         ];

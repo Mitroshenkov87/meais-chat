@@ -30,6 +30,7 @@ enum Screen {
     Models,
     Jobs,
     Settings,
+    SetupWizard,
 }
 
 impl Screen {
@@ -44,6 +45,7 @@ impl Screen {
             Self::Models => "models",
             Self::Jobs => "jobs",
             Self::Settings => "settings",
+            Self::SetupWizard => "setup-wizard",
         }
     }
 }

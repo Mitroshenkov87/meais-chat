@@ -10,6 +10,7 @@ pub mod paths;
 pub mod persistence;
 pub mod provenance;
 pub mod session;
+pub mod setup;
 pub mod theme;
 pub mod thermal;
 pub mod worker;

@@ -1,0 +1,344 @@
+use egui::{ComboBox, RichText, ScrollArea, Vec2};
+use uuid::Uuid;
+
+use crate::i18n::{message, t, Language};
+use crate::setup_wizard::{WizardExample, WizardStep};
+use crate::state::AppState;
+use crate::theme::{
+    nested_panel_frame, page_header, primary_button, secondary_button, section_header, show_card,
+    ERROR, SPACE_2, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+};
+use crate::ui::job_progress_card;
+use crate::views::format_bytes;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WizardUiAction {
+    Back,
+    Next,
+    Skip,
+    Finish,
+    RefreshHardware,
+    DownloadModel(String),
+    DownloadFfmpeg,
+    CancelDownload(Uuid),
+    CancelFfmpeg,
+    Example(WizardExample),
+}
+
+pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) -> Vec<WizardUiAction> {
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
+    let mut actions = Vec::new();
+    let screen = ctx.content_rect();
+    let max_size = (screen.size() - Vec2::splat(48.0)).max(Vec2::new(320.0, 320.0));
+    let mut frame = nested_panel_frame();
+    frame.fill = frame.fill.gamma_multiply(opacity);
+    egui::Window::new(
+        RichText::new(tr("MEAIS first-run setup")).color(TEXT_PRIMARY.gamma_multiply(opacity)),
+    )
+    .frame(frame)
+    .collapsible(false)
+    .resizable(true)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .constrain(true)
+    .default_size((screen.size() * 0.78).min(max_size))
+    .min_size(Vec2::new(680.0, 520.0).min(max_size))
+    .max_size(max_size)
+    .scroll([false, false])
+    .show(ctx, |ui| {
+        ui.set_opacity(opacity);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr("A local setup plan for this computer"))
+                    .small()
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ComboBox::from_id_salt("wizard-language")
+                    .selected_text(match language {
+                        Language::English => "English",
+                        Language::Russian => "Русский",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.settings.language,
+                            Language::English,
+                            "English",
+                        );
+                        ui.selectable_value(
+                            &mut state.settings.language,
+                            Language::Russian,
+                            "Русский",
+                        );
+                    });
+            });
+        });
+        ui.add_space(SPACE_2);
+        ui.horizontal_wrapped(|ui| {
+            for (index, step) in WizardStep::ALL.into_iter().enumerate() {
+                let color = if step == state.wizard.step {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                ui.label(
+                    RichText::new(format!("{}. {}", index + 1, step.title(language))).color(color),
+                );
+            }
+        });
+        ui.add(
+            egui::ProgressBar::new((state.wizard.step.index() + 1) as f32 / 4.0).show_percentage(),
+        );
+        ui.separator();
+        if let Some(error) = &state.wizard.load_error {
+            ui.colored_label(ERROR, message(language, error));
+        }
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .animated(!state.reduce_motion())
+            .show(ui, |ui| match state.wizard.step {
+                WizardStep::Gpu => gpu_step(ui, state, &mut actions),
+                WizardStep::Recommendations => recommendations_step(ui, state),
+                WizardStep::Downloads => downloads_step(ui, state, &mut actions),
+                WizardStep::Examples => examples_step(ui, state, &mut actions),
+            });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, tr("Skip")).clicked() {
+                actions.push(WizardUiAction::Skip);
+            }
+            if state.wizard.step != WizardStep::Gpu && secondary_button(ui, tr("Back")).clicked() {
+                actions.push(WizardUiAction::Back);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if state.wizard.step == WizardStep::Examples {
+                    if primary_button(ui, tr("Finish")).clicked() {
+                        actions.push(WizardUiAction::Finish);
+                    }
+                } else if primary_button(ui, tr("Next")).clicked() {
+                    actions.push(WizardUiAction::Next);
+                }
+            });
+        });
+    });
+    actions
+}
+
+fn gpu_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiAction>) {
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
+    page_header(
+        ui,
+        tr("GPU check"),
+        Some(tr(
+            "MEAIS uses nvidia-smi to detect NVIDIA GPUs and available VRAM.",
+        )),
+    );
+    if let Some(error) = &state.hardware.error {
+        ui.colored_label(WARNING, message(language, error));
+        ui.label(tr(
+            "GPU detection failed. You can continue with CPU-only setup and retry detection later.",
+        ));
+    }
+    if let Some(profile) = &state.hardware.profile {
+        if profile.gpus.is_empty() {
+            ui.label(tr("No supported GPU was detected. CPU-only workers remain available; image generation and training will be slower."));
+        }
+        for gpu in &profile.gpus {
+            show_card(ui, |ui| {
+                ui.label(RichText::new(&gpu.name).strong());
+                ui.label(format!(
+                    "{}: {:.1} GiB · {}: {:.1} GiB",
+                    tr("Total VRAM"),
+                    gpu.total_vram_mb as f64 / 1024.0,
+                    tr("Free VRAM"),
+                    gpu.free_vram_mb as f64 / 1024.0
+                ));
+                if let Some(driver) = &gpu.driver_version {
+                    ui.label(format!("{}: {driver}", tr("Driver")));
+                }
+            });
+            ui.add_space(SPACE_2);
+        }
+        ui.label(format!(
+            "RAM: {:.1} GiB · {:.1} GiB {}",
+            profile.ram.total_mb as f64 / 1024.0,
+            profile.ram.available_mb as f64 / 1024.0,
+            tr("available")
+        ));
+    }
+    if secondary_button(ui, tr("Refresh hardware")).clicked() {
+        actions.push(WizardUiAction::RefreshHardware);
+    }
+}
+
+fn recommendations_step(ui: &mut egui::Ui, state: &AppState) {
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
+    let recommendation = &state.wizard.recommendation;
+    page_header(
+        ui,
+        tr("Recommendations"),
+        Some(tr(
+            "The 16 GB and 24 GB tiers target laptop RTX 4090 and RTX 3090 class hardware.",
+        )),
+    );
+    let tier = match recommendation.tier {
+        meais_core::setup::VramTier::Below16 => {
+            tr("Below 16 GB VRAM: lighter settings and offload")
+        }
+        meais_core::setup::VramTier::From16To23 => tr("16–23 GB VRAM: balanced local setup"),
+        meais_core::setup::VramTier::AtLeast24 => tr("24 GB or more VRAM: extra quality headroom"),
+    };
+    ui.label(RichText::new(tier).heading());
+    for note in &recommendation.notes {
+        ui.label(message(language, note));
+    }
+    ui.add_space(SPACE_2);
+    show_card(ui, |ui| {
+        section_header(ui, tr("Images"), Some(&recommendation.image_model_id));
+        ui.label(format!(
+            "{}: {} · {}: {}",
+            tr("precision"),
+            recommendation.image_precision,
+            tr("steps"),
+            recommendation.image_steps
+        ));
+        ui.label(format!(
+            "CPU offload: {}",
+            if recommendation.cpu_offload {
+                tr("yes")
+            } else {
+                tr("no")
+            }
+        ));
+    });
+    ui.add_space(SPACE_2);
+    show_card(ui, |ui| {
+        section_header(ui, tr("Chat"), Some(&recommendation.chat_model_id));
+        ui.label(tr("The existing default chat model is retained."));
+    });
+    ui.add_space(SPACE_2);
+    show_card(ui, |ui| {
+        section_header(ui, tr("Dubbing"), None);
+        for model in &recommendation.dubbing_model_ids {
+            ui.label(model);
+        }
+        ui.label(tr("The existing default dubbing models are retained."));
+    });
+}
+
+fn downloads_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiAction>) {
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
+    page_header(
+        ui,
+        tr("Downloads"),
+        Some(tr("Nothing downloads until you press Download. Every transfer is cancellable, and Skip is always available.")),
+    );
+    for model in &state.wizard.models {
+        show_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&model.id).strong());
+                ui.label(match model.purpose.as_str() {
+                    "Chat" => tr("Chat"),
+                    "Dubbing" => tr("Dubbing"),
+                    _ => tr("Images"),
+                });
+                ui.label(if model.installed {
+                    RichText::new(tr("Installed")).color(SUCCESS)
+                } else {
+                    RichText::new(tr("Not installed")).color(WARNING)
+                });
+            });
+            ui.label(
+                RichText::new(match model.size_bytes {
+                    Some(size) => format_bytes(size),
+                    None => tr("Size unknown").into(),
+                })
+                .small()
+                .color(TEXT_SECONDARY),
+            );
+            if model.download_available {
+                ui.label(message(
+                    language,
+                    &format!("{} verified files", model.files.len()),
+                ));
+            }
+            if !model.installed && model.download_available {
+                if primary_button(ui, tr("Download")).clicked() {
+                    actions.push(WizardUiAction::DownloadModel(model.id.clone()));
+                }
+            } else if !model.installed {
+                ui.label(tr("No verified source for this default is in the bundled catalog. Install it through Model Manager; you can skip this step."));
+            }
+            for download in state
+                .jobs
+                .downloads
+                .values()
+                .filter(|download| download.job.model_id == model.id)
+            {
+                if job_progress_card(ui, language, &download.progress, state.reduce_motion()) {
+                    actions.push(WizardUiAction::CancelDownload(download.job.id));
+                }
+            }
+        });
+        ui.add_space(SPACE_2);
+    }
+    show_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("ffmpeg").strong());
+            ui.label(if state.wizard.ffmpeg_path.is_some() {
+                RichText::new(tr("Installed")).color(SUCCESS)
+            } else {
+                RichText::new(tr("Not installed")).color(WARNING)
+            });
+        });
+        if let Some(path) = &state.wizard.ffmpeg_path {
+            ui.label(
+                RichText::new(path.display().to_string())
+                    .small()
+                    .monospace()
+                    .color(TEXT_SECONDARY),
+            );
+        } else {
+            ui.label(format!("{} · {}", tr("Dubbing"), tr("Size unknown")));
+            if primary_button(ui, tr("Download")).clicked() {
+                actions.push(WizardUiAction::DownloadFfmpeg);
+            }
+        }
+        if let Some(progress) = &state.jobs.ffmpeg.progress {
+            if job_progress_card(ui, language, progress, state.reduce_motion()) {
+                actions.push(WizardUiAction::CancelFfmpeg);
+            }
+        }
+    });
+}
+
+fn examples_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiAction>) {
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
+    page_header(
+        ui,
+        tr("Examples"),
+        Some(tr("Open a small local example or instruction. These actions do not download models, start training, or start generation.")),
+    );
+    for example in WizardExample::ALL {
+        let description = match example {
+            WizardExample::Chat => tr("Load a short story prompt into Chat without sending it."),
+            WizardExample::Books => tr("Load a short paragraph into Books without queuing narration."),
+            WizardExample::Canvas => tr("Load a landscape prompt and the recommended image settings without generating."),
+            WizardExample::ModelForge => tr("Open a general Model Forge setup with Model age 18; no dataset is scanned and no training starts."),
+            WizardExample::Dubbing => tr("Open Dubbing with instructions for an existing local video."),
+            WizardExample::Viewer => tr("Generate and open a small local sample image in Viewer."),
+        };
+        show_card(ui, |ui| {
+            ui.label(RichText::new(example.tab().title(language)).strong());
+            ui.label(description);
+            if secondary_button(ui, tr("Open example")).clicked() {
+                actions.push(WizardUiAction::Example(example));
+            }
+        });
+        ui.add_space(SPACE_2);
+    }
+}

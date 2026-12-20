@@ -27,6 +27,20 @@ meais gui action restore-session
 meais gui action discard-restore
 meais gui action dismiss-toasts
 meais gui action toggle-language
+meais gui open setup-wizard
+meais gui action open-setup-wizard
+meais gui action wizard-next
+meais gui action wizard-back
+meais gui action wizard-skip
+meais gui action wizard-finish
+meais gui action wizard-download-model z-image-turbo-bf16-16gb
+meais gui action wizard-download-ffmpeg
+meais gui action wizard-example chat
+meais gui action wizard-example books
+meais gui action wizard-example canvas
+meais gui action wizard-example forge
+meais gui action wizard-example dubbing
+meais gui action wizard-example viewer
 meais gui notify "Export complete"
 meais gui notify "Export failed" --error
 meais gui set reduce-motion true
@@ -42,7 +56,7 @@ meais gui quit
 
 `gui open` starts the GUI when necessary. `gui launch` starts it without changing the selected screen. The launcher checks for `meais-app` next to the `meais` executable, then uses `MEAIS_APP_BIN`, then searches `PATH`. Startup waits up to 20 seconds for the control channel. Other GUI commands fail with a start hint when the GUI is not running.
 
-`gui status` reports the current screen, panels, interface language, reduced-motion setting, autosave status, toasts, jobs, job history count, and selected paths. `gui set language en|ru` selects English or Russian, and `gui action toggle-language` switches between them. The choice is stored in the autosaved settings snapshot. `start-training` runs the same validation as the Model Forge button; restricted LoRA training is refused unless Model age is at least 18. Screenshots use egui's viewport screenshot support and return an error when the window backend does not provide an image.
+`gui status` reports the current screen, panels, interface language, reduced-motion setting, autosave status, setup wizard state and plan, toasts, jobs, job history count, and selected paths. `gui set language en|ru` selects English or Russian, and `gui action toggle-language` switches between them. The choice is stored in the autosaved settings snapshot. `start-training` runs the same validation as the Model Forge button; restricted LoRA training is refused unless Model age is at least 18. Screenshots use egui's viewport screenshot support and return an error when the window backend does not provide an image.
 
 ## Session autosave and restore
 
@@ -60,6 +74,32 @@ The GUI saves meaningful changes after a short debounce and saves periodically e
 Snapshots are written to `<data>/autosave/session.json` using a synced temporary file and atomic replacement. The previous valid copy is `<data>/autosave/session.json.bak`; a corrupt main file falls back to that backup. `<data>/autosave/running.lock` is created at startup and removed on clean GUI exit, including `meais gui quit`.
 
 At startup, a session left by an unclean shutdown is restored automatically with a notification. A session left by a clean shutdown is restored silently. Discard deletes both saved copies and suppresses periodic saving until a new change; the currently open workspace stays open. `session status` and `session discard` work without the GUI. `session restore` restores through the control channel when the GUI is running; otherwise it validates the persisted snapshot, which the next GUI start will restore automatically. Restoring through the running GUI is refused while jobs are active.
+
+## First-run setup
+
+```bash
+meais setup status [--json]
+meais setup plan [--json]
+meais setup reset [--json]
+meais gui action open-setup-wizard
+meais gui action wizard-next
+meais gui action wizard-back
+meais gui action wizard-skip
+meais gui action wizard-finish
+meais gui action wizard-download-model <model-id>
+meais gui action wizard-download-ffmpeg
+meais gui action wizard-example <chat|books|canvas|forge|dubbing|viewer>
+```
+
+The wizard opens automatically when `<data>/setup/wizard.json` is absent. Skip and Finish persist `skipped` and `completed` outcomes respectively; Theme & Settings can reopen the wizard without deleting that marker. `setup reset` removes the marker and its backup so the next GUI launch counts as a first run. All three `setup` subcommands work without a running GUI.
+
+`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. The 16 GiB tier selects the 16 GB Z-Image-Turbo preset; the 24 GiB tier describes the extra headroom for the Z-Image base model. Chat and dubbing retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
+
+The Downloads step lists the recommended models, known package sizes, installation state, and ffmpeg. A model Download action queues each verified catalog file as a separate resumable background job with SHA-256 verification. The ffmpeg action uses the pinned ffmpeg installer. Both appear in the job progress UI and persisted Job log, and both are cancellable. Merely opening the wizard, changing steps, or requesting a plan never queues a download. Skip remains available during transfers.
+
+The signed bundled catalog currently supplies verified file sources for the recommended Z-Image packages. Default chat and dubbing IDs without bundled source metadata are still listed with their installed state, but must be installed through Model Manager. The plan marks these entries `download_available: false`.
+
+Examples only load prompts, text, or instructions, except Viewer which generates a small local PNG. They do not download models, send chat messages, start generation or training, or run dubbing. The Model Forge example uses General mode and preserves the Model age validation rules; NSFW modes still require Model age 18 or more.
 
 ## GUI jobs
 
