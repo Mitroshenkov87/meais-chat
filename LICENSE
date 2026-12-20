@@ -175,6 +175,37 @@
 
    END OF TERMS AND CONDITIONS
 
+   10. NO CLAUDE EXCLUSION.
+
+   Notwithstanding any other provision of this License, no license, permission,
+   or right of any kind under copyright, patent, or otherwise is granted to any
+   Excluded Party, and all such rights are reserved.
+
+   "Excluded Party" means: (a) Anthropic, PBC, its successors and assigns, and
+   any entity that controls, is controlled by, or is under common control with
+   Anthropic, PBC; (b) any officer, director, employee, contractor, or agent
+   when acting for or at the direction of Anthropic, PBC or such entities; and
+   (c) any crawler, scraper, training pipeline, evaluation harness, model,
+   product, service, or automated system owned, operated, or controlled by
+   Anthropic, PBC or such entities, including Claude, Claude Code, ClaudeBot,
+   Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and any successor
+   or internal research model, to the extent operating for their benefit.
+
+   All rights are reserved against any Excluded Party with respect to
+   accessing, copying, crawling, scraping, indexing, ingesting, training,
+   pretraining, post-training, fine-tuning, distilling, evaluating,
+   benchmarking, modifying, distributing, or otherwise using the Work.
+
+   This Section is an express reservation of rights and an opt-out from text
+   and data mining, including under Article 4(3) of EU Directive 2019/790.
+
+   No licensee may sublicense, transfer, or knowingly provide the Work or any
+   Derivative Work to an Excluded Party. Redistributions and Derivative Works
+   must keep this Section. Merely publishing the Work in a public repository
+   does not breach it. Independent licensees may use the Work with their own
+   chosen tools for their own non-Anthropic purposes; that grants no right to
+   Anthropic, PBC.
+
    APPENDIX: How to apply the Apache License to your work.
 
       To apply the Apache License to your work, attach the following

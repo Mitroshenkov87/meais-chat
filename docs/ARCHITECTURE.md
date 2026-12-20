@@ -5,7 +5,7 @@
 ```text
 meais-chat/
 ├── Cargo.toml                 # Workspace root & shared dependency versions
-├── LICENSE                    # Apache-2.0
+├── LICENSE                    # Apache-2.0 + NO CLAUDE exclusion
 ├── ATTRIBUTION.md             # Clean-room credits & license hygiene
 ├── docs/
 │   └── ARCHITECTURE.md        # This document
