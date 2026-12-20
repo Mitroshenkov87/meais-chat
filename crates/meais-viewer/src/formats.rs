@@ -465,13 +465,143 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
         })
 }
 
+pub const DEFAULT_FORMAT: &str = "avif";
+pub const DEFAULT_QUALITY: u8 = 60;
+pub const OUTPUT_IDS: [&str; 5] = ["avif", "jxl", "webp", "jpeg", "heic"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatChoice {
+    pub label: &'static str,
+    pub id: &'static str,
+}
+
+pub fn choices() -> Vec<FormatChoice> {
+    choices_with_heic(crate::heic::detect_encoder().is_some())
+}
+
+pub fn choices_with_heic(heic_available: bool) -> Vec<FormatChoice> {
+    let mut rows = vec![
+        FormatChoice { label: "AVIF", id: "avif" },
+        FormatChoice { label: "JPEG XL", id: "jxl" },
+        FormatChoice { label: "WebP", id: "webp" },
+        FormatChoice { label: "JPEG (legacy)", id: "jpeg" },
+    ];
+    if heic_available {
+        rows.push(FormatChoice { label: "HEIC (legacy)", id: "heic" });
+    }
+    rows
+}
+
+pub fn normalize_format(value: Option<&str>) -> &'static str {
+    normalize_format_with_heic(value, crate::heic::detect_encoder().is_some())
+}
+
+pub fn normalize_format_with_heic(value: Option<&str>, heic_available: bool) -> &'static str {
+    let Some(value) = value else {
+        return DEFAULT_FORMAT;
+    };
+    let key = value.trim().to_ascii_lowercase();
+    let key = if key == "jpg" { "jpeg" } else { key.as_str() };
+    if OUTPUT_IDS.contains(&key) && (key != "heic" || heic_available) {
+        match key {
+            "avif" => "avif",
+            "jxl" => "jxl",
+            "webp" => "webp",
+            "jpeg" => "jpeg",
+            "heic" => "heic",
+            _ => DEFAULT_FORMAT,
+        }
+    } else {
+        DEFAULT_FORMAT
+    }
+}
+
+pub fn require_output_format(image_format: &str, lossless: bool) -> Result<&'static str> {
+    require_output_format_with_heic(
+        image_format,
+        lossless,
+        crate::heic::detect_encoder().is_some(),
+    )
+}
+
+pub fn require_output_format_with_heic(
+    image_format: &str,
+    lossless: bool,
+    heic_available: bool,
+) -> Result<&'static str> {
+    let key = image_format.trim().to_ascii_lowercase();
+    let key = if key == "jpg" { "jpeg" } else { key.as_str() };
+    if key == "png" {
+        return Err(ViewerError::UnsupportedFormat(
+            "PNG is an input format. Save as AVIF, JPEG XL, or WebP.".into(),
+        ));
+    }
+    let key = match key {
+        "avif" => "avif",
+        "jxl" => "jxl",
+        "webp" => "webp",
+        "jpeg" => "jpeg",
+        "heic" if heic_available => "heic",
+        "heic" => {
+            return Err(ViewerError::UnsupportedFormat(
+                "HEIC needs a system codec. This app does not bundle one.".into(),
+            ))
+        }
+        _ => {
+            return Err(ViewerError::UnsupportedFormat(
+                "format must be avif, jxl, webp, jpeg, or heic".into(),
+            ))
+        }
+    };
+    if lossless && key != "jxl" {
+        return Err(ViewerError::UnsupportedFormat(
+            "lossless output is JPEG XL only".into(),
+        ));
+    }
+    Ok(key)
+}
+
+pub fn require_enlarge_output_format(
+    image_format: &str,
+    input: MediaFormat,
+    lossless: bool,
+    heic_available: bool,
+) -> Result<&'static str> {
+    if image_format.trim().eq_ignore_ascii_case("png") {
+        if input != MediaFormat::Png {
+            return Err(ViewerError::UnsupportedFormat(
+                "PNG output is allowed only when the input is PNG".into(),
+            ));
+        }
+        return Ok("png");
+    }
+    require_output_format_with_heic(image_format, lossless, heic_available)
+}
+
+pub fn output_extension(image_format: &str) -> Result<&'static str> {
+    let key = require_output_format(image_format, false)?;
+    Ok(match key {
+        "avif" => ".avif",
+        "jxl" => ".jxl",
+        "webp" => ".webp",
+        "jpeg" => ".jpg",
+        "heic" => ".heic",
+        _ => unreachable!(),
+    })
+}
+
+pub fn jxl_distance(quality: i32) -> f32 {
+    (0.0_f32).max((100 - quality) as f32 / 20.0)
+}
+
 #[cfg(test)]
 mod tests {
     use image::{DynamicImage, Rgba, RgbaImage};
 
     use super::{
-        conversion_output_path, detect_format, detect_magic, encode_image, EncodeOptions,
-        EncoderPlan, FormatDetectionSource, MediaFormat,
+        choices_with_heic, conversion_output_path, detect_format, detect_magic, encode_image,
+        jxl_distance, normalize_format_with_heic, output_extension, require_enlarge_output_format,
+        require_output_format_with_heic, EncodeOptions, EncoderPlan, FormatDetectionSource, MediaFormat,
     };
 
     fn sample_image() -> DynamicImage {
@@ -526,6 +656,29 @@ mod tests {
         assert!(plan.drops_animation);
         assert!(!plan.preserves_alpha);
         assert!(EncoderPlan::new(MediaFormat::Png, MediaFormat::Jxl, false).is_err());
+    }
+
+    #[test]
+    fn enlarge_formats_follow_the_legacy_container_rules() {
+        let choices = choices_with_heic(false);
+        let ids: Vec<&str> = choices.iter().map(|choice| choice.id).collect();
+        assert_eq!(ids, ["avif", "jxl", "webp", "jpeg"]);
+        assert_eq!(choices_with_heic(true).last().expect("HEIC").id, "heic");
+        assert_eq!(normalize_format_with_heic(Some(" PNG "), false), "avif");
+        assert_eq!(normalize_format_with_heic(Some("jpg"), false), "jpeg");
+        assert_eq!(normalize_format_with_heic(Some("heic"), false), "avif");
+        assert_eq!(jxl_distance(100), 0.0);
+        assert_eq!(jxl_distance(80), 1.0);
+        assert_eq!(jxl_distance(60), 2.0);
+        assert!(require_output_format_with_heic("png", false, false).is_err());
+        assert!(require_output_format_with_heic("avif", true, false).is_err());
+        assert_eq!(require_output_format_with_heic("jxl", true, false).expect("JXL"), "jxl");
+        assert_eq!(output_extension("jpg").expect("extension"), ".jpg");
+        assert_eq!(
+            require_enlarge_output_format("png", MediaFormat::Png, true, false).expect("PNG copy"),
+            "png"
+        );
+        assert!(require_enlarge_output_format("png", MediaFormat::Jpeg, false, false).is_err());
     }
 
     #[test]

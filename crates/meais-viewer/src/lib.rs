@@ -2,10 +2,14 @@
 
 pub mod batch;
 pub mod browser;
+pub mod clarity;
 pub mod error;
 pub mod formats;
 pub mod handoff;
+pub mod heic;
 pub mod metadata;
+pub mod resize;
+pub mod tile;
 pub mod viewport;
 pub mod workers;
 
