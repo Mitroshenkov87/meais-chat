@@ -2378,26 +2378,30 @@ mod tests {
             (
                 "book.md".into(),
                 include_str!("../../tests/fixtures/vxbook/book.md")
-                    .as_bytes()
-                    .to_vec(),
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .into_bytes(),
             ),
             (
                 "speakers.json".into(),
                 include_str!("../../tests/fixtures/vxbook/speakers.json")
-                    .as_bytes()
-                    .to_vec(),
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .into_bytes(),
             ),
             (
                 "cast.json".into(),
                 include_str!("../../tests/fixtures/vxbook/cast.json")
-                    .as_bytes()
-                    .to_vec(),
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .into_bytes(),
             ),
             (
                 "notes/author.md".into(),
                 include_str!("../../tests/fixtures/vxbook/notes/author.md")
-                    .as_bytes()
-                    .to_vec(),
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .into_bytes(),
             ),
         ];
         pack_vxbook(&path, &manifest, &members).expect("fixture archive");

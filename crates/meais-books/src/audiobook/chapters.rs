@@ -301,7 +301,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "meais-chapters-test-{}-{}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("hints")
+            uuid::Uuid::new_v4()
         ));
         let _ = fs::remove_dir_all(&directory);
         let path = directory.join("hints.json");
