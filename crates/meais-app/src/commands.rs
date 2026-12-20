@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::i18n::{message, t, Language};
 use crate::shortcuts::ShortcutId;
 use crate::state::{AppState, ChatControl, ModelForgeTab, Overlay, StudioTab};
 use crate::ui::JobProgress;
@@ -68,7 +69,7 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
         .map(|tab| {
             Command::new(
                 AppAction::SelectStudio(tab),
-                format!("Open {}", tab.title()),
+                format!("Open {}", tab.title(Language::English)),
                 "Studios",
                 "tab studio navigate",
             )
@@ -255,6 +256,11 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
             "transfer weights",
         ));
     }
+    let language = state.settings.language;
+    for command in &mut commands {
+        command.title = message(language, &command.title);
+        command.group = t(language, command.group);
+    }
     commands
 }
 
@@ -282,11 +288,11 @@ pub fn filter_commands<'a>(commands: &'a [Command], query: &str) -> Vec<&'a Comm
 }
 
 pub fn search_score(query: &str, candidate: &str) -> Option<usize> {
-    let query = query.trim().to_ascii_lowercase();
+    let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Some(0);
     }
-    let candidate = candidate.to_ascii_lowercase();
+    let candidate = candidate.to_lowercase();
     query.split_whitespace().try_fold(0_usize, |total, term| {
         if let Some(position) = candidate.find(term) {
             return Some(total + position);
@@ -613,6 +619,7 @@ mod tests {
         assert!(search_score("omf", "Open Model Forge").is_some());
         assert!(search_score("motion settings", "Settings motion accessibility").is_some());
         assert_eq!(search_score("xyz", "New chat"), None);
+        assert!(search_score("настройки", "Настройки · внешний вид").is_some());
         assert!(
             search_score("chat", "Open Chat").unwrap()
                 < search_score("chat", "Start local chat server").unwrap()

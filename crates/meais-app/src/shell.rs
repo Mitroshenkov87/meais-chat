@@ -9,6 +9,7 @@ use meais_core::MeaisPaths;
 use tokio::runtime::Runtime;
 
 use crate::control::{ControlServer, PendingControl};
+use crate::i18n::{message, t};
 use crate::icons::{icon_button, icon_button_with_shortcut, paint_icon, OrbIcon};
 use crate::job_runtime::JobRuntime;
 use crate::session::SessionManager;
@@ -132,6 +133,7 @@ impl MeaisApp {
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui) {
+        let language = self.state.settings.language;
         let ctx = ui.ctx().clone();
         let collapsed = self.state.sidebar_collapsed;
         let motion = Motion::new(self.state.reduce_motion());
@@ -155,7 +157,7 @@ impl MeaisApp {
                         if icon_button_with_shortcut(
                             ui,
                             OrbIcon::Expand,
-                            "Expand sidebar",
+                            t(language, "Expand sidebar"),
                             false,
                             ShortcutId::ToggleSidebar,
                         )
@@ -179,7 +181,7 @@ impl MeaisApp {
                             if icon_button_with_shortcut(
                                 ui,
                                 OrbIcon::Collapse,
-                                "Collapse sidebar",
+                                t(language, "Collapse sidebar"),
                                 false,
                                 ShortcutId::ToggleSidebar,
                             )
@@ -196,8 +198,8 @@ impl MeaisApp {
                     if navigation_item(
                         ui,
                         tab_icon(tab),
-                        tab.title(),
-                        tab.title(),
+                        tab.title(language),
+                        tab.title(language),
                         Some(crate::shortcuts::studio_shortcut(tab)),
                         active,
                         collapsed,
@@ -213,8 +215,8 @@ impl MeaisApp {
                 if navigation_item(
                     ui,
                     OrbIcon::Info,
-                    "Job log",
-                    "Job log",
+                    t(language, "Job log"),
+                    t(language, "Job log"),
                     None,
                     self.state.overlay == Some(Overlay::JobLog),
                     collapsed,
@@ -225,8 +227,8 @@ impl MeaisApp {
                 if navigation_item(
                     ui,
                     OrbIcon::Models,
-                    "Model Manager",
-                    "Model Manager",
+                    t(language, "Model Manager"),
+                    t(language, "Model Manager"),
                     Some(ShortcutId::Models),
                     self.state.overlay == Some(Overlay::Models),
                     collapsed,
@@ -237,8 +239,8 @@ impl MeaisApp {
                 if navigation_item(
                     ui,
                     OrbIcon::Settings,
-                    "Theme",
-                    "Theme & Settings",
+                    t(language, "Theme"),
+                    t(language, "Theme & Settings"),
                     Some(ShortcutId::Settings),
                     self.state.overlay == Some(Overlay::Settings),
                     collapsed,
@@ -248,8 +250,8 @@ impl MeaisApp {
                 ui.add_space(SPACE_2);
                 let gpu_tooltip = format!(
                     "{}\n{}",
-                    self.state.gpu_lock.label(),
-                    self.state.hardware.summary()
+                    self.state.gpu_lock.label(language),
+                    self.state.hardware.summary(language)
                 );
                 if collapsed {
                     ui.vertical_centered(|ui| {
@@ -273,9 +275,11 @@ impl MeaisApp {
                             );
                             response.on_hover_text(&gpu_tooltip);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(self.state.gpu_lock.label()).size(11.0));
                                 ui.label(
-                                    RichText::new(self.state.hardware.summary())
+                                    RichText::new(self.state.gpu_lock.label(language)).size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(self.state.hardware.summary(language))
                                         .small()
                                         .color(TEXT_SECONDARY),
                                 );
@@ -320,7 +324,7 @@ impl MeaisApp {
                     if icon_button_with_shortcut(
                         ui,
                         OrbIcon::Expand,
-                        "Open setup guide",
+                        t(self.state.settings.language, "Open setup guide"),
                         false,
                         ShortcutId::ToggleSetupGuide,
                     )
@@ -329,13 +333,21 @@ impl MeaisApp {
                         self.state.set_right_panel_collapsed(false);
                     }
                     ui.add_space(SPACE_2);
-                    if icon_button(ui, OrbIcon::Models, "Open model sources", true).clicked() {
+                    if icon_button(
+                        ui,
+                        OrbIcon::Models,
+                        t(self.state.settings.language, "Open model sources"),
+                        true,
+                    )
+                    .clicked()
+                    {
                         self.state.set_right_panel_collapsed(false);
                     }
                 });
             } else {
                 views::right_panel::show(
                     ui,
+                    self.state.settings.language,
                     &mut self.state.right_panel,
                     &self.state.hardware,
                     self.state.active_tab,
@@ -355,6 +367,7 @@ impl MeaisApp {
     }
 
     fn context_bar(&mut self, ui: &mut egui::Ui) {
+        let language = self.state.settings.language;
         egui::Panel::top("graphite-context")
             .exact_size(56.0)
             .frame(
@@ -369,23 +382,26 @@ impl MeaisApp {
                     ui.painter().text(
                         title_rect.left_top(),
                         egui::Align2::LEFT_TOP,
-                        self.state.active_tab.title(),
+                        self.state.active_tab.title(language),
                         egui::FontId::proportional(TypeRole::PageTitle.size()),
                         TEXT_PRIMARY,
                     );
                     ui.painter().text(
                         title_rect.left_top() + Vec2::new(0.0, 24.0),
                         egui::Align2::LEFT_TOP,
-                        self.state.active_tab.subtitle(),
+                        self.state.active_tab.subtitle(language),
                         egui::FontId::proportional(12.0),
                         TEXT_SECONDARY,
                     );
                     ui.separator();
-                    let command =
-                        crate::icons::icon_text_button(ui, OrbIcon::Search, "Quick command");
+                    let command = crate::icons::icon_text_button(
+                        ui,
+                        OrbIcon::Search,
+                        t(language, "Quick command"),
+                    );
                     if shortcut_tooltip(
                         command,
-                        "Search studios, settings, and actions",
+                        t(language, "Search studios, settings, and actions"),
                         ShortcutId::CommandPalette,
                     )
                     .clicked()
@@ -398,9 +414,9 @@ impl MeaisApp {
                             ui,
                             OrbIcon::PanelRight,
                             if open {
-                                "Collapse setup guide"
+                                t(language, "Collapse setup guide")
                             } else {
-                                "Open setup guide"
+                                t(language, "Open setup guide")
                             },
                             open,
                             ShortcutId::ToggleSetupGuide,
@@ -412,13 +428,20 @@ impl MeaisApp {
                         pill(
                             ui,
                             format!(
-                                "{} · {:?}",
-                                DEFAULT_MODEL_ID, self.state.chat.sidecar_status
+                                "{} · {}",
+                                DEFAULT_MODEL_ID,
+                                message(
+                                    language,
+                                    &format!("Sidecar {:?}", self.state.chat.sidecar_status)
+                                )
                             ),
                         );
                         pill(
                             ui,
-                            format!("{} handoffs", self.state.cross_tab.dispatched.len()),
+                            message(
+                                language,
+                                &format!("{} handoffs", self.state.cross_tab.dispatched.len()),
+                            ),
                         );
                     });
                 });
@@ -444,6 +467,7 @@ impl MeaisApp {
                     StudioTab::Chat => {
                         let commands = views::chat::show(
                             ui,
+                            self.state.settings.language,
                             &mut self.state.chat,
                             &self.state.chat_store,
                             reduced,
@@ -452,10 +476,13 @@ impl MeaisApp {
                             self.state.dispatch(command);
                         }
                     }
-                    StudioTab::Books => views::books::show(ui, &mut self.state.books),
+                    StudioTab::Books => {
+                        views::books::show(ui, self.state.settings.language, &mut self.state.books)
+                    }
                     StudioTab::CanvasStudio => {
                         if let Some(command) = views::images::show_canvas(
                             ui,
+                            self.state.settings.language,
                             &mut self.state.images,
                             &mut self.state.jobs,
                             &mut self.state.cross_tab,
@@ -469,6 +496,7 @@ impl MeaisApp {
                     StudioTab::ModelForge => {
                         let output = views::images::show_forge(
                             ui,
+                            self.state.settings.language,
                             &mut self.state.images,
                             &mut self.state.voices,
                             &mut self.state.jobs,
@@ -487,12 +515,14 @@ impl MeaisApp {
                     }
                     StudioTab::Dubbing => views::dubbing::show(
                         ui,
+                        self.state.settings.language,
                         &mut self.state.dubbing,
                         &mut self.state.jobs,
                         reduced,
                     ),
                     StudioTab::Viewer => views::viewer::show(
                         ui,
+                        self.state.settings.language,
                         &mut self.state.viewer,
                         &mut self.state.cross_tab,
                         &mut self.state.thumbnails,
@@ -522,11 +552,12 @@ impl MeaisApp {
             }
             Overlay::Models | Overlay::JobLog | Overlay::Settings => {}
         }
+        let language = self.state.settings.language;
         let mut open = true;
         let title = match overlay {
-            Overlay::Models => "Model Manager · MDL",
-            Overlay::JobLog => "Job log",
-            Overlay::Settings => "Theme & Settings",
+            Overlay::Models => t(language, "Model Manager · MDL"),
+            Overlay::JobLog => t(language, "Job log"),
+            Overlay::Settings => t(language, "Theme & Settings"),
             Overlay::CommandPalette | Overlay::Shortcuts => unreachable!(),
         };
         let screen = ctx.content_rect();
@@ -551,6 +582,7 @@ impl MeaisApp {
                 match overlay {
                     Overlay::Models => views::models::show(
                         ui,
+                        language,
                         &mut self.state.models,
                         &mut self.state.jobs,
                         &self.state.paths,
@@ -773,7 +805,11 @@ impl eframe::App for MeaisApp {
         self.context_bar(ui);
         self.central(ui);
         self.overlays(&ctx);
-        self.state.toasts.show(&ctx, self.state.reduce_motion());
+        self.state.toasts.show(
+            &ctx,
+            self.state.settings.language,
+            self.state.reduce_motion(),
+        );
         self.session.poll(&mut self.state);
         paint_focus_ring(&ctx);
         ctx.request_repaint_after(

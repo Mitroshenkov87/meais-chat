@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
+use crate::i18n::{message, t, Language};
 use egui::{
     Color32, ColorImage, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
 };
@@ -213,6 +214,7 @@ fn decode_thumbnail(path: &Path, max_dimension: u32) -> Result<ColorImage, Strin
 
 pub fn thumbnail_tile(
     ui: &mut Ui,
+    language: Language,
     cache: &mut ThumbnailCache,
     path: &Path,
     size: Vec2,
@@ -250,7 +252,7 @@ pub fn thumbnail_tile(
                 ui.painter().text(
                     egui::pos2(rect.center().x, rect.bottom() - 12.0),
                     egui::Align2::CENTER_CENTER,
-                    "Loading",
+                    t(language, "Loading"),
                     egui::FontId::proportional(10.0),
                     TEXT_SECONDARY,
                 );
@@ -285,7 +287,7 @@ pub fn thumbnail_tile(
         )
     });
     if let Some(error) = load_error {
-        response.on_hover_text(error)
+        response.on_hover_text(message(language, &error))
     } else {
         response.on_hover_text(path.display().to_string())
     }

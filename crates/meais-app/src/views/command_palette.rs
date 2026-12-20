@@ -1,11 +1,14 @@
 use egui::{Align, Key, Modifiers, RichText, TextEdit};
 
 use crate::commands::{available_commands, filter_commands};
+use crate::i18n::t;
 use crate::shortcuts::{key_cap, shortcut};
 use crate::state::AppState;
 use crate::theme::{nested_panel_frame, TEXT_SECONDARY};
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) {
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
     let commands = available_commands(state);
     let query = state.settings.command_query.clone();
     let matches = filter_commands(&commands, &query);
@@ -39,9 +42,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) {
             ui.set_opacity(opacity);
             ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Quick command").heading());
+                ui.label(RichText::new(tr("Quick command")).heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Close").clicked() {
+                    if ui.small_button(tr("Close")).clicked() {
                         close = true;
                     }
                     key_cap(ui, "Esc");
@@ -50,7 +53,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) {
             let search = ui.add(
                 TextEdit::singleline(&mut state.settings.command_query)
                     .id_salt("quick-command-search")
-                    .hint_text("Search studios, settings, and actions…")
+                    .hint_text(tr("Search studios, settings, and actions…"))
                     .desired_width(f32::INFINITY),
             );
             search.request_focus();
@@ -59,7 +62,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) {
             }
             ui.add_space(8.0);
             if matches.is_empty() {
-                ui.label(RichText::new("No matching commands").color(TEXT_SECONDARY));
+                ui.label(RichText::new(tr("No matching commands")).color(TEXT_SECONDARY));
             }
             egui::ScrollArea::vertical()
                 .max_height(380.0)
@@ -73,7 +76,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) {
                         let response = ui
                             .selectable_label(
                                 selected,
-                                RichText::new(format!("{}  ·  {}", command.group, command.title)),
+                                RichText::new(format!(
+                                    "{}  ·  {}",
+                                    tr(command.group),
+                                    command.title
+                                )),
                             )
                             .on_hover_text(command.keywords);
                         if response.hovered() {
@@ -100,11 +107,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 key_cap(ui, "↑↓");
-                ui.label(RichText::new("Select").small().color(TEXT_SECONDARY));
+                ui.label(RichText::new(tr("Select")).small().color(TEXT_SECONDARY));
                 key_cap(ui, "Enter");
-                ui.label(RichText::new("Run").small().color(TEXT_SECONDARY));
+                ui.label(RichText::new(tr("Run")).small().color(TEXT_SECONDARY));
                 key_cap(ui, "Esc");
-                ui.label(RichText::new("Close").small().color(TEXT_SECONDARY));
+                ui.label(RichText::new(tr("Close")).small().color(TEXT_SECONDARY));
             });
         });
     if response.should_close() || close {

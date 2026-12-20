@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use crate::i18n::{message, t, Language};
 use crate::theme::{
     secondary_button, show_card, TypeRole, BORDER, ELEVATED, ERROR, HONEY, SUCCESS, TEXT_SECONDARY,
     WARNING,
@@ -22,15 +23,18 @@ pub enum TrainingStatus {
 }
 
 impl TrainingStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "Idle",
-            Self::Queued => "Queued",
-            Self::Running => "Running",
-            Self::Done => "Done",
-            Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
-        }
+    pub fn label(self, language: Language) -> &'static str {
+        t(
+            language,
+            match self {
+                Self::Idle => "Idle",
+                Self::Queued => "Queued",
+                Self::Running => "Running",
+                Self::Done => "Done",
+                Self::Failed => "Failed",
+                Self::Cancelled => "Cancelled",
+            },
+        )
     }
 
     fn color(self) -> Color32 {
@@ -210,6 +214,7 @@ fn parse_loss(value: &str) -> Option<f64> {
 
 pub fn training_dashboard(
     ui: &mut Ui,
+    language: Language,
     title: &str,
     progress: Option<&JobProgress>,
     telemetry: &TrainingTelemetry,
@@ -229,7 +234,7 @@ pub fn training_dashboard(
         ui.horizontal(|ui| {
             ui.label(TypeRole::Section.text(title));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.colored_label(status.color(), format!("● {}", status.label()));
+                ui.colored_label(status.color(), format!("● {}", status.label(language)));
             });
         });
         ui.add_space(8.0);
@@ -244,23 +249,29 @@ pub fn training_dashboard(
             .map(|total| total.to_string())
             .unwrap_or_else(|| "—".into());
         let stage = if telemetry.stage.is_empty() {
-            "Waiting for training".into()
+            t(language, "Waiting for training").into()
         } else {
-            humanize_stage(&telemetry.stage)
+            message(language, &humanize_stage(&telemetry.stage))
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Step {step} / {total}")).strong());
-            ui.label(RichText::new(format!("Stage: {stage}")).color(TEXT_SECONDARY));
+            ui.label(RichText::new(format!("{} {step} / {total}", t(language, "Step"))).strong());
             ui.label(
-                RichText::new(format!("Elapsed {}", format_job_duration(elapsed)))
-                    .small()
-                    .color(TEXT_SECONDARY),
+                RichText::new(format!("{}: {stage}", t(language, "Stage"))).color(TEXT_SECONDARY),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{} {}",
+                    t(language, "Elapsed"),
+                    format_job_duration(elapsed)
+                ))
+                .small()
+                .color(TEXT_SECONDARY),
             );
             if let Some(progress) = progress {
                 let percent = progress
                     .fraction
                     .map(|fraction| format!("{:.0}%", fraction * 100.0))
-                    .unwrap_or_else(|| "Progress pending".into());
+                    .unwrap_or_else(|| t(language, "Progress pending").into());
                 ui.label(RichText::new(percent).color(HONEY));
             }
         });
@@ -268,17 +279,21 @@ pub fn training_dashboard(
             ui.add_space(4.0);
             progress_bar(ui, progress.fraction, reduced_motion);
             if !progress.step.is_empty() {
-                ui.label(RichText::new(&progress.step).small().color(TEXT_SECONDARY));
+                ui.label(
+                    RichText::new(message(language, &progress.step))
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
             }
         }
         ui.add_space(8.0);
-        section_label(ui, "Loss curve");
-        loss_curve(ui, &telemetry.losses);
+        section_label(ui, t(language, "Loss curve"));
+        loss_curve(ui, language, &telemetry.losses);
         if show_samples {
             ui.add_space(8.0);
-            section_label(ui, "Checkpoint samples");
+            section_label(ui, t(language, "Checkpoint samples"));
             if telemetry.previews.is_empty() {
-                ui.label(RichText::new("No samples yet").color(TEXT_SECONDARY));
+                ui.label(RichText::new(t(language, "No samples yet")).color(TEXT_SECONDARY));
             } else {
                 egui::ScrollArea::horizontal()
                     .auto_shrink([false, true])
@@ -288,15 +303,20 @@ pub fn training_dashboard(
                                 ui.vertical(|ui| {
                                     thumbnail_tile(
                                         ui,
+                                        language,
                                         thumbnails,
                                         path,
                                         Vec2::new(144.0, 104.0),
                                         false,
                                     );
                                     ui.label(
-                                        RichText::new(format!("Sample {}", index + 1))
-                                            .small()
-                                            .color(TEXT_SECONDARY),
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            t(language, "Sample"),
+                                            index + 1
+                                        ))
+                                        .small()
+                                        .color(TEXT_SECONDARY),
                                     );
                                 });
                             }
@@ -308,7 +328,8 @@ pub fn training_dashboard(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "{} checkpoint(s) saved",
+                    "{}: {}",
+                    t(language, "Checkpoints saved"),
                     telemetry.checkpoints.len()
                 ))
                 .small()
@@ -318,7 +339,7 @@ pub fn training_dashboard(
         if progress.is_some_and(JobProgress::is_running) {
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                cancel_clicked = secondary_button(ui, "Cancel").clicked();
+                cancel_clicked = secondary_button(ui, t(language, "Cancel")).clicked();
             });
         }
     });
@@ -329,10 +350,10 @@ fn section_label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).strong());
 }
 
-fn loss_curve(ui: &mut Ui, losses: &[LossPoint]) {
+fn loss_curve(ui: &mut Ui, language: Language, losses: &[LossPoint]) {
     if losses.is_empty() {
         ui.label(
-            RichText::new("No loss values reported yet")
+            RichText::new(t(language, "No loss values reported yet"))
                 .small()
                 .color(TEXT_SECONDARY),
         );
@@ -341,8 +362,11 @@ fn loss_curve(ui: &mut Ui, losses: &[LossPoint]) {
     let latest = losses.last().expect("nonempty loss history");
     ui.label(
         RichText::new(format!(
-            "Latest loss {:.6} · step {}",
-            latest.loss, latest.step
+            "{} {:.6} · {} {}",
+            t(language, "Latest loss"),
+            latest.loss,
+            t(language, "step"),
+            latest.step
         ))
         .small()
         .color(TEXT_SECONDARY),

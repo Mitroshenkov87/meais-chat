@@ -4,6 +4,7 @@ use egui::{CollapsingHeader, Grid, RichText, ScrollArea, Sense, TextEdit, Vec2, 
 use meais_dubbing::translate::spoken_duration_budgets;
 use meais_dubbing::{DubbingJobState, PipelineStage, StageArtifacts, StageStatus, PIPELINE_STAGES};
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, paint_icon_tinted, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
 use crate::state::DubbingViewState;
@@ -18,15 +19,17 @@ use crate::views::{format_duration, notice};
 
 pub fn show(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut DubbingViewState,
     jobs: &mut JobsState,
     reduced_motion: bool,
 ) {
+    let tr = |text| t(language, text);
     let mut action = None;
     page_header(
         ui,
         "Movie Dubber",
-        Some("Local media translation with resumable checkpoints"),
+        Some(tr("Local media translation with resumable checkpoints")),
     );
     ui.add_space(SPACE_2);
     show_card(ui, |ui| {
@@ -34,7 +37,7 @@ pub fn show(
             columns[0].add(
                 TextEdit::singleline(&mut state.input_path)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Source video"),
+                    .hint_text(tr("Source video")),
             );
             columns[1].add(
                 TextEdit::singleline(&mut state.output_path)
@@ -45,8 +48,9 @@ pub fn show(
         if let Some(selection) = drop_zone(
             ui,
             "dubbing-media-drop",
-            "Drop input media",
-            "Video or audio file; multiple drops use the first supported media file",
+            language,
+            tr("Drop input media"),
+            tr("Video or audio file; multiple drops use the first supported media file"),
             DropTarget::MediaFile,
         ) {
             action = Some(Action::InputDrop(selection));
@@ -55,24 +59,24 @@ pub fn show(
             .num_columns(2)
             .spacing([SPACE_3, SPACE_2])
             .show(ui, |ui| {
-                ui.label("Working directory");
+                ui.label(tr("Working directory"));
                 ui.add(TextEdit::singleline(&mut state.work_dir).desired_width(f32::INFINITY));
                 ui.end_row();
-                ui.label("Source language");
+                ui.label(tr("Source language"));
                 ui.add(
                     TextEdit::singleline(&mut state.source_language)
                         .desired_width(72.0)
-                        .hint_text("Auto"),
+                        .hint_text(tr("Auto")),
                 );
                 ui.end_row();
-                ui.label("Target language");
+                ui.label(tr("Target language"));
                 ui.add(TextEdit::singleline(&mut state.target_language).desired_width(72.0));
                 ui.end_row();
             });
-        if primary_icon_text_button(ui, OrbIcon::Play, "Create job plan").clicked() {
+        if primary_icon_text_button(ui, OrbIcon::Play, tr("Create job plan")).clicked() {
             action = Some(Action::Create);
         }
-        CollapsingHeader::new("Details").show(ui, |ui| {
+        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
             ui.label(
                 RichText::new(state.probe_command().display_command())
                     .monospace()
@@ -82,9 +86,9 @@ pub fn show(
             crate::views::text_edit_row(
                 ui,
                 &mut state.probe_json_path,
-                "Existing ffprobe JSON output",
+                tr("Existing ffprobe JSON output"),
                 |ui| {
-                    if icon_text_button(ui, OrbIcon::Folder, "Load probe JSON").clicked() {
+                    if icon_text_button(ui, OrbIcon::Folder, tr("Load probe JSON")).clicked() {
                         action = Some(Action::Probe);
                     }
                 },
@@ -94,11 +98,24 @@ pub fn show(
     if let Some(probe) = &state.probe {
         ui.add_space(SPACE_2);
         show_card(ui, |ui| {
-            section_header(ui, "Media probe", Some(&format_duration(probe.duration_ms)));
+            section_header(
+                ui,
+                tr("Media probe"),
+                Some(&format_duration(probe.duration_ms)),
+            );
             ui.horizontal_wrapped(|ui| {
-                pill(ui, format!("{} video", probe.video_streams.len()));
-                pill(ui, format!("{} audio", probe.audio_streams.len()));
-                pill(ui, format!("{} subtitles", probe.subtitle_streams.len()));
+                pill(
+                    ui,
+                    format!("{}: {}", tr("Video"), probe.video_streams.len()),
+                );
+                pill(
+                    ui,
+                    format!("{}: {}", tr("Audio"), probe.audio_streams.len()),
+                );
+                pill(
+                    ui,
+                    format!("{}: {}", tr("Subtitles"), probe.subtitle_streams.len()),
+                );
             });
             for stream in &probe.video_streams {
                 ui.label(format!(
@@ -107,17 +124,24 @@ pub fn show(
                     stream.codec_name,
                     stream.width.unwrap_or(0),
                     stream.height.unwrap_or(0),
-                    stream.frame_rate.as_deref().unwrap_or("unknown rate")
+                    stream
+                        .frame_rate
+                        .as_deref()
+                        .unwrap_or_else(|| tr("unknown rate"))
                 ));
             }
             for stream in &probe.audio_streams {
                 ui.label(format!(
-                    "A{} · {} · {} channels · {} Hz · {}",
+                    "A{} · {} · {} {} · {} Hz · {}",
                     stream.index,
                     stream.codec_name,
                     stream.channels,
+                    tr("channels"),
                     stream.sample_rate.unwrap_or(0),
-                    stream.language.as_deref().unwrap_or("unknown language")
+                    stream
+                        .language
+                        .as_deref()
+                        .unwrap_or_else(|| tr("unknown language"))
                 ));
             }
             for stream in &probe.subtitle_streams {
@@ -125,7 +149,10 @@ pub fn show(
                     "S{} · {} · {}",
                     stream.index,
                     stream.codec_name,
-                    stream.language.as_deref().unwrap_or("unknown language")
+                    stream
+                        .language
+                        .as_deref()
+                        .unwrap_or_else(|| tr("unknown language"))
                 ));
             }
         });
@@ -134,43 +161,53 @@ pub fn show(
     show_card(ui, |ui| {
         section_header(
             ui,
-            "Pipeline checkpoint",
-            Some("Completed stages are preserved when resuming"),
+            tr("Pipeline checkpoint"),
+            Some(tr("Completed stages are preserved when resuming")),
         );
         let resume_stage = state.resume_stage();
         let has_job = state.state.is_some();
-        crate::views::text_edit_row(ui, &mut state.checkpoint_path, "Checkpoint JSON", |ui| {
-            if let Some(stage) = resume_stage {
-                pill(ui, format!("Resume at {stage:?}"));
-            }
-            if has_job {
-                if primary_icon_text_button(ui, OrbIcon::Play, "Plan resume").clicked() {
-                    action = Some(Action::Resume);
+        crate::views::text_edit_row(
+            ui,
+            &mut state.checkpoint_path,
+            tr("Checkpoint JSON"),
+            |ui| {
+                if let Some(stage) = resume_stage {
+                    pill(
+                        ui,
+                        format!("{}: {}", tr("Resume at"), stage_label(language, stage)),
+                    );
                 }
-                let running = jobs
-                    .dubbing
-                    .progress
-                    .as_ref()
-                    .is_some_and(|progress| progress.is_running());
-                if icon_text_button(ui, OrbIcon::Play, "Run pipeline").clicked() && !running {
-                    action = Some(Action::Run);
+                if has_job {
+                    if primary_icon_text_button(ui, OrbIcon::Play, tr("Plan resume")).clicked() {
+                        action = Some(Action::Resume);
+                    }
+                    let running = jobs
+                        .dubbing
+                        .progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.is_running());
+                    if icon_text_button(ui, OrbIcon::Play, tr("Run pipeline")).clicked() && !running
+                    {
+                        action = Some(Action::Run);
+                    }
+                    if icon_text_button(ui, OrbIcon::Refresh, tr("Reset job")).clicked() {
+                        action = Some(Action::Reset);
+                    }
                 }
-                if icon_text_button(ui, OrbIcon::Refresh, "Reset job").clicked() {
-                    action = Some(Action::Reset);
+                if icon_text_button(ui, OrbIcon::Save, tr("Save")).clicked() {
+                    action = Some(Action::Save);
                 }
-            }
-            if icon_text_button(ui, OrbIcon::Save, "Save").clicked() {
-                action = Some(Action::Save);
-            }
-            if icon_text_button(ui, OrbIcon::Folder, "Load").clicked() {
-                action = Some(Action::Load);
-            }
-        });
+                if icon_text_button(ui, OrbIcon::Folder, tr("Load")).clicked() {
+                    action = Some(Action::Load);
+                }
+            },
+        );
         if let Some(selection) = drop_zone(
             ui,
             "dubbing-project-drop",
-            "Drop a dubbing project",
-            "Checkpoint JSON; multiple drops use the first JSON file",
+            language,
+            tr("Drop a dubbing project"),
+            tr("Checkpoint JSON; multiple drops use the first JSON file"),
             DropTarget::ProjectFile,
         ) {
             action = Some(Action::ProjectDrop(selection));
@@ -182,13 +219,13 @@ pub fn show(
                     .text(format!(
                         "{:.1}% · {:?}",
                         job.progress_percentage(),
-                        job.current_stage
+                        stage_label(language, job.current_stage)
                     )),
             );
             ui.add_space(SPACE_2);
-            let selected = stage_stepper(ui, job, state.selected_stage);
+            let selected = stage_stepper(ui, language, job, state.selected_stage);
             ui.add_space(SPACE_2);
-            stage_details(ui, job, selected.unwrap_or(state.selected_stage));
+            stage_details(ui, language, job, selected.unwrap_or(state.selected_stage));
             selected
         } else {
             None
@@ -199,23 +236,23 @@ pub fn show(
     });
     if let Some(progress) = &jobs.dubbing.progress {
         ui.add_space(SPACE_2);
-        if job_progress_card(ui, progress, reduced_motion) {
+        if job_progress_card(ui, language, progress, reduced_motion) {
             jobs.cancel_dubbing();
         }
     }
-    transcript_editor(ui, state, &mut action);
-    notice(ui, &state.notice);
+    transcript_editor(ui, language, state, &mut action);
+    notice(ui, language, &state.notice);
     match action {
         Some(Action::Create) => state.create_job(),
         Some(Action::InputDrop(selection)) => {
-            let notice = drop_notice(&selection, "media file");
+            let notice = drop_notice(language, &selection, tr("media file"));
             if let Some(path) = selection.path {
                 state.set_input_path(path);
             }
             state.notice = Some(notice);
         }
         Some(Action::ProjectDrop(selection)) => {
-            let notice = drop_notice(&selection, "project checkpoint");
+            let notice = drop_notice(language, &selection, tr("project checkpoint"));
             if let Some(path) = selection.path {
                 state.set_project_path(path);
                 state.load_checkpoint();
@@ -249,6 +286,7 @@ pub fn show(
 
 fn stage_stepper(
     ui: &mut egui::Ui,
+    language: Language,
     job: &DubbingJobState,
     selected: PipelineStage,
 ) -> Option<PipelineStage> {
@@ -273,7 +311,7 @@ fn stage_stepper(
                         .record(stage)
                         .map(|record| record.status)
                         .unwrap_or(StageStatus::Pending);
-                    if stage_button(ui, stage, status, selected == stage).clicked() {
+                    if stage_button(ui, language, stage, status, selected == stage).clicked() {
                         clicked = Some(stage);
                     }
                 }
@@ -284,6 +322,7 @@ fn stage_stepper(
 
 fn stage_button(
     ui: &mut egui::Ui,
+    language: Language,
     stage: PipelineStage,
     status: StageStatus,
     selected: bool,
@@ -326,14 +365,14 @@ fn stage_button(
     ui.painter().text(
         egui::pos2(rect.center().x, rect.top() + 38.0),
         egui::Align2::CENTER_CENTER,
-        stage_label(stage),
+        stage_label(language, stage),
         egui::FontId::proportional(12.0),
         TEXT_PRIMARY,
     );
     ui.painter().text(
         egui::pos2(rect.center().x, rect.top() + 51.0),
         egui::Align2::CENTER_CENTER,
-        status_label,
+        t(language, status_label),
         egui::FontId::proportional(10.0),
         color,
     );
@@ -341,59 +380,91 @@ fn stage_button(
         WidgetInfo::labeled(
             egui::accesskit::Role::Button,
             ui.is_enabled(),
-            format!("{} stage · {status_label}", stage_label(stage)),
+            format!(
+                "{} · {}",
+                stage_label(language, stage),
+                t(language, status_label)
+            ),
         )
     });
     response
 }
 
-fn stage_details(ui: &mut egui::Ui, job: &DubbingJobState, stage: PipelineStage) {
+fn stage_details(
+    ui: &mut egui::Ui,
+    language: Language,
+    job: &DubbingJobState,
+    stage: PipelineStage,
+) {
     let Some(record) = job.record(stage) else {
         return;
     };
     crate::theme::nested_panel_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(stage_label(stage)).strong());
-            ui.label(RichText::new(format!("Status: {:?}", record.status)).color(TEXT_SECONDARY));
+            ui.label(RichText::new(stage_label(language, stage)).strong());
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    t(language, "Status"),
+                    message(language, &format!("{:?}", record.status))
+                ))
+                .color(TEXT_SECONDARY),
+            );
             if record.status == StageStatus::Running {
                 ui.label(
-                    RichText::new(format!("Stage progress: {:.0}%", record.fraction * 100.0))
-                        .color(HONEY),
+                    RichText::new(format!(
+                        "{}: {:.0}%",
+                        t(language, "Stage progress"),
+                        record.fraction * 100.0
+                    ))
+                    .color(HONEY),
                 );
             }
         });
         if let Some(message) = &record.message {
-            ui.label(RichText::new(message).color(TEXT_SECONDARY));
+            ui.label(RichText::new(crate::i18n::message(language, message)).color(TEXT_SECONDARY));
         }
         if let Some(error) = &record.error {
-            ui.colored_label(ERROR, error);
+            ui.colored_label(ERROR, message(language, error));
         }
         if let Some(started) = record.started_at {
             ui.label(
-                RichText::new(format!("Started: {}", started.to_rfc3339()))
-                    .small()
-                    .color(TEXT_SECONDARY),
+                RichText::new(format!(
+                    "{}: {}",
+                    t(language, "Started"),
+                    started.to_rfc3339()
+                ))
+                .small()
+                .color(TEXT_SECONDARY),
             );
         }
         if let Some(finished) = record.finished_at {
             ui.label(
-                RichText::new(format!("Finished: {}", finished.to_rfc3339()))
-                    .small()
-                    .color(TEXT_SECONDARY),
+                RichText::new(format!(
+                    "{}: {}",
+                    t(language, "Finished"),
+                    finished.to_rfc3339()
+                ))
+                .small()
+                .color(TEXT_SECONDARY),
             );
         }
-        ui.label(RichText::new("Produced artifacts").strong());
+        ui.label(RichText::new(t(language, "Produced artifacts")).strong());
         let artifacts = artifact_paths(&record.artifacts);
         if artifacts.is_empty() {
             ui.label(
-                RichText::new("No produced artifact paths yet")
+                RichText::new(t(language, "No produced artifact paths yet"))
                     .small()
                     .color(TEXT_SECONDARY),
             );
         } else {
             for (label, path) in artifacts {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(label).small().color(TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new(message(language, &label))
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    );
                     ui.label(
                         RichText::new(path.display().to_string())
                             .monospace()
@@ -446,30 +517,39 @@ fn artifact_paths(artifacts: &StageArtifacts) -> Vec<(String, PathBuf)> {
     paths
 }
 
-fn stage_label(stage: PipelineStage) -> &'static str {
-    match stage {
-        PipelineStage::Probe => "Probe",
-        PipelineStage::ExtractAudio => "Extract audio",
-        PipelineStage::StemSeparation => "Separate stems",
-        PipelineStage::AsrAndDiarization => "ASR + speakers",
-        PipelineStage::Translation => "Translation",
-        PipelineStage::VoiceClonedTts => "Voice TTS",
-        PipelineStage::TimeStretchAlign => "Time align",
-        PipelineStage::MixAudio => "Mix audio",
-        PipelineStage::MuxMkv => "Mux MKV",
-        PipelineStage::Completed => "Completed",
-        PipelineStage::Failed => "Failed",
-        PipelineStage::Cancelled => "Cancelled",
-    }
+fn stage_label(language: Language, stage: PipelineStage) -> &'static str {
+    t(
+        language,
+        match stage {
+            PipelineStage::Probe => "Probe",
+            PipelineStage::ExtractAudio => "Extract audio",
+            PipelineStage::StemSeparation => "Separate stems",
+            PipelineStage::AsrAndDiarization => "ASR + speakers",
+            PipelineStage::Translation => "Translation",
+            PipelineStage::VoiceClonedTts => "Voice TTS",
+            PipelineStage::TimeStretchAlign => "Time align",
+            PipelineStage::MixAudio => "Mix audio",
+            PipelineStage::MuxMkv => "Mux MKV",
+            PipelineStage::Completed => "Completed",
+            PipelineStage::Failed => "Failed",
+            PipelineStage::Cancelled => "Cancelled",
+        },
+    )
 }
 
-fn transcript_editor(ui: &mut egui::Ui, state: &mut DubbingViewState, action: &mut Option<Action>) {
+fn transcript_editor(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut DubbingViewState,
+    action: &mut Option<Action>,
+) {
+    let tr = |text| t(language, text);
     ui.add_space(SPACE_2);
     show_card(ui, |ui| {
         section_header(
             ui,
-            "Dialogue timeline",
-            Some("Inline transcript and spoken-duration budgets"),
+            tr("Dialogue timeline"),
+            Some(tr("Inline transcript and spoken-duration budgets")),
         );
         let transcript = state
             .state
@@ -484,10 +564,12 @@ fn transcript_editor(ui: &mut egui::Ui, state: &mut DubbingViewState, action: &m
         if let Some(transcript) = transcript {
             for profile in &transcript.speakers {
                 ui.label(format!(
-                    "{} · {} speech · {} reference clips",
+                    "{} · {} {} · {} {}",
                     profile.id,
                     format_duration(profile.total_speech_ms),
-                    profile.reference_clips.len()
+                    tr("speech"),
+                    profile.reference_clips.len(),
+                    tr("reference clips")
                 ));
             }
             ScrollArea::vertical()
@@ -511,23 +593,27 @@ fn transcript_editor(ui: &mut egui::Ui, state: &mut DubbingViewState, action: &m
                                 state.translation_options.characters_per_second,
                                 state.translation_options.syllables_per_second,
                             );
-                            ui.label(format!("≤ {characters} chars · ≤ {syllables} syllables"));
+                            ui.label(format!(
+                                "≤ {characters} {} · ≤ {syllables} {}",
+                                tr("chars"),
+                                tr("syllables")
+                            ));
                         });
                         ui.add(TextEdit::multiline(&mut segment.text).desired_width(f32::INFINITY));
                         ui.separator();
                     }
                 });
-            if icon_text_button(ui, OrbIcon::Refresh, "Rebuild speaker totals").clicked() {
+            if icon_text_button(ui, OrbIcon::Refresh, tr("Rebuild speaker totals")).clicked() {
                 transcript.rebuild_speakers();
             }
         } else if empty_state(
             ui,
             EmptyState::new(
                 OrbIcon::Dubbing,
-                "No dubbing project",
-                "Load a checkpoint to inspect its dialogue timeline and resume work.",
+                tr("No dubbing project"),
+                tr("Load a checkpoint to inspect its dialogue timeline and resume work."),
             )
-            .action("Load project"),
+            .action(tr("Load project")),
         ) {
             *action = Some(Action::Load);
         }

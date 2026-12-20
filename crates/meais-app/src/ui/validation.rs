@@ -1,16 +1,17 @@
 use egui::{Response, RichText, Sense, Ui, Vec2, WidgetInfo};
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{paint_icon_tinted, OrbIcon};
 use crate::theme::{ERROR, SUCCESS, TEXT_SECONDARY, WARNING};
 
 pub use meais_images::forge::{ValidationRow, ValidationStatus};
 
-pub fn validation_checklist(ui: &mut Ui, rows: &[ValidationRow]) {
+pub fn validation_checklist(ui: &mut Ui, language: Language, rows: &[ValidationRow]) {
     ui.vertical(|ui| {
         for row in rows {
             ui.horizontal_top(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                let (icon, color, state) = match row.status {
+                let (icon, color, status) = match row.status {
                     ValidationStatus::Pending => (OrbIcon::Info, TEXT_SECONDARY, "Pending"),
                     ValidationStatus::Pass => (OrbIcon::Check, SUCCESS, "Pass"),
                     ValidationStatus::Warn => (OrbIcon::Error, WARNING, "Warning"),
@@ -19,17 +20,25 @@ pub fn validation_checklist(ui: &mut Ui, rows: &[ValidationRow]) {
                 paint_icon_tinted(ui.painter(), rect, icon, color, color);
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&row.label).strong());
-                        ui.label(RichText::new(state).small().color(color));
+                        ui.label(RichText::new(message(language, &row.label)).strong());
+                        ui.label(RichText::new(t(language, status)).small().color(color));
                     });
                     if let Some(reason) = &row.reason {
-                        ui.label(RichText::new(reason).small().color(color));
+                        ui.label(
+                            RichText::new(message(language, reason))
+                                .small()
+                                .color(color),
+                        );
                     }
                     if let Some(hint) = &row.fix_hint {
                         ui.label(
-                            RichText::new(format!("Fix: {hint}"))
-                                .small()
-                                .color(TEXT_SECONDARY),
+                            RichText::new(format!(
+                                "{}: {}",
+                                t(language, "Fix"),
+                                message(language, hint)
+                            ))
+                            .small()
+                            .color(TEXT_SECONDARY),
                         );
                     }
                 });

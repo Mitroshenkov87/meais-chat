@@ -1,6 +1,7 @@
 use egui::{Label, RichText, ScrollArea};
 use meais_core::job_history::JobHistoryStatus;
 
+use crate::i18n::{message, t};
 use crate::state::AppState;
 use crate::theme::{
     page_header, secondary_button, show_card, ERROR, SPACE_2, SPACE_3, SUCCESS, TEXT_SECONDARY,
@@ -8,22 +9,28 @@ use crate::theme::{
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
     page_header(
         ui,
-        "Job log",
-        Some("The last 500 completed, failed, and cancelled jobs"),
+        tr("Job log"),
+        Some(tr("The last 500 completed, failed, and cancelled jobs")),
     );
     ui.add_space(SPACE_2);
     let mut clear = false;
     let mut retry = None;
     ui.horizontal(|ui| {
-        ui.label(format!("{} saved entries", state.jobs.history.len()));
-        if !state.jobs.history.is_empty() && secondary_button(ui, "Clear history").clicked() {
+        ui.label(format!(
+            "{}: {}",
+            tr("Saved entries"),
+            state.jobs.history.len()
+        ));
+        if !state.jobs.history.is_empty() && secondary_button(ui, tr("Clear history")).clicked() {
             clear = true;
         }
     });
     if let Some(error) = &state.jobs.history_error {
-        ui.colored_label(ERROR, error);
+        ui.colored_label(ERROR, message(language, error));
     }
     ui.add_space(SPACE_2);
     ScrollArea::vertical()
@@ -31,20 +38,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         .show(ui, |ui| {
             if state.jobs.history.is_empty() {
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
                         "Finished jobs will appear here and remain available after restart.",
-                    )
+                    ))
                     .color(TEXT_SECONDARY),
                 );
             }
             for entry in &state.jobs.history {
                 show_card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&entry.title).strong());
+                        ui.label(RichText::new(message(language, &entry.title)).strong());
                         let (status, color) = match entry.status {
-                            JobHistoryStatus::Completed => ("Completed", SUCCESS),
-                            JobHistoryStatus::Failed => ("Failed", ERROR),
-                            JobHistoryStatus::Cancelled => ("Cancelled", WARNING),
+                            JobHistoryStatus::Completed => (tr("Completed"), SUCCESS),
+                            JobHistoryStatus::Failed => (tr("Failed"), ERROR),
+                            JobHistoryStatus::Cancelled => (tr("Cancelled"), WARNING),
                         };
                         ui.colored_label(color, status);
                         ui.label(
@@ -56,26 +63,35 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                     });
                     ui.label(
                         RichText::new(format!(
-                            "Started {} · ended {}",
+                            "{} {} · {} {}",
+                            tr("Started"),
                             entry.started_at.to_rfc3339(),
+                            tr("ended"),
                             entry.ended_at.to_rfc3339()
                         ))
                         .small()
                         .color(TEXT_SECONDARY),
                     );
                     if let Some(error) = &entry.error {
-                        ui.add(Label::new(RichText::new(error).color(ERROR)).wrap());
+                        ui.add(
+                            Label::new(RichText::new(message(language, error)).color(ERROR)).wrap(),
+                        );
                     }
                     if let Some(hint) = &entry.hint {
                         ui.add(
                             Label::new(
-                                RichText::new(format!("How to fix: {hint}")).color(TEXT_SECONDARY),
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    tr("How to fix"),
+                                    message(language, hint)
+                                ))
+                                .color(TEXT_SECONDARY),
                             )
                             .wrap(),
                         );
                     }
                     if !entry.output_paths.is_empty() {
-                        ui.label("Outputs:");
+                        ui.label(tr("Outputs:"));
                         for path in &entry.output_paths {
                             ui.label(
                                 RichText::new(path.display().to_string())
@@ -91,8 +107,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                             && entry.kind != "download"
                     });
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Retry"))
-                        .on_hover_text("Run with the saved parameters and current validation")
+                        .add_enabled(!busy, egui::Button::new(tr("Retry")))
+                        .on_hover_text(tr("Run with the saved parameters and current validation"))
                         .clicked()
                     {
                         retry = Some(entry.id.clone());

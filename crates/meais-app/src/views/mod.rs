@@ -14,18 +14,23 @@ use std::path::PathBuf;
 
 use egui::{RichText, Ui};
 
+use crate::i18n::{message, Language};
 use crate::theme::{ERROR, SPACE_2, TEXT_SECONDARY};
 
-pub fn notice(ui: &mut Ui, notice: &Option<String>) {
+pub fn notice(ui: &mut Ui, language: Language, notice: &Option<String>) {
     if let Some(notice) = notice {
         ui.add_space(SPACE_2);
-        ui.label(RichText::new(notice).color(TEXT_SECONDARY).italics());
+        ui.label(
+            RichText::new(message(language, notice))
+                .color(TEXT_SECONDARY)
+                .italics(),
+        );
     }
 }
 
-pub fn error(ui: &mut Ui, error: &Option<String>) {
+pub fn error(ui: &mut Ui, language: Language, error: &Option<String>) {
     if let Some(error) = error {
-        ui.colored_label(ERROR, error);
+        ui.colored_label(ERROR, message(language, error));
     }
 }
 

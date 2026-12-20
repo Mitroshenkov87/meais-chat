@@ -3,6 +3,7 @@ use meais_core::automode::HardwareCapacity;
 use meais_core::mdl::InstalledModel;
 use tokio::runtime::Runtime;
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{icon_button_with_shortcut, OrbIcon};
 use crate::jobs::JobsState;
 use crate::shortcuts::ShortcutId;
@@ -19,6 +20,7 @@ use crate::ui::{model_card, ModelCardAction, ModelCardData};
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut RightPanelViewState,
     hardware: &HardwareSnapshot,
     active_tab: StudioTab,
@@ -32,12 +34,12 @@ pub fn show(
 ) {
     state.poll_hf(runtime, hf_pipeline_tag(active_tab, forge_tab));
     ui.horizontal(|ui| {
-        section_header(ui, "Setup guide", None);
+        section_header(ui, t(language, "Setup guide"), None);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button_with_shortcut(
                 ui,
                 OrbIcon::Collapse,
-                "Collapse setup guide",
+                t(language, "Collapse setup guide"),
                 false,
                 ShortcutId::ToggleSetupGuide,
             )
@@ -51,16 +53,17 @@ pub fn show(
     ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            mode_controls(ui, state);
+            mode_controls(ui, language, state);
             ui.add_space(SPACE_3);
-            hardware_summary(ui, hardware);
+            hardware_summary(ui, language, hardware);
             if matches!(active_tab, StudioTab::CanvasStudio | StudioTab::ModelForge) {
                 ui.add_space(SPACE_3);
-                automatic_summary(ui, state, active_tab, forge_tab, images, voices);
+                automatic_summary(ui, language, state, active_tab, forge_tab, images, voices);
             }
             ui.add_space(SPACE_3);
             model_sources(
                 ui,
+                language,
                 state,
                 hardware,
                 installed,
@@ -72,28 +75,34 @@ pub fn show(
         });
 }
 
-fn mode_controls(ui: &mut egui::Ui, state: &mut RightPanelViewState) {
+fn mode_controls(ui: &mut egui::Ui, language: Language, state: &mut RightPanelViewState) {
     show_card(ui, |ui| {
         let mut automatic = state.automatic;
-        if ui.checkbox(&mut automatic, "Automatic mode").changed() {
+        if ui
+            .checkbox(&mut automatic, t(language, "Automatic mode"))
+            .changed()
+        {
             state.set_automatic(automatic);
         }
         ui.label(
-            RichText::new("Choose models and settings for this computer")
+            RichText::new(t(language, "Choose models and settings for this computer"))
                 .small()
                 .color(TEXT_SECONDARY),
         );
         ui.add_space(SPACE_1);
         let mut manual = state.manual_settings;
-        if ui.checkbox(&mut manual, "Manual settings").changed() {
+        if ui
+            .checkbox(&mut manual, t(language, "Manual settings"))
+            .changed()
+        {
             state.set_manual_settings(manual);
         }
     });
 }
 
-fn hardware_summary(ui: &mut egui::Ui, hardware: &HardwareSnapshot) {
+fn hardware_summary(ui: &mut egui::Ui, language: Language, hardware: &HardwareSnapshot) {
     show_card(ui, |ui| {
-        section_header(ui, "Detected hardware", None);
+        section_header(ui, t(language, "Detected hardware"), None);
         if let Some(profile) = &hardware.profile {
             let capacity = HardwareCapacity::from_profile(profile);
             if let Some(gpu) = profile.gpus.iter().max_by_key(|gpu| gpu.total_vram_mb) {
@@ -104,7 +113,7 @@ fn hardware_summary(ui: &mut egui::Ui, hardware: &HardwareSnapshot) {
                     gpu.free_vram_mb as f64 / 1024.0
                 ));
             } else {
-                ui.label("CPU mode · no NVIDIA GPU detected");
+                ui.label(t(language, "CPU mode · no NVIDIA GPU detected"));
             }
             ui.label(format!(
                 "RAM: {:.1} GiB total · {:.1} GiB free",
@@ -112,9 +121,9 @@ fn hardware_summary(ui: &mut egui::Ui, hardware: &HardwareSnapshot) {
                 profile.ram.available_mb as f64 / 1024.0
             ));
             ui.add_space(SPACE_1);
-            pill(ui, capacity.tier().label());
+            pill(ui, message(language, capacity.tier().label()));
         } else {
-            ui.label("CPU / low-memory fallback");
+            ui.label(t(language, "CPU / low-memory fallback"));
             if let Some(error) = &hardware.error {
                 ui.add(Label::new(RichText::new(error).small().color(TEXT_SECONDARY)).wrap());
             }
@@ -124,6 +133,7 @@ fn hardware_summary(ui: &mut egui::Ui, hardware: &HardwareSnapshot) {
 
 fn automatic_summary(
     ui: &mut egui::Ui,
+    language: Language,
     state: &RightPanelViewState,
     active_tab: StudioTab,
     forge_tab: ModelForgeTab,
@@ -134,14 +144,16 @@ fn automatic_summary(
         section_header(
             ui,
             if state.automatic {
-                "Recommended setup"
+                t(language, "Recommended setup")
             } else {
-                "Current setup"
+                t(language, "Current setup")
             },
             Some(match active_tab {
-                StudioTab::CanvasStudio => "Canvas Studio image generation",
-                StudioTab::ModelForge if forge_tab == ModelForgeTab::Voices => "Voice training",
-                _ => "Image LoRA training",
+                StudioTab::CanvasStudio => t(language, "Canvas Studio image generation"),
+                StudioTab::ModelForge if forge_tab == ModelForgeTab::Voices => {
+                    t(language, "Voice training")
+                }
+                _ => t(language, "Image LoRA training"),
             }),
         );
         match active_tab {
@@ -161,8 +173,12 @@ fn automatic_summary(
                     "custom"
                 };
                 ui.label(format!(
-                    "{} · {} steps · guidance {:.1}",
-                    precision, images.job.sampler.steps, images.job.sampler.guidance_scale
+                    "{} · {} {} · {} {:.1}",
+                    message(language, precision),
+                    images.job.sampler.steps,
+                    t(language, "steps"),
+                    t(language, "guidance"),
+                    images.job.sampler.guidance_scale
                 ));
             }
             StudioTab::ModelForge if forge_tab == ModelForgeTab::ImageLora => {
@@ -176,14 +192,24 @@ fn automatic_summary(
                     .wrap(),
                 );
                 if state.automatic {
-                    ui.label(format!("{} precision", state.automatic_precision));
+                    ui.label(format!(
+                        "{} {}",
+                        message(language, &state.automatic_precision),
+                        t(language, "precision")
+                    ));
                 }
                 ui.label(format!(
-                    "Rank {} · {} steps · gradient accumulation {}",
-                    images.training.rank, images.training.steps, images.training.grad_accum
+                    "{} {} · {} {} · {} {}",
+                    t(language, "Rank"),
+                    images.training.rank,
+                    images.training.steps,
+                    t(language, "steps"),
+                    t(language, "gradient accumulation"),
+                    images.training.grad_accum
                 ));
                 ui.label(format!(
-                    "Learning rate {:.5}",
+                    "{} {:.5}",
+                    t(language, "Learning rate"),
                     images.training.learning_rate
                 ));
             }
@@ -198,20 +224,35 @@ fn automatic_summary(
                     .wrap(),
                 );
                 ui.label(format!(
-                    "Rank {} · alpha {} · {} epochs",
-                    voices.config.rank, voices.config.alpha, voices.config.epochs
+                    "{} {} · {} {} · {} {}",
+                    t(language, "Rank"),
+                    voices.config.rank,
+                    t(language, "alpha"),
+                    voices.config.alpha,
+                    voices.config.epochs,
+                    t(language, "epochs")
                 ));
                 ui.label(format!(
-                    "Batch {} · gradient accumulation {} · LR {:.1e}",
-                    voices.config.batch_size, voices.config.grad_accum, voices.config.lr
+                    "{} {} · {} {} · LR {:.1e}",
+                    t(language, "Batch"),
+                    voices.config.batch_size,
+                    t(language, "gradient accumulation"),
+                    voices.config.grad_accum,
+                    voices.config.lr
                 ));
             }
         }
         ui.add_space(SPACE_1);
-        let reason = if state.automatic {
-            state.automatic_reason.as_str()
+        let reason = if state.automatic && language == Language::Russian {
+            t(language, "Automatic hardware recommendation").into()
+        } else if state.automatic {
+            message(language, &state.automatic_reason)
         } else {
-            "Manual settings are active. Adjust the Advanced controls on the page."
+            t(
+                language,
+                "Manual settings are active. Adjust the Advanced controls on the page.",
+            )
+            .into()
         };
         ui.add(Label::new(RichText::new(reason).small().color(TEXT_SECONDARY)).wrap());
     });
@@ -220,6 +261,7 @@ fn automatic_summary(
 #[allow(clippy::too_many_arguments)]
 fn model_sources(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut RightPanelViewState,
     hardware: &HardwareSnapshot,
     installed: &[InstalledModel],
@@ -230,8 +272,11 @@ fn model_sources(
 ) {
     section_header(
         ui,
-        "Model sources",
-        Some("Curated mirrors first, public hub search second"),
+        t(language, "Model sources"),
+        Some(t(
+            language,
+            "Curated mirrors first, public hub search second",
+        )),
     );
     ui.add_space(SPACE_2);
     show_card(ui, |ui| {
@@ -240,12 +285,12 @@ fn model_sources(
             .as_ref()
             .map(|catalog| catalog.models.len())
             .unwrap_or(0);
-        CollapsingHeader::new(format!("Our models · {count}"))
+        CollapsingHeader::new(format!("{} · {count}", t(language, "Our models")))
             .default_open(true)
             .show(ui, |ui| {
                 ui.add(
                     TextEdit::singleline(&mut state.our_models_filter)
-                        .hint_text("Filter our models")
+                        .hint_text(t(language, "Filter our models"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(SPACE_1);
@@ -255,8 +300,10 @@ fn model_sources(
                 if let Some(catalog) = &state.catalog {
                     ui.label(
                         RichText::new(format!(
-                            "Verified snapshot · serial {} · works offline",
-                            catalog.serial
+                            "{} · {} · {}",
+                            t(language, "Verified snapshot"),
+                            catalog.serial,
+                            t(language, "works offline")
                         ))
                         .small()
                         .color(TEXT_SECONDARY),
@@ -289,6 +336,7 @@ fn model_sources(
                                     .find(|download| download.job.model_id == model.descriptor.id);
                                 let action = model_card(
                                     ui,
+                                    language,
                                     ModelCardData {
                                         name: &model.descriptor.display_name,
                                         id: &model.descriptor.id,
@@ -316,7 +364,7 @@ fn model_sources(
     show_card(ui, |ui| {
         let mut enabled = state.show_all_hf;
         if ui
-            .checkbox(&mut enabled, "Show all Hugging Face models")
+            .checkbox(&mut enabled, t(language, "Show all Hugging Face models"))
             .changed()
         {
             state.set_hf_enabled(enabled);
@@ -325,13 +373,16 @@ fn model_sources(
             return;
         }
         ui.label(
-            RichText::new("Public metadata search only · no weights are downloaded")
-                .small()
-                .color(TEXT_SECONDARY),
+            RichText::new(t(
+                language,
+                "Public metadata search only · no weights are downloaded",
+            ))
+            .small()
+            .color(TEXT_SECONDARY),
         );
         let response = ui.add(
             TextEdit::singleline(&mut state.hf_query)
-                .hint_text("Search Hugging Face")
+                .hint_text(t(language, "Search Hugging Face"))
                 .desired_width(f32::INFINITY),
         );
         if response.changed() {
@@ -339,7 +390,7 @@ fn model_sources(
         }
         if let Some(tag) = hf_pipeline_tag(active_tab, forge_tab) {
             ui.label(
-                RichText::new(format!("Task filter: {tag}"))
+                RichText::new(format!("{}: {tag}", t(language, "Task filter")))
                     .small()
                     .color(TEXT_SECONDARY),
             );
@@ -347,7 +398,7 @@ fn model_sources(
         if state.hf_loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Loading models…");
+                ui.label(t(language, "Loading models…"));
             });
         }
         if let Some(error) = &state.hf_error {
@@ -358,7 +409,7 @@ fn model_sources(
             && state.hf_error.is_none()
             && !state.hf_dirty
         {
-            ui.label(RichText::new("No models found").color(TEXT_SECONDARY));
+            ui.label(RichText::new(t(language, "No models found")).color(TEXT_SECONDARY));
         }
         for model in &state.hf_results {
             ui.add_space(SPACE_1);
@@ -372,9 +423,13 @@ fn model_sources(
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("{} downloads", model.downloads))
-                                .small()
-                                .color(TEXT_SECONDARY),
+                            RichText::new(format!(
+                                "{}: {}",
+                                t(language, "Downloads"),
+                                model.downloads
+                            ))
+                            .small()
+                            .color(TEXT_SECONDARY),
                         );
                         if let Some(task) = &model.pipeline_tag {
                             ui.label(RichText::new(task).small().color(HONEY_HOVER));

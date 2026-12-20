@@ -270,9 +270,10 @@ fn app_executable() -> PathBuf {
 fn status_text(data: &Value) -> String {
     let panels = &data["open_panels"];
     format!(
-        "Screen: {}\nStudio: {}\nPanels: left {}, right {}, overlay {}\nReduce motion: {}\nToasts: {}\nJobs: {}\nViewer folder: {}\nForge dataset: {}\nDubbing input: {}",
+        "Screen: {}\nStudio: {}\nLanguage: {}\nPanels: left {}, right {}, overlay {}\nReduce motion: {}\nToasts: {}\nJobs: {}\nViewer folder: {}\nForge dataset: {}\nDubbing input: {}",
         data["screen"].as_str().unwrap_or("unknown"),
         data["studio"].as_str().unwrap_or("unknown"),
+        data["language"].as_str().unwrap_or("unknown"),
         data["open_panels"]["left"].as_bool().unwrap_or(false),
         panels["right"].as_bool().unwrap_or(false),
         panels["overlay"].as_str().unwrap_or("none"),

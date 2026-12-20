@@ -4,6 +4,7 @@ use meais_chat_engine::{
     SamplingPreset, SidecarStatus, DEFAULT_MODEL_ID,
 };
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{
     icon_button, icon_text_button, primary_icon_text_button,
     primary_icon_text_button_with_shortcut, OrbIcon,
@@ -18,10 +19,12 @@ use crate::ui::{empty_state, EmptyState};
 
 pub fn show(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut ChatViewState,
     store: &ChatStore,
     reduced_motion: bool,
 ) -> Vec<CrossTabCommand> {
+    let tr = |text| t(language, text);
     let mut action = None;
     let mut commands = Vec::new();
     egui::Panel::left("chat-conversations")
@@ -31,9 +34,13 @@ pub fn show(
         .max_size(400.0)
         .frame(nested_panel_frame())
         .show(ui, |ui| {
-            section_header(ui, "Conversations", Some("Local sessions and branches"));
-            crate::views::text_edit_row(ui, &mut state.new_title, "New conversation", |ui| {
-                if icon_button(ui, OrbIcon::Add, "Create conversation", false).clicked() {
+            section_header(
+                ui,
+                tr("Conversations"),
+                Some(tr("Local sessions and branches")),
+            );
+            crate::views::text_edit_row(ui, &mut state.new_title, tr("New conversation"), |ui| {
+                if icon_button(ui, OrbIcon::Add, tr("Create conversation"), false).clicked() {
                     action = Some(Action::Create);
                 }
             });
@@ -46,10 +53,10 @@ pub fn show(
                             ui,
                             EmptyState::new(
                                 OrbIcon::Chat,
-                                "No conversations yet",
-                                "Start a private local conversation with a new chat.",
+                                tr("No conversations yet"),
+                                tr("Start a private local conversation with a new chat."),
                             )
-                            .action("New chat"),
+                            .action(tr("New chat")),
                         )
                     {
                         action = Some(Action::Create);
@@ -57,7 +64,7 @@ pub fn show(
                     for session in &state.sessions {
                         let selected = state.selected_session.as_deref() == Some(&session.id);
                         let title = if session.title.trim().is_empty() {
-                            "Untitled"
+                            tr("Untitled")
                         } else {
                             &session.title
                         };
@@ -89,19 +96,19 @@ pub fn show(
                     status_dot(
                         ui,
                         status_color,
-                        &format!("Sidecar {:?}", state.sidecar_status),
+                        &message(language, &format!("Sidecar {:?}", state.sidecar_status)),
                     );
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                if primary_icon_text_button(ui, OrbIcon::Play, "Start local server").clicked() {
+                if primary_icon_text_button(ui, OrbIcon::Play, tr("Start local server")).clicked() {
                     state.pending_control = Some(ChatControl::StartSidecar);
                 }
-                if icon_text_button(ui, OrbIcon::Stop, "Stop").clicked() {
+                if icon_text_button(ui, OrbIcon::Stop, tr("Stop")).clicked() {
                     state.pending_control = Some(ChatControl::StopSidecar);
                 }
             });
-            CollapsingHeader::new("Details").show(ui, |ui| {
+            CollapsingHeader::new(tr("Details")).show(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
                         "{}:{}",
@@ -112,7 +119,7 @@ pub fn show(
                 );
             });
             if let Some(error) = &state.sidecar_error {
-                ui.colored_label(ERROR, error);
+                ui.colored_label(ERROR, message(language, error));
             }
 
             let messages = state.active_messages();
@@ -136,16 +143,18 @@ pub fn show(
                     egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
                         .desired_width(f32::INFINITY)
                         .text(format!(
-                            "Context: {} / {} tokens · {} omitted",
+                            "{}: {} / {} · {}: {}",
+                            tr("Context"),
                             prompt.estimated_total_tokens,
                             state.sidecar_config.ctx_size,
+                            tr("omitted"),
                             prompt.truncated_messages
                         )),
                 );
             }
 
             ui.horizontal_wrapped(|ui| {
-                ui.label("Branch");
+                ui.label(tr("Branch"));
                 let branches = state.branch_options();
                 let active = state
                     .session
@@ -157,7 +166,7 @@ pub fn show(
                             .as_deref()
                             .and_then(|active| branches.iter().find(|(id, _)| id == active))
                             .map(|(_, label)| label.as_str())
-                            .unwrap_or("Root"),
+                            .unwrap_or_else(|| tr("Root")),
                     )
                     .show_ui(ui, |ui| {
                         for (id, label) in branches {
@@ -169,11 +178,11 @@ pub fn show(
                             }
                         }
                     });
-                if icon_text_button(ui, OrbIcon::Rename, "Rename").clicked() {
+                if icon_text_button(ui, OrbIcon::Rename, tr("Rename")).clicked() {
                     action = Some(Action::Rename);
                 }
-                if icon_text_button(ui, OrbIcon::Delete, "Delete")
-                    .on_hover_text("Delete the selected local conversation")
+                if icon_text_button(ui, OrbIcon::Delete, tr("Delete"))
+                    .on_hover_text(tr("Delete the selected local conversation"))
                     .clicked()
                 {
                     action = Some(Action::Delete);
@@ -181,7 +190,7 @@ pub fn show(
             });
             ui.add(
                 TextEdit::singleline(&mut state.rename_title)
-                    .hint_text("Conversation title")
+                    .hint_text(tr("Conversation title"))
                     .desired_width(f32::INFINITY),
             );
             ui.separator();
@@ -198,6 +207,7 @@ pub fn show(
                     for message in &messages {
                         copied |= message_card(
                             ui,
+                            language,
                             message.role,
                             &message.content,
                             message.token_count,
@@ -205,7 +215,7 @@ pub fn show(
                         );
                     }
                     if state.is_thinking() {
-                        thinking_bubble(ui, reduced_motion);
+                        thinking_bubble(ui, language, reduced_motion);
                     } else if state.generating && !state.streaming_text.is_empty() {
                         let caret = if caret_visible(ui.input(|input| input.time), reduced_motion) {
                             " ▌"
@@ -213,7 +223,7 @@ pub fn show(
                             ""
                         };
                         let content = format!("{}{caret}", state.streaming_text);
-                        message_card(ui, ChatRole::Assistant, &content, None, false);
+                        message_card(ui, language, ChatRole::Assistant, &content, None, false);
                         if !reduced_motion {
                             ui.ctx()
                                 .request_repaint_after(std::time::Duration::from_millis(80));
@@ -226,7 +236,7 @@ pub fn show(
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 TypeRole::PageTitle
-                                    .rich_text("Begin a private, local conversation")
+                                    .rich_text(tr("Begin a private, local conversation"))
                                     .color(TEXT_SECONDARY),
                             );
                         });
@@ -237,9 +247,9 @@ pub fn show(
             }
 
             ui.horizontal(|ui| {
-                ui.label("Sampling");
+                ui.label(tr("Sampling"));
                 ComboBox::from_id_salt("sampling-preset")
-                    .selected_text(format!("{:?}", state.sampling_preset))
+                    .selected_text(message(language, &format!("{:?}", state.sampling_preset)))
                     .show_ui(ui, |ui| {
                         for preset in [
                             SamplingPreset::Balanced,
@@ -252,18 +262,18 @@ pub fn show(
                             ui.selectable_value(
                                 &mut state.sampling_preset,
                                 preset,
-                                format!("{preset:?}"),
+                                message(language, &format!("{preset:?}")),
                             );
                         }
                     });
                 if state.generating {
-                    if icon_text_button(ui, OrbIcon::Stop, "Cancel").clicked() {
+                    if icon_text_button(ui, OrbIcon::Stop, tr("Cancel")).clicked() {
                         action = Some(Action::Cancel);
                     }
                 } else if primary_icon_text_button_with_shortcut(
                     ui,
                     OrbIcon::Send,
-                    "Send",
+                    tr("Send"),
                     ShortcutId::SendChat,
                 )
                 .clicked()
@@ -275,20 +285,20 @@ pub fn show(
                 TextEdit::multiline(&mut state.composer)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Write a prompt for the local model…"),
+                    .hint_text(tr("Write a prompt for the local model…")),
             );
             if ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.ctrl) {
                 action = Some(Action::Send);
             }
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Handoff").small().color(TEXT_SECONDARY));
-                if icon_text_button(ui, OrbIcon::Books, "Send to Books").clicked() {
+                ui.label(RichText::new(tr("Handoff")).small().color(TEXT_SECONDARY));
+                if icon_text_button(ui, OrbIcon::Books, tr("Send to Books")).clicked() {
                     if let Some(text) = handoff_text(state, &messages) {
                         commands.push(CrossTabCommand::SendToPlotweaverOutline { text });
                     }
                 }
-                if icon_text_button(ui, OrbIcon::Images, "Send to Canvas").clicked() {
+                if icon_text_button(ui, OrbIcon::Images, tr("Send to Canvas")).clicked() {
                     if let Some(prompt) = handoff_text(state, &messages) {
                         commands.push(CrossTabCommand::SendToCanvasPrompt {
                             prompt,
@@ -296,7 +306,7 @@ pub fn show(
                         });
                     }
                 }
-                if icon_text_button(ui, OrbIcon::Dubbing, "Send to Dubbing").clicked() {
+                if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dubbing")).clicked() {
                     if let Some(text) = handoff_text(state, &messages) {
                         commands.push(CrossTabCommand::SendToDubbingTranslate {
                             text,
@@ -307,7 +317,7 @@ pub fn show(
                 }
             });
             ui.horizontal(|ui| {
-                if icon_text_button(ui, OrbIcon::Viewer, "Open in Viewer").clicked()
+                if icon_text_button(ui, OrbIcon::Viewer, tr("Open in Viewer")).clicked()
                     && !state.viewer_asset_path.trim().is_empty()
                 {
                     commands.push(CrossTabCommand::OpenInViewer {
@@ -316,11 +326,11 @@ pub fn show(
                 }
                 ui.add(
                     TextEdit::singleline(&mut state.viewer_asset_path)
-                        .hint_text("Image path for ViewCraft")
+                        .hint_text(tr("Image path for ViewCraft"))
                         .desired_width(ui.available_width()),
                 );
             });
-            crate::views::notice(ui, &state.notice);
+            crate::views::notice(ui, language, &state.notice);
         });
 
     match action {
@@ -352,16 +362,17 @@ fn handoff_text(
 
 fn message_card(
     ui: &mut egui::Ui,
+    language: Language,
     role: ChatRole,
     content: &str,
     tokens: Option<u32>,
     allow_copy: bool,
 ) -> bool {
     let name = match role {
-        ChatRole::User => "You",
+        ChatRole::User => t(language, "You"),
         ChatRole::Assistant => "MEAIS",
-        ChatRole::System => "System",
-        ChatRole::Tool => "Tool",
+        ChatRole::System => t(language, "System"),
+        ChatRole::Tool => t(language, "Tool"),
     };
     let user = role == ChatRole::User;
     let alignment = if user {
@@ -386,7 +397,7 @@ fn message_card(
                     pill(ui, name);
                     if let Some(tokens) = tokens {
                         ui.label(
-                            RichText::new(format!("{tokens} tokens"))
+                            RichText::new(format!("{tokens} {}", t(language, "tokens")))
                                 .small()
                                 .color(TEXT_SECONDARY),
                         );
@@ -400,7 +411,7 @@ fn message_card(
                 egui::vec2(52.0, 24.0),
             );
             if ui
-                .put(button_rect, egui::Button::new("Copy").small())
+                .put(button_rect, egui::Button::new(t(language, "Copy")).small())
                 .clicked()
             {
                 ui.ctx().copy_text(content.to_owned());
@@ -412,12 +423,13 @@ fn message_card(
     copied
 }
 
-fn thinking_bubble(ui: &mut egui::Ui, reduced_motion: bool) {
+fn thinking_bubble(ui: &mut egui::Ui, language: Language, reduced_motion: bool) {
     let content = format!(
-        "Thinking{}",
+        "{}{}",
+        t(language, "Thinking"),
         thinking_dots(ui.input(|input| input.time), reduced_motion)
     );
-    message_card(ui, ChatRole::Assistant, &content, None, false);
+    message_card(ui, language, ChatRole::Assistant, &content, None, false);
     if !reduced_motion {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(120));

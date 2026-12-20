@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use egui::{Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use crate::i18n::{message, t, Language};
 use crate::theme::{
     secondary_button, show_card, TypeRole, BORDER, ELEVATED, ERROR, HONEY, SUCCESS, TEXT_SECONDARY,
     WARNING,
@@ -136,18 +137,23 @@ pub fn indeterminate_phase(time_seconds: f64, reduced_motion: bool) -> f32 {
     }
 }
 
-pub fn job_progress_card(ui: &mut Ui, progress: &JobProgress, reduced_motion: bool) -> bool {
+pub fn job_progress_card(
+    ui: &mut Ui,
+    language: Language,
+    progress: &JobProgress,
+    reduced_motion: bool,
+) -> bool {
     let mut cancel_clicked = false;
     show_card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(TypeRole::Section.text(&progress.title));
+            ui.label(TypeRole::Section.text(message(language, &progress.title)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (label, color) = match progress.status {
-                    JobStatus::Queued => ("Queued", TEXT_SECONDARY),
-                    JobStatus::Running => ("Running", HONEY),
-                    JobStatus::Completed => ("Completed", SUCCESS),
-                    JobStatus::Failed => ("Failed", ERROR),
-                    JobStatus::Cancelled => ("Cancelled", WARNING),
+                    JobStatus::Queued => (t(language, "Queued"), TEXT_SECONDARY),
+                    JobStatus::Running => (t(language, "Running"), HONEY),
+                    JobStatus::Completed => (t(language, "Completed"), SUCCESS),
+                    JobStatus::Failed => (t(language, "Failed"), ERROR),
+                    JobStatus::Cancelled => (t(language, "Cancelled"), WARNING),
                 };
                 ui.colored_label(color, label);
             });
@@ -162,16 +168,20 @@ pub fn job_progress_card(ui: &mut Ui, progress: &JobProgress, reduced_motion: bo
             .unwrap_or_else(|| "—".into());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(percent).strong());
-            ui.label(RichText::new(&progress.step).color(TEXT_SECONDARY));
+            ui.label(RichText::new(message(language, &progress.step)).color(TEXT_SECONDARY));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let eta = eta
-                    .map(|eta| format!("ETA {}", format_job_duration(eta)))
-                    .unwrap_or_else(|| "ETA unknown".into());
+                    .map(|eta| format!("{} {}", t(language, "ETA"), format_job_duration(eta)))
+                    .unwrap_or_else(|| t(language, "ETA unknown").into());
                 ui.label(RichText::new(eta).small().color(TEXT_SECONDARY));
                 ui.label(
-                    RichText::new(format!("Elapsed {}", format_job_duration(elapsed)))
-                        .small()
-                        .color(TEXT_SECONDARY),
+                    RichText::new(format!(
+                        "{} {}",
+                        t(language, "Elapsed"),
+                        format_job_duration(elapsed)
+                    ))
+                    .small()
+                    .color(TEXT_SECONDARY),
                 );
             });
         });
@@ -180,7 +190,7 @@ pub fn job_progress_card(ui: &mut Ui, progress: &JobProgress, reduced_motion: bo
         if progress.is_running() {
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                cancel_clicked = secondary_button(ui, "Cancel").clicked();
+                cancel_clicked = secondary_button(ui, t(language, "Cancel")).clicked();
             });
         }
     });

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, FontId, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
+use crate::i18n::{t, Language};
 use crate::icons::{paint_icon, OrbIcon};
 use crate::theme::{BORDER, HONEY, HOVER_FILL, PANEL, RADIUS, SPACE_3, TEXT_SECONDARY};
 
@@ -21,6 +22,7 @@ pub struct DropSelection {
 pub fn drop_zone(
     ui: &mut Ui,
     _id: &str,
+    language: Language,
     title: &str,
     hint: &str,
     target: DropTarget,
@@ -60,7 +62,7 @@ pub fn drop_zone(
             ),
             Align2::LEFT_CENTER,
             if hovering_files {
-                "Release to use these files"
+                t(language, "Release to use these files")
             } else {
                 title
             },
@@ -190,15 +192,26 @@ fn dashed_rect(ui: &Ui, rect: Rect, color: egui::Color32, width: f32) {
     }
 }
 
-pub fn drop_notice(selection: &DropSelection, subject: &str) -> String {
-    let count = format!(
-        "{} item{} dropped",
-        selection.item_count,
-        if selection.item_count == 1 { "" } else { "s" }
-    );
-    match &selection.path {
-        Some(path) => format!("{count} · {subject}: {}", path.display()),
-        None => format!("{count} · no suitable {subject} found"),
+pub fn drop_notice(language: Language, selection: &DropSelection, subject: &str) -> String {
+    match language {
+        Language::English => {
+            let count = format!(
+                "{} item{} dropped",
+                selection.item_count,
+                if selection.item_count == 1 { "" } else { "s" }
+            );
+            match &selection.path {
+                Some(path) => format!("{count} · {subject}: {}", path.display()),
+                None => format!("{count} · no suitable {subject} found"),
+            }
+        }
+        Language::Russian => {
+            let count = format!("Перетащено элементов: {}", selection.item_count);
+            match &selection.path {
+                Some(path) => format!("{count} · {subject}: {}", path.display()),
+                None => format!("{count} · подходящий элемент не найден: {subject}"),
+            }
+        }
     }
 }
 

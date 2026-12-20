@@ -7,6 +7,7 @@ use meais_images::forge::{DatasetMode, LoraTrainingMode};
 use meais_images::policy::AdultContext;
 use meais_viewer::handoff::ViewerHandoff;
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{icon_button, icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
 use crate::state::{CrossTabQueue, ImagesViewState, ModelForgeTab, VoiceTrainingState};
@@ -28,6 +29,7 @@ pub struct ForgeOutput {
 
 pub fn show_canvas(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut ImagesViewState,
     jobs: &mut JobsState,
     queue: &mut CrossTabQueue,
@@ -37,10 +39,15 @@ pub fn show_canvas(
 ) -> Option<CrossTabCommand> {
     let mut open_in_viewer = None;
     let mut action = None;
-    page_header(ui, "Canvas Studio", Some("ForgeCraft · image generation"));
+    page_header(
+        ui,
+        t(language, "Canvas Studio"),
+        Some(t(language, "ForgeCraft · image generation")),
+    );
     ui.add_space(SPACE_3);
     canvas(
         ui,
+        language,
         state,
         jobs,
         thumbnails,
@@ -49,7 +56,7 @@ pub fn show_canvas(
         &mut action,
         &mut open_in_viewer,
     );
-    notice(ui, &state.notice);
+    notice(ui, language, &state.notice);
     if let Some(action) = action {
         match action {
             CanvasAction::Plan => state.plan_canvas(),
@@ -79,6 +86,7 @@ pub fn show_canvas(
 #[allow(clippy::too_many_arguments)]
 pub fn show_forge(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut ImagesViewState,
     voices: &mut VoiceTrainingState,
     jobs: &mut JobsState,
@@ -90,13 +98,21 @@ pub fn show_forge(
     let mut output = ForgeOutput::default();
     page_header(
         ui,
-        "Model Forge",
-        Some("ForgeCraft · image LoRA and voice training"),
+        t(language, "Model Forge"),
+        Some(t(language, "ForgeCraft · image LoRA and voice training")),
     );
     ui.add_space(SPACE_3);
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.forge_tab, ModelForgeTab::ImageLora, "Image LoRA");
-        ui.selectable_value(&mut state.forge_tab, ModelForgeTab::Voices, "Voices");
+        ui.selectable_value(
+            &mut state.forge_tab,
+            ModelForgeTab::ImageLora,
+            t(language, "Image LoRA"),
+        );
+        ui.selectable_value(
+            &mut state.forge_tab,
+            ModelForgeTab::Voices,
+            t(language, "Voices"),
+        );
     });
     ui.add_space(SPACE_3);
     match state.forge_tab {
@@ -104,6 +120,7 @@ pub fn show_forge(
             let mut action = None;
             forge(
                 ui,
+                language,
                 state,
                 jobs,
                 thumbnails,
@@ -111,12 +128,13 @@ pub fn show_forge(
                 reduced_motion,
                 &mut action,
             );
-            notice(ui, &state.notice);
+            notice(ui, language, &state.notice);
             if let Some(action) = action {
                 match action {
                     ForgeAction::Scan => state.scan_forge_dataset(),
                     ForgeAction::DatasetDrop(selection) => {
-                        let notice = drop_notice(&selection, "dataset folder");
+                        let notice =
+                            drop_notice(language, &selection, t(language, "dataset folder"));
                         if let Some(path) = selection.path {
                             state.set_forge_dataset_root(path);
                             state.scan_forge_dataset();
@@ -143,6 +161,7 @@ pub fn show_forge(
         ModelForgeTab::Voices => {
             output.registered_voice = crate::views::voices::show(
                 ui,
+                language,
                 voices,
                 jobs,
                 paths,
@@ -158,6 +177,7 @@ pub fn show_forge(
 #[allow(clippy::too_many_arguments)]
 fn canvas(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut ImagesViewState,
     jobs: &mut JobsState,
     thumbnails: &mut ThumbnailCache,
@@ -166,16 +186,17 @@ fn canvas(
     action: &mut Option<CanvasAction>,
     open: &mut Option<std::path::PathBuf>,
 ) {
+    let tr = |text| t(language, text);
     ui.columns(2, |columns| {
         show_card(&mut columns[0], |ui| {
-            section_header(ui, "Canvas job", Some(state.job.base_model_id.as_str()));
-            ui.label("Prompt");
+            section_header(ui, tr("Canvas job"), Some(state.job.base_model_id.as_str()));
+            ui.label(tr("Prompt"));
             ui.add(
                 TextEdit::multiline(&mut state.job.prompt)
                     .desired_rows(4)
                     .desired_width(f32::INFINITY),
             );
-            ui.label("Negative prompt");
+            ui.label(tr("Negative prompt"));
             ui.add(
                 TextEdit::multiline(&mut state.job.negative_prompt)
                     .desired_rows(2)
@@ -185,9 +206,9 @@ fn canvas(
                 .num_columns(2)
                 .spacing([SPACE_3, SPACE_2])
                 .show(ui, |ui| {
-                    ui.label("Generation mode");
+                    ui.label(tr("Generation mode"));
                     ComboBox::from_id_salt("canvas-mode")
-                        .selected_text(format!("{:?}", state.job.mode))
+                        .selected_text(message(language, &format!("{:?}", state.job.mode)))
                         .show_ui(ui, |ui| {
                             for mode in [
                                 GenerationMode::TextToImage,
@@ -197,11 +218,15 @@ fn canvas(
                                 GenerationMode::Restyle,
                                 GenerationMode::Outpaint,
                             ] {
-                                ui.selectable_value(&mut state.job.mode, mode, format!("{mode:?}"));
+                                ui.selectable_value(
+                                    &mut state.job.mode,
+                                    mode,
+                                    message(language, &format!("{mode:?}")),
+                                );
                             }
                         });
                     ui.end_row();
-                    ui.label("Output format");
+                    ui.label(tr("Output format"));
                     ComboBox::from_id_salt("canvas-output")
                         .selected_text(format!("{:?}", state.job.output_format))
                         .show_ui(ui, |ui| {
@@ -224,7 +249,7 @@ fn canvas(
                     ("Portrait", 832, 1216),
                     ("Landscape", 1216, 832),
                 ] {
-                    if ui.button(label).clicked() {
+                    if ui.button(tr(label)).clicked() {
                         state.set_aspect_ratio(width, height);
                     }
                 }
@@ -242,10 +267,10 @@ fn canvas(
                 );
             });
             if manual_settings {
-                CollapsingHeader::new("Advanced")
+                CollapsingHeader::new(tr("Advanced"))
                     .default_open(true)
                     .show(ui, |ui| {
-                        ui.label("Base model");
+                        ui.label(tr("Base model"));
                         ui.add(
                             TextEdit::singleline(&mut state.job.base_model_id)
                                 .desired_width(f32::INFINITY),
@@ -264,43 +289,44 @@ fn canvas(
                             );
                             ui.add(
                                 TextEdit::singleline(&mut state.seed_input)
-                                    .hint_text("Seed")
+                                    .hint_text(tr("Seed"))
                                     .desired_width(144.0),
                             );
                         });
                         ui.columns(2, |columns| {
                             columns[0].add(
                                 TextEdit::singleline(&mut state.job.sampler.sampler_name)
-                                    .hint_text("Sampler")
+                                    .hint_text(tr("Sampler"))
                                     .desired_width(f32::INFINITY),
                             );
                             columns[1].add(
                                 TextEdit::singleline(&mut state.job.sampler.scheduler)
-                                    .hint_text("Scheduler")
+                                    .hint_text(tr("Scheduler"))
                                     .desired_width(f32::INFINITY),
                             );
                         });
                     });
             }
             ui.horizontal(|ui| {
-                ui.checkbox(&mut state.job.metadata, "Signed provenance metadata");
+                ui.checkbox(&mut state.job.metadata, tr("Signed provenance metadata"));
                 ComboBox::from_id_salt("canvas-policy")
-                    .selected_text(format!("{:?}", state.job.adult_context))
+                    .selected_text(message(language, &format!("{:?}", state.job.adult_context)))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut state.job.adult_context,
                             AdultContext::General,
-                            "General",
+                            tr("General"),
                         );
                         ui.selectable_value(
                             &mut state.job.adult_context,
                             AdultContext::Sexual,
-                            "Restricted adult",
+                            tr("Restricted adult"),
                         );
                     });
             });
             ui.horizontal_wrapped(|ui| {
-                if primary_icon_text_button(ui, OrbIcon::Play, "Generate image plan").clicked() {
+                if primary_icon_text_button(ui, OrbIcon::Play, tr("Generate image plan")).clicked()
+                {
                     *action = Some(CanvasAction::Plan);
                 }
                 let running = jobs
@@ -308,12 +334,13 @@ fn canvas(
                     .progress
                     .as_ref()
                     .is_some_and(|progress| progress.is_running());
-                if icon_text_button(ui, OrbIcon::Images, "Generate image").clicked() && !running {
+                if icon_text_button(ui, OrbIcon::Images, tr("Generate image")).clicked() && !running
+                {
                     *action = Some(CanvasAction::Generate);
                 }
             });
             if let Some(progress) = &jobs.canvas.progress {
-                if job_progress_card(ui, progress, reduced_motion) {
+                if job_progress_card(ui, language, progress, reduced_motion) {
                     jobs.cancel_canvas();
                 }
             }
@@ -321,11 +348,15 @@ fn canvas(
                 pill(
                     ui,
                     format!(
-                        "Ready · {} × {} · seed {}",
-                        plan.width, plan.height, plan.seed
+                        "{} · {} × {} · {} {}",
+                        tr("Ready"),
+                        plan.width,
+                        plan.height,
+                        tr("seed"),
+                        plan.seed
                     ),
                 );
-                CollapsingHeader::new("Details").show(ui, |ui| {
+                CollapsingHeader::new(tr("Details")).show(ui, |ui| {
                     ui.label(
                         RichText::new(plan.output_path("canvas-output").display().to_string())
                             .monospace()
@@ -338,15 +369,15 @@ fn canvas(
         show_card(&mut columns[1], |ui| {
             section_header(
                 ui,
-                "Output gallery",
-                Some("Existing Canvas outputs and handoffs"),
+                tr("Output gallery"),
+                Some(tr("Existing Canvas outputs and handoffs")),
             );
             crate::views::text_edit_row(
                 ui,
                 &mut state.gallery_input,
-                "Generated image path",
+                tr("Generated image path"),
                 |ui| {
-                    if icon_text_button(ui, OrbIcon::Add, "Add output").clicked() {
+                    if icon_text_button(ui, OrbIcon::Add, tr("Add output")).clicked() {
                         *action = Some(CanvasAction::Gallery);
                     }
                 },
@@ -360,10 +391,10 @@ fn canvas(
                     ui,
                     EmptyState::new(
                         OrbIcon::Images,
-                        "No generated outputs",
-                        "Generate an image plan or add an existing output to start a gallery.",
+                        tr("No generated outputs"),
+                        tr("Generate an image plan or add an existing output to start a gallery."),
                     )
-                    .action("Generate image"),
+                    .action(tr("Generate image")),
                 ) {
                     *action = Some(CanvasAction::Plan);
                 }
@@ -374,7 +405,9 @@ fn canvas(
                             .spacing([SPACE_3, SPACE_3])
                             .show(ui, |ui| {
                                 for (index, path) in state.gallery.iter().enumerate() {
-                                    canvas_gallery_tile(ui, thumbnails, path, action, open);
+                                    canvas_gallery_tile(
+                                        ui, language, thumbnails, path, action, open,
+                                    );
                                     if (index + 1) % columns == 0 {
                                         ui.end_row();
                                     }
@@ -388,6 +421,7 @@ fn canvas(
 
 fn canvas_gallery_tile(
     ui: &mut egui::Ui,
+    language: Language,
     thumbnails: &mut ThumbnailCache,
     path: &std::path::Path,
     action: &mut Option<CanvasAction>,
@@ -404,7 +438,14 @@ fn canvas_gallery_tile(
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    thumbnail_tile(&mut tile, thumbnails, path, egui::vec2(160.0, 112.0), false);
+    thumbnail_tile(
+        &mut tile,
+        language,
+        thumbnails,
+        path,
+        egui::vec2(160.0, 112.0),
+        false,
+    );
     tile.label(
         RichText::new(path.file_name().unwrap_or_default().to_string_lossy())
             .small()
@@ -412,13 +453,20 @@ fn canvas_gallery_tile(
     );
     if hovered {
         tile.horizontal(|ui| {
-            if icon_button(ui, OrbIcon::Viewer, "Open in Viewer", false).clicked() {
+            if icon_button(ui, OrbIcon::Viewer, t(language, "Open in Viewer"), false).clicked() {
                 *open = Some(path.to_path_buf());
             }
-            if icon_button(ui, OrbIcon::Chat, "Send to Chat", false).clicked() {
+            if icon_button(ui, OrbIcon::Chat, t(language, "Send to Chat"), false).clicked() {
                 *action = Some(CanvasAction::SendToChat(path.to_path_buf()));
             }
-            if icon_button(ui, OrbIcon::Images, "Use as Canvas source", false).clicked() {
+            if icon_button(
+                ui,
+                OrbIcon::Images,
+                t(language, "Use as Canvas source"),
+                false,
+            )
+            .clicked()
+            {
                 *action = Some(CanvasAction::UseAsSource(path.to_path_buf()));
             }
         });
@@ -427,6 +475,7 @@ fn canvas_gallery_tile(
 
 fn forge(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut ImagesViewState,
     jobs: &mut JobsState,
     thumbnails: &mut ThumbnailCache,
@@ -434,20 +483,23 @@ fn forge(
     reduced_motion: bool,
     action: &mut Option<ForgeAction>,
 ) {
+    let tr = |text| t(language, text);
     show_card(ui, |ui| {
         section_header(
             ui,
-            "Image LoRA v2 training",
-            Some("Dataset checks, captions, likeness gates, and signatures"),
+            tr("Image LoRA v2 training"),
+            Some(tr(
+                "Dataset checks, captions, likeness gates, and signatures",
+            )),
         );
         let previous_mode = state.training.mode;
         Grid::new("forge-path-fields")
             .num_columns(2)
             .spacing([SPACE_3, SPACE_2])
             .show(ui, |ui| {
-                ui.label("Training mode");
+                ui.label(tr("Training mode"));
                 ComboBox::from_id_salt("lora-training-mode")
-                    .selected_text(state.training.mode.label())
+                    .selected_text(t(language, state.training.mode.label()))
                     .show_ui(ui, |ui| {
                         for mode in [
                             LoraTrainingMode::New,
@@ -456,56 +508,64 @@ fn forge(
                             LoraTrainingMode::MakeCensored,
                             LoraTrainingMode::MakeUncensored,
                         ] {
-                            ui.selectable_value(&mut state.training.mode, mode, mode.label());
+                            ui.selectable_value(
+                                &mut state.training.mode,
+                                mode,
+                                t(language, mode.label()),
+                            );
                         }
                     });
                 ui.end_row();
                 if state.training.mode.requires_source() {
-                    ui.label("Source LoRA");
+                    ui.label(tr("Source LoRA"));
                     crate::views::path_edit_row(
                         ui,
                         &mut state.training.source_lora,
-                        "Existing LoRA .safetensors",
+                        tr("Existing LoRA .safetensors"),
                         |ui| {
-                            if icon_text_button(ui, OrbIcon::Search, "Read source").clicked() {
+                            if icon_text_button(ui, OrbIcon::Search, tr("Read source")).clicked() {
                                 *action = Some(ForgeAction::InspectSource);
                             }
                         },
                     );
                     ui.end_row();
                 }
-                ui.label("Dataset");
+                ui.label(tr("Dataset"));
                 crate::views::path_edit_row(
                     ui,
                     &mut state.training.dataset_root,
-                    "Dataset directory",
+                    tr("Dataset directory"),
                     |ui| {
                         ComboBox::from_id_salt("dataset-mode")
-                            .selected_text(format!("{:?}", state.training.dataset_mode))
+                            .selected_text(message(
+                                language,
+                                &format!("{:?}", state.training.dataset_mode),
+                            ))
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut state.training.dataset_mode,
                                     DatasetMode::Simple,
-                                    "Simple",
+                                    tr("Simple"),
                                 );
                                 ui.selectable_value(
                                     &mut state.training.dataset_mode,
                                     DatasetMode::Expert,
-                                    "Expert",
+                                    tr("Expert"),
                                 );
                             });
                     },
                 );
                 ui.end_row();
-                ui.label("Output directory");
+                ui.label(tr("Output directory"));
                 path_editor(ui, &mut state.training.output_directory);
                 ui.end_row();
             });
         if let Some(selection) = drop_zone(
             ui,
             "forge-dataset-drop",
-            "Drop a dataset folder",
-            "Drop a folder or an image; the first suitable item sets the dataset path",
+            language,
+            tr("Drop a dataset folder"),
+            tr("Drop a folder or an image; the first suitable item sets the dataset path"),
             DropTarget::Folder,
         ) {
             *action = Some(ForgeAction::DatasetDrop(selection));
@@ -513,7 +573,7 @@ fn forge(
         if state.training.mode != previous_mode {
             state.training.set_mode(state.training.mode);
         }
-        CollapsingHeader::new("Details").show(ui, |ui| {
+        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
             ui.label(
                 RichText::new(state.training.resolved_output_path().display().to_string())
                     .monospace()
@@ -524,24 +584,28 @@ fn forge(
         match state.training.mode {
             LoraTrainingMode::New => {}
             LoraTrainingMode::Continue => {
-                ui.label("Loads the source adapter and trains additional steps at a lower learning rate.");
+                ui.label(tr(
+                    "Loads the source adapter and trains additional steps at a lower learning rate.",
+                ));
             }
             LoraTrainingMode::Correct => {
-                ui.label("Uses a small image-and-caption correction dataset.");
+                ui.label(tr("Uses a small image-and-caption correction dataset."));
             }
             LoraTrainingMode::MakeCensored => {
-                ui.label("Trains the source adapter toward clothed outputs.");
+                ui.label(tr("Trains the source adapter toward clothed outputs."));
             }
             LoraTrainingMode::MakeUncensored => {
-                ui.label("Requires a scanned image dataset and restricted-adult age checks.");
+                ui.label(tr(
+                    "Requires a scanned image dataset and restricted-adult age checks.",
+                ));
             }
         }
         state.sync_model_age_input();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Model age");
+            ui.label(tr("Model age"));
             let response = ui.add(
                 TextEdit::singleline(&mut state.model_age_input)
-                    .hint_text("Not specified")
+                    .hint_text(tr("Not specified"))
                     .desired_width(80.0),
             );
             if response.changed() {
@@ -549,7 +613,7 @@ fn forge(
             }
             let input = state.model_age_input.trim();
             if !input.is_empty() && input.parse::<u8>().is_err() {
-                ui.label(RichText::new("Enter a number").small().color(HONEY));
+                ui.label(RichText::new(tr("Enter a number")).small().color(HONEY));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -565,15 +629,15 @@ fn forge(
                     .fixed_decimals(5),
             );
         });
-        if icon_text_button(ui, OrbIcon::Scan, "Scan + caption plan").clicked() {
+        if icon_text_button(ui, OrbIcon::Scan, tr("Scan + caption plan")).clicked() {
             *action = Some(ForgeAction::Scan);
         }
         if manual_settings {
-            CollapsingHeader::new("Advanced")
+            CollapsingHeader::new(tr("Advanced"))
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Base model");
+                        ui.label(tr("Base model"));
                         ui.label(RichText::new(state.training.base_model.model_id()).monospace());
                     });
                     ui.horizontal_wrapped(|ui| {
@@ -592,10 +656,13 @@ fn forge(
                 });
         }
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut state.training.face_training_enabled, "Face training");
+            ui.checkbox(
+                &mut state.training.face_training_enabled,
+                tr("Face training"),
+            );
             ui.checkbox(
                 &mut state.training.full_figure_enabled,
-                "Full-figure training",
+                tr("Full-figure training"),
             );
             ui.add(
                 DragValue::new(&mut state.likeness.sface_similarity_threshold)
@@ -612,14 +679,15 @@ fn forge(
             let uncensored_without_dataset = state.training.mode
                 == LoraTrainingMode::MakeUncensored
                 && !state.has_forge_dataset();
-            let validate_reason = uncensored_without_dataset
-                .then_some("Select and scan a dataset with images to enable this action");
+            let validate_reason = uncensored_without_dataset.then_some(tr(
+                "Select and scan a dataset with images to enable this action",
+            ));
             if action_with_disabled_reason(
                 ui,
                 !uncensored_without_dataset,
-                "Validate training",
+                tr("Validate training"),
                 validate_reason,
-                |ui| primary_icon_text_button(ui, OrbIcon::Check, "Validate training"),
+                |ui| primary_icon_text_button(ui, OrbIcon::Check, tr("Validate training")),
             )
             .clicked()
             {
@@ -632,35 +700,39 @@ fn forge(
                 .is_some_and(|progress| progress.is_running());
             let training_error = state.training_validation_error();
             let start_reason = if running {
-                Some("LoRA training is already running")
+                Some(tr("LoRA training is already running").into())
             } else {
-                training_error.as_deref()
+                training_error
+                    .as_deref()
+                    .map(|error| message(language, error))
             };
             if action_with_disabled_reason(
                 ui,
                 !running && training_error.is_none(),
-                "Start training",
-                start_reason,
-                |ui| primary_icon_text_button(ui, OrbIcon::Train, "Start training"),
+                tr("Start training"),
+                start_reason.as_deref(),
+                |ui| primary_icon_text_button(ui, OrbIcon::Train, tr("Start training")),
             )
             .clicked()
             {
                 *action = Some(ForgeAction::StartTraining);
             }
         });
-        ui.label(state.policy_summary());
+        ui.label(message(language, &state.policy_summary()));
         ui.add_space(SPACE_2);
-        section_header(ui, "Validation checklist", None);
-        validation_checklist(ui, &forge_validation_rows(state));
+        section_header(ui, tr("Validation checklist"), None);
+        validation_checklist(ui, language, &forge_validation_rows(state));
         if let Some(dataset) = &state.dataset {
             ui.horizontal_wrapped(|ui| {
-                pill(ui, format!("{} images", dataset.entries.len()));
+                pill(ui, format!("{}: {}", tr("Images"), dataset.entries.len()));
                 ui.label(format!(
-                    "{} entries with technical issues",
+                    "{}: {}",
+                    tr("entries with technical issues"),
                     dataset.entries_with_issues().count()
                 ));
                 ui.label(format!(
-                    "{} caption tasks",
+                    "{}: {}",
+                    tr("caption tasks"),
                     state
                         .captions
                         .as_ref()
@@ -678,6 +750,7 @@ fn forge(
                                 ui.vertical(|ui| {
                                     thumbnail_tile(
                                         ui,
+                                        language,
                                         thumbnails,
                                         &entry.path,
                                         egui::vec2(96.0, 76.0),
@@ -711,14 +784,15 @@ fn forge(
                 });
         }
         if let Some((caption, path)) = &state.incoming_caption {
-            ui.label(format!("Incoming caption for {}", path.display()));
+            ui.label(format!("{}: {}", tr("Incoming caption"), path.display()));
             ui.label(caption);
         }
     });
     ui.add_space(SPACE_3);
     if training_dashboard(
         ui,
-        "LoRA training dashboard",
+        language,
+        tr("LoRA training dashboard"),
         jobs.lora.progress.as_ref(),
         &jobs.lora.telemetry,
         thumbnails,
@@ -731,20 +805,25 @@ fn forge(
     show_card(ui, |ui| {
         section_header(
             ui,
-            "Ed25519 signature & file integrity",
-            Some("LoRA verification record v2"),
+            tr("Ed25519 signature & file integrity"),
+            Some(tr("LoRA verification record v2")),
         );
-        crate::views::text_edit_row(ui, &mut state.lora_record_path, "Record JSON path", |ui| {
-            if icon_text_button(ui, OrbIcon::Search, "Inspect record").clicked() {
-                *action = Some(ForgeAction::LoadRecord);
-            }
-        });
+        crate::views::text_edit_row(
+            ui,
+            &mut state.lora_record_path,
+            tr("Record JSON path"),
+            |ui| {
+                if icon_text_button(ui, OrbIcon::Search, tr("Inspect record")).clicked() {
+                    *action = Some(ForgeAction::LoadRecord);
+                }
+            },
+        );
         crate::views::text_edit_row(
             ui,
             &mut state.trusted_public_key,
-            "Trusted Ed25519 public key (hex)",
+            tr("Trusted Ed25519 public key (hex)"),
             |ui| {
-                if primary_icon_text_button(ui, OrbIcon::Check, "Verify signature").clicked() {
+                if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify signature")).clicked() {
                     *action = Some(ForgeAction::VerifySignature);
                 }
             },
@@ -752,9 +831,9 @@ fn forge(
         crate::views::text_edit_row(
             ui,
             &mut state.lora_file_path,
-            "LoRA safetensors path",
+            tr("LoRA safetensors path"),
             |ui| {
-                if primary_icon_text_button(ui, OrbIcon::Check, "Verify file hash").clicked() {
+                if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify file hash")).clicked() {
                     *action = Some(ForgeAction::VerifyHash);
                 }
             },
@@ -763,11 +842,13 @@ fn forge(
             ui.horizontal_wrapped(|ui| {
                 pill(ui, &record.schema);
                 ui.label(format!(
-                    "{} · trigger {}",
-                    record.base_model_id, record.subject_trigger
+                    "{} · {} {}",
+                    record.base_model_id,
+                    tr("trigger"),
+                    record.subject_trigger
                 ));
                 if let Some(mode) = record.training_mode {
-                    pill(ui, mode.label());
+                    pill(ui, t(language, mode.label()));
                 }
                 ui.colored_label(
                     if record.real_person_permission_confirmed || !record.real_person {
@@ -776,14 +857,25 @@ fn forge(
                         HONEY
                     },
                     format!(
-                        "Real person: {} · permission: {}",
-                        record.real_person, record.real_person_permission_confirmed
+                        "{}: {} · {}: {}",
+                        tr("Real person"),
+                        if record.real_person {
+                            tr("yes")
+                        } else {
+                            tr("no")
+                        },
+                        tr("permission"),
+                        if record.real_person_permission_confirmed {
+                            tr("yes")
+                        } else {
+                            tr("no")
+                        }
                     ),
                 );
             });
         }
         if let Some(status) = &state.signature_status {
-            ui.label(status);
+            ui.label(message(language, status));
         }
     });
 }

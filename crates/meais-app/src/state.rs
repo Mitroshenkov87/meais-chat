@@ -61,6 +61,7 @@ use meais_viewer::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::i18n::Language;
 use crate::jobs::JobsState;
 use crate::ui::{ThumbnailCache, ToastCenter, ToastKind};
 
@@ -85,26 +86,32 @@ impl StudioTab {
         Self::Viewer,
     ];
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Chat => "Chat",
-            Self::Books => "Books",
-            Self::CanvasStudio => "Canvas Studio",
-            Self::ModelForge => "Model Forge",
-            Self::Dubbing => "Dubbing",
-            Self::Viewer => "Viewer",
-        }
+    pub fn title(self, language: Language) -> &'static str {
+        crate::i18n::t(
+            language,
+            match self {
+                Self::Chat => "Chat",
+                Self::Books => "Books",
+                Self::CanvasStudio => "Canvas Studio",
+                Self::ModelForge => "Model Forge",
+                Self::Dubbing => "Dubbing",
+                Self::Viewer => "Viewer",
+            },
+        )
     }
 
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::Chat => "MEAIS Chat · local conversations",
-            Self::Books => "BookCraft · narration and drafting",
-            Self::CanvasStudio => "ForgeCraft · image generation",
-            Self::ModelForge => "ForgeCraft · image LoRA and voice training",
-            Self::Dubbing => "Movie Dubber · resumable local pipelines",
-            Self::Viewer => "ViewCraft · inspection and restoration",
-        }
+    pub fn subtitle(self, language: Language) -> &'static str {
+        crate::i18n::t(
+            language,
+            match self {
+                Self::Chat => "MEAIS Chat · local conversations",
+                Self::Books => "BookCraft · narration and drafting",
+                Self::CanvasStudio => "ForgeCraft · image generation",
+                Self::ModelForge => "ForgeCraft · image LoRA and voice training",
+                Self::Dubbing => "Movie Dubber · resumable local pipelines",
+                Self::Viewer => "ViewCraft · inspection and restoration",
+            },
+        )
     }
 
     pub fn shortcut_index(self) -> usize {
@@ -148,9 +155,9 @@ impl HardwareSnapshot {
         }
     }
 
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, language: Language) -> String {
         let Some(profile) = &self.profile else {
-            return "Hardware unavailable".into();
+            return crate::i18n::t(language, "Hardware unavailable").into();
         };
         let gpu = profile
             .gpus
@@ -158,8 +165,9 @@ impl HardwareSnapshot {
             .map(|gpu| gpu.name.as_str())
             .unwrap_or("CPU");
         format!(
-            "{gpu} · {:.1} GiB RAM free",
-            profile.ram.available_mb as f64 / 1024.0
+            "{gpu} · {:.1} {}",
+            profile.ram.available_mb as f64 / 1024.0,
+            crate::i18n::t(language, "GiB RAM free")
         )
     }
 }
@@ -184,9 +192,9 @@ impl GpuLockSnapshot {
         }
     }
 
-    pub fn label(&self) -> String {
+    pub fn label(&self, language: Language) -> String {
         if self.error.is_some() {
-            return "GPU lock unreadable".into();
+            return crate::i18n::t(language, "GPU lock unreadable").into();
         }
         self.state
             .as_ref()
@@ -196,7 +204,7 @@ impl GpuLockSnapshot {
                     state.holder.tab, state.holder.model_id, state.holder.vram_mb
                 )
             })
-            .unwrap_or_else(|| "GPU lock free".into())
+            .unwrap_or_else(|| crate::i18n::t(language, "GPU lock free").into())
     }
 }
 
@@ -2156,6 +2164,7 @@ pub struct SettingsViewState {
     pub command_selection: usize,
     pub license_gate: LicenseGate,
     pub reduce_motion: bool,
+    pub language: Language,
     pub autosave_enabled: bool,
     pub autosave_interval_seconds: u64,
 }
@@ -2167,6 +2176,7 @@ impl Default for SettingsViewState {
             command_selection: 0,
             license_gate: LicenseGate::default(),
             reduce_motion: false,
+            language: Language::detect(),
             autosave_enabled: true,
             autosave_interval_seconds: 30,
         }

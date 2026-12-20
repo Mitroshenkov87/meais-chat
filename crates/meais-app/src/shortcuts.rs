@@ -1,5 +1,6 @@
 use egui::{Key, Modifiers, Response, RichText, Ui};
 
+use crate::i18n::{t, Language};
 use crate::state::StudioTab;
 use crate::theme::{ELEVATED, HONEY_HOVER, RADIUS_SMALL, SPACE_1, SPACE_2, TEXT_SECONDARY};
 
@@ -203,9 +204,12 @@ pub fn show_overlay(ctx: &egui::Context, state: &mut crate::state::AppState, opa
             ui.set_opacity(opacity);
             ui.set_min_width(ctx.content_rect().width().min(480.0));
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Keyboard shortcuts").heading());
+                ui.label(RichText::new(t(state.settings.language, "Keyboard shortcuts")).heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Close").clicked() {
+                    if ui
+                        .small_button(t(state.settings.language, "Close"))
+                        .clicked()
+                    {
                         state.close_overlay();
                     }
                     key_cap(ui, "Esc");
@@ -215,25 +219,28 @@ pub fn show_overlay(ctx: &egui::Context, state: &mut crate::state::AppState, opa
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() - 160.0)
                 .auto_shrink([false, true])
-                .show(ui, shortcut_list);
+                .show(ui, |ui| shortcut_list(ui, state.settings.language));
         });
     if response.should_close() {
         state.close_overlay();
     }
 }
 
-pub fn shortcut_list(ui: &mut Ui) {
+pub fn shortcut_list(ui: &mut Ui, language: Language) {
     for entry in SHORTCUTS {
         ui.horizontal(|ui| {
             key_cap(ui, entry.keys);
-            ui.label(entry.description);
+            ui.label(t(language, entry.description));
         });
         ui.add_space(SPACE_1);
     }
     ui.label(
-        RichText::new("? opens this guide only when no text field is active.")
-            .small()
-            .color(TEXT_SECONDARY),
+        RichText::new(t(
+            language,
+            "? opens this guide only when no text field is active.",
+        ))
+        .small()
+        .color(TEXT_SECONDARY),
     );
 }
 

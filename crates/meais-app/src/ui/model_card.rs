@@ -2,6 +2,7 @@ use egui::{Color32, Frame, Label, RichText, Sense, Stroke, Ui};
 use meais_core::mdl::ModelFit;
 use uuid::Uuid;
 
+use crate::i18n::{message, t, Language};
 use crate::jobs::DownloadViewState;
 use crate::theme::{
     ELEVATED, ERROR, HONEY, RADIUS_SMALL, SPACE_1, SPACE_2, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -28,7 +29,11 @@ pub enum ModelCardAction {
     CancelDownload(Uuid),
 }
 
-pub fn model_card(ui: &mut Ui, data: ModelCardData<'_>) -> Option<ModelCardAction> {
+pub fn model_card(
+    ui: &mut Ui,
+    language: Language,
+    data: ModelCardData<'_>,
+) -> Option<ModelCardAction> {
     let mut action = None;
     let output = Frame::new()
         .fill(ELEVATED)
@@ -46,7 +51,7 @@ pub fn model_card(ui: &mut Ui, data: ModelCardData<'_>) -> Option<ModelCardActio
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.add(Label::new(RichText::new(data.name).strong().color(TEXT_PRIMARY)).wrap());
-                fit_badge(ui, data.fit);
+                fit_badge(ui, language, data.fit);
             });
             ui.add(
                 Label::new(
@@ -67,9 +72,12 @@ pub fn model_card(ui: &mut Ui, data: ModelCardData<'_>) -> Option<ModelCardActio
                     ui.label(RichText::new(data.detail).small().color(TEXT_SECONDARY));
                 }
                 let (state, color) = if data.installed {
-                    ("✓ Installed", SUCCESS)
+                    (format!("✓ {}", t(language, "Installed")), SUCCESS)
                 } else {
-                    ("○ Not installed", TEXT_SECONDARY)
+                    (
+                        format!("○ {}", t(language, "Not installed")),
+                        TEXT_SECONDARY,
+                    )
                 };
                 ui.label(RichText::new(state).small().strong().color(color));
             });
@@ -81,12 +89,17 @@ pub fn model_card(ui: &mut Ui, data: ModelCardData<'_>) -> Option<ModelCardActio
                     .map(|fraction| format!(" · {:.0}%", fraction * 100.0))
                     .unwrap_or_default();
                 ui.label(
-                    RichText::new(format!("↓ {}{percent}", download.progress.step))
-                        .small()
-                        .color(HONEY),
+                    RichText::new(format!(
+                        "↓ {}{percent}",
+                        message(language, &download.progress.step)
+                    ))
+                    .small()
+                    .color(HONEY),
                 );
                 progress_bar(ui, download.progress.fraction, data.reduced_motion);
-                if download.progress.is_running() && ui.small_button("Cancel download").clicked() {
+                if download.progress.is_running()
+                    && ui.small_button(t(language, "Cancel download")).clicked()
+                {
                     action = Some(ModelCardAction::CancelDownload(download.job.id));
                 }
             }
@@ -97,7 +110,7 @@ pub fn model_card(ui: &mut Ui, data: ModelCardData<'_>) -> Option<ModelCardActio
     action
 }
 
-pub fn fit_badge(ui: &mut Ui, fit: ModelFit) {
+pub fn fit_badge(ui: &mut Ui, language: Language, fit: ModelFit) {
     let (color, icon): (Color32, &str) = match fit {
         ModelFit::Fits => (SUCCESS, "✓"),
         ModelFit::Tight => (WARNING, "!"),
@@ -110,7 +123,7 @@ pub fn fit_badge(ui: &mut Ui, fit: ModelFit) {
         .inner_margin(egui::Margin::symmetric(SPACE_1 as i8, 2))
         .show(ui, |ui| {
             ui.label(
-                RichText::new(format!("{icon} {}", fit.label()))
+                RichText::new(format!("{icon} {}", t(language, fit.label())))
                     .small()
                     .strong()
                     .color(color),

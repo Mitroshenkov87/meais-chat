@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::commands::AppAction;
+use crate::i18n::Language;
 use crate::shell::MeaisApp;
 use crate::state::{ModelForgeTab, Overlay, StudioTab};
 use crate::ui::ToastKind;
@@ -373,6 +374,7 @@ fn status(app: &MeaisApp) -> Value {
             "viewer_inspector": state.viewer.inspector_open,
         },
         "reduce_motion": state.reduce_motion(),
+        "language": state.settings.language.as_str(),
         "autosave": app.session.status(state),
         "toasts": toasts,
         "jobs": state.jobs.snapshots(),
@@ -479,6 +481,11 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
         description: "Open an image in Viewer",
     },
     ActionSpec {
+        name: "toggle-language",
+        usage: "toggle-language",
+        description: "Switch the GUI language between English and Russian",
+    },
+    ActionSpec {
         name: "dismiss-toasts",
         usage: "dismiss-toasts",
         description: "Dismiss all visible notifications",
@@ -511,6 +518,7 @@ enum NamedAction {
     SendChat(String),
     SelectImage(PathBuf),
     DismissToasts,
+    ToggleLanguage,
     SaveSession,
     RestoreSession,
     DiscardRestore,
@@ -533,6 +541,7 @@ fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
         "validate-forge" => no_args(NamedAction::ValidateForge),
         "start-training" => no_args(NamedAction::StartTraining),
         "dismiss-toasts" => no_args(NamedAction::DismissToasts),
+        "toggle-language" => no_args(NamedAction::ToggleLanguage),
         "save-session" => no_args(NamedAction::SaveSession),
         "restore-session" => no_args(NamedAction::RestoreSession),
         "discard-restore" => no_args(NamedAction::DiscardRestore),
@@ -637,6 +646,13 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
             app.state.toasts.clear();
             Ok(json!({"action": name}))
         }
+        NamedAction::ToggleLanguage => {
+            app.state.settings.language = app.state.settings.language.toggled();
+            Ok(json!({
+                "action": name,
+                "language": app.state.settings.language.as_str(),
+            }))
+        }
         NamedAction::SaveSession => {
             let data = app
                 .session
@@ -682,13 +698,14 @@ fn set_setting(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
         }
         "left-panel" => app.state.sidebar_collapsed = !parse_open(value)?,
         "right-panel" => app.state.set_right_panel_collapsed(!parse_open(value)?),
+        "language" => app.state.settings.language = Language::parse(value)?,
         "autosave" => app.state.settings.autosave_enabled = parse_bool(value)?,
         "autosave-interval" => {
             app.state.settings.autosave_interval_seconds = parse_autosave_interval(value)?;
         }
         _ => {
             return Err(format!(
-                "Unknown setting `{setting}`; expected reduce-motion, left-panel, right-panel, autosave, or autosave-interval"
+                "Unknown setting `{setting}`; expected reduce-motion, language, left-panel, right-panel, autosave, or autosave-interval"
             ));
         }
     }

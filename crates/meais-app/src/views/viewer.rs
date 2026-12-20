@@ -3,10 +3,9 @@ use meais_viewer::browser::{SortDirection, SortOrder};
 use meais_viewer::formats::MediaFormat;
 use meais_viewer::handoff::{ViewerHandoff, ViewerHandoffTarget};
 use meais_viewer::viewport::{CompareMode, ShortcutAction};
-use meais_viewer::{
-    ClarityLimits, DynamicRange, EnlargeOutputFormat, EnlargeScale, ProvenanceStatus,
-};
+use meais_viewer::{ClarityLimits, EnlargeOutputFormat, EnlargeScale, ProvenanceStatus};
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::state::{CrossTabQueue, ViewerViewState};
 use crate::theme::{
@@ -20,33 +19,36 @@ use crate::views::{format_bytes, notice};
 
 pub fn show(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut ViewerViewState,
     queue: &mut CrossTabQueue,
     thumbnails: &mut ThumbnailCache,
 ) {
+    let tr = |text| t(language, text);
     let mut action = None;
     ui.horizontal(|ui| {
         page_header(
             ui,
             "ViewCraft",
-            Some("Fast browsing, inspection, restoration, and conversion"),
+            Some(tr("Fast browsing, inspection, restoration, and conversion")),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.checkbox(&mut state.inspector_open, "Inspector");
+            ui.checkbox(&mut state.inspector_open, tr("Inspector"));
         });
     });
-    crate::views::text_edit_row(ui, &mut state.folder_path, "Image folder", |ui| {
-        ui.checkbox(&mut state.scan_options.include_videos, "Video");
-        ui.checkbox(&mut state.scan_options.recursive, "Recursive");
-        if primary_icon_text_button(ui, OrbIcon::Folder, "Open folder").clicked() {
+    crate::views::text_edit_row(ui, &mut state.folder_path, tr("Image folder"), |ui| {
+        ui.checkbox(&mut state.scan_options.include_videos, tr("Video"));
+        ui.checkbox(&mut state.scan_options.recursive, tr("Recursive"));
+        if primary_icon_text_button(ui, OrbIcon::Folder, tr("Open folder")).clicked() {
             action = Some(Action::Scan);
         }
     });
     if let Some(selection) = drop_zone(
         ui,
         "viewer-folder-drop",
-        "Drop an image folder",
-        "Drop a folder or an image; multiple drops use the first suitable item",
+        language,
+        tr("Drop an image folder"),
+        tr("Drop a folder or an image; multiple drops use the first suitable item"),
         DropTarget::Folder,
     ) {
         action = Some(Action::FolderDrop(selection));
@@ -57,13 +59,16 @@ pub fn show(
             action = Some(Action::Filter);
         }
         ComboBox::from_id_salt("viewer-sort")
-            .selected_text(format!(
-                "{:?}",
-                state
-                    .index
-                    .as_ref()
-                    .map(|index| index.sort_order)
-                    .unwrap_or(SortOrder::NaturalName)
+            .selected_text(message(
+                language,
+                &format!(
+                    "{:?}",
+                    state
+                        .index
+                        .as_ref()
+                        .map(|index| index.sort_order)
+                        .unwrap_or(SortOrder::NaturalName)
+                ),
             ))
             .show_ui(ui, |ui| {
                 for order in [
@@ -74,18 +79,23 @@ pub fn show(
                     SortOrder::Dimensions,
                     SortOrder::Extension,
                 ] {
-                    if ui.button(format!("{order:?}")).clicked() {
+                    if ui
+                        .button(message(language, &format!("{order:?}")))
+                        .clicked()
+                    {
                         action = Some(Action::Sort(order));
                     }
                 }
             });
-        if icon_text_button(ui, OrbIcon::Refresh, "Toggle direction").clicked() {
+        if icon_text_button(ui, OrbIcon::Refresh, tr("Toggle direction")).clicked() {
             action = Some(Action::Direction);
         }
         if let Some(index) = &state.index {
             ui.label(format!(
-                "{} visible / {} total",
+                "{}: {} / {}: {}",
+                tr("Visible"),
                 index.visible_len(),
+                tr("Total"),
                 index.entries().len()
             ));
         }
@@ -102,10 +112,10 @@ pub fn show(
                 ui,
                 EmptyState::new(
                     OrbIcon::Folder,
-                    "No folder open",
-                    "Open an image folder to browse files and inspect their metadata.",
+                    tr("No folder open"),
+                    tr("Open an image folder to browse files and inspect their metadata."),
                 )
-                .action("Open folder"),
+                .action(tr("Open folder")),
             ) {
                 action = Some(Action::Scan);
             }
@@ -133,6 +143,7 @@ pub fn show(
                                             .unwrap_or_default();
                                         let clicked = thumbnail_tile(
                                             ui,
+                                            language,
                                             thumbnails,
                                             &entry.path,
                                             egui::vec2(136.0, 88.0),
@@ -164,27 +175,27 @@ pub fn show(
             ui.allocate_ui_with_layout(
                 egui::vec2(viewport_width, main_height),
                 egui::Layout::top_down(egui::Align::Min),
-                |ui| viewport(ui, state, &mut action),
+                |ui| viewport(ui, language, state, &mut action),
             );
             if state.inspector_open {
                 ui.separator();
                 ui.allocate_ui_with_layout(
                     egui::vec2(inspector_width, main_height),
                     egui::Layout::top_down(egui::Align::Min),
-                    |ui| inspector(ui, state, &mut action),
+                    |ui| inspector(ui, language, state, &mut action),
                 );
             }
         });
     }
     ui.add_space(SPACE_3);
-    batch_panel(ui, state, &mut action);
-    notice(ui, &state.notice);
+    batch_panel(ui, language, state, &mut action);
+    notice(ui, language, &state.notice);
 
     if let Some(action) = action {
         match action {
             Action::Scan => state.scan(),
             Action::FolderDrop(selection) => {
-                let notice = drop_notice(&selection, "folder");
+                let notice = drop_notice(language, &selection, tr("folder"));
                 if let Some(path) = selection.path {
                     state.open_folder(path);
                 }
@@ -292,7 +303,13 @@ pub fn show(
     }
 }
 
-fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<Action>) {
+fn viewport(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut ViewerViewState,
+    action: &mut Option<Action>,
+) {
+    let tr = |text| t(language, text);
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -303,12 +320,15 @@ fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<
                 ("+", ShortcutAction::ZoomIn),
                 ("Rotate", ShortcutAction::RotateClockwise),
             ] {
-                if ui.button(label).clicked() {
+                if ui.button(tr(label)).clicked() {
                     *action = Some(Action::View(view_action));
                 }
             }
             ComboBox::from_id_salt("compare-mode")
-                .selected_text(format!("{:?}", state.viewport.compare.mode))
+                .selected_text(message(
+                    language,
+                    &format!("{:?}", state.viewport.compare.mode),
+                ))
                 .show_ui(ui, |ui| {
                     for mode in [
                         CompareMode::Off,
@@ -320,7 +340,7 @@ fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<
                         ui.selectable_value(
                             &mut state.viewport.compare.mode,
                             mode,
-                            format!("{mode:?}"),
+                            message(language, &format!("{mode:?}")),
                         );
                     }
                 });
@@ -332,16 +352,16 @@ fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<
                     OrbIcon::Stop
                 },
                 if state.viewport.slideshow.paused {
-                    "Slideshow"
+                    tr("Slideshow")
                 } else {
-                    "Pause"
+                    tr("Pause")
                 },
             )
             .clicked()
             {
                 *action = Some(Action::Slideshow);
             }
-            ui.checkbox(&mut state.viewport.checkerboard.enabled, "Checkerboard");
+            ui.checkbox(&mut state.viewport.checkerboard.enabled, tr("Checkerboard"));
         });
         let image = state
             .metadata
@@ -356,12 +376,15 @@ fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<
             },
         );
         ui.label(format!(
-            "Zoom {:.0}% · pan {:.0}, {:.0} · rotation {}° · {:?}",
+            "{} {:.0}% · {} {:.0}, {:.0} · {} {}° · {}",
+            tr("Zoom"),
             scale * 100.0,
+            tr("pan"),
             state.viewport.pan.x,
             state.viewport.pan.y,
+            tr("rotation"),
             state.viewport.rotation.degrees(),
-            state.viewport.compare.mode
+            message(language, &format!("{:?}", state.viewport.compare.mode))
         ));
         let preview_height = (ui.available_height() - 64.0).max(240.0);
         let (rect, response) = ui.allocate_exact_size(
@@ -402,7 +425,7 @@ fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<
             state
                 .selected_path()
                 .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "Select an item to inspect".into()),
+                .unwrap_or_else(|| tr("Select an item to inspect").into()),
             egui::FontId::proportional(15.0),
             TEXT_SECONDARY,
         );
@@ -428,29 +451,35 @@ fn viewport(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if icon_text_button(ui, OrbIcon::Chat, "Send to Chat").clicked() {
+            if icon_text_button(ui, OrbIcon::Chat, tr("Send to Chat")).clicked() {
                 *action = Some(Action::Handoff(ViewerHandoffTarget::Chat));
             }
-            if icon_text_button(ui, OrbIcon::Images, "Send to Canvas").clicked() {
+            if icon_text_button(ui, OrbIcon::Images, tr("Send to Canvas")).clicked() {
                 *action = Some(Action::Handoff(ViewerHandoffTarget::CanvasImages));
             }
-            if icon_text_button(ui, OrbIcon::Dubbing, "Send to Dubbing").clicked() {
+            if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dubbing")).clicked() {
                 *action = Some(Action::Handoff(ViewerHandoffTarget::Dubbing));
             }
         });
     });
 }
 
-fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<Action>) {
+fn inspector(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut ViewerViewState,
+    action: &mut Option<Action>,
+) {
+    let tr = |text| t(language, text);
     ui.vertical(|ui| {
         ui.set_min_width(280.0);
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(ui.available_height().max(320.0))
             .show(ui, |ui| {
-                section_header(ui, "Inspector", None);
+                section_header(ui, tr("Inspector"), None);
                 if let Some(metadata) = &state.metadata {
-                    CollapsingHeader::new("Details").show(ui, |ui| {
+                    CollapsingHeader::new(tr("Details")).show(ui, |ui| {
                         ui.label(format!(
                             "{} · {}",
                             metadata.path.display(),
@@ -466,33 +495,40 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
                     });
                     if let Some(dimensions) = metadata.dimensions {
                         ui.label(format!(
-                            "{} × {} · ratio {:.3}",
+                            "{} × {} · {} {:.3}",
                             dimensions.width,
                             dimensions.height,
+                            tr("ratio"),
                             dimensions.aspect_ratio().unwrap_or(0.0)
                         ));
                     }
-                    ui.label(format!("Format: {:?}", metadata.format));
+                    ui.label(format!("{}: {:?}", tr("Format"), metadata.format));
                     ui.label(format!(
-                        "Color profile: {} · {}",
-                        metadata.color.has_profile(),
+                        "{}: {} · {}",
+                        tr("Color profile"),
+                        if metadata.color.has_profile() {
+                            tr("yes")
+                        } else {
+                            tr("no")
+                        },
                         metadata
                             .color
                             .description
                             .as_deref()
-                            .unwrap_or("not described")
+                            .unwrap_or_else(|| tr("not described"))
                     ));
                     if let Some(orientation) = metadata.exif.orientation {
-                        ui.label(format!("EXIF orientation: {orientation}"));
+                        ui.label(format!("{}: {orientation}", tr("EXIF orientation")));
                     }
                     if let Some(histogram) = &state.histogram {
                         ui.label(format!(
-                            "Histogram: {} pixels · RGB + luma · 256 bins",
+                            "{}: {} · RGB + luma · 256",
+                            tr("Histogram"),
                             histogram.total_pixels
                         ));
                         let normalized = meais_viewer::Histogram::normalized(&histogram.luma);
                         let peak = normalized.iter().copied().fold(0.0_f32, f32::max);
-                        ui.add(egui::ProgressBar::new(peak).text("Luma histogram decoded"));
+                        ui.add(egui::ProgressBar::new(peak).text(tr("Luma histogram decoded")));
                     }
                 }
                 if let Some(badge) = &state.provenance {
@@ -506,8 +542,11 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
                     ui.colored_label(
                         color,
                         format!(
-                            "Provenance: {:?} · hash {:?}",
-                            badge.status, badge.hash_status
+                            "{}: {} · {}: {}",
+                            tr("Provenance"),
+                            message(language, &format!("{:?}", badge.status)),
+                            tr("hash"),
+                            message(language, &format!("{:?}", badge.hash_status))
                         ),
                     );
                     if let Some(record) = &badge.record {
@@ -517,15 +556,15 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
                         ));
                     }
                     if let Some(message) = &badge.message {
-                        ui.colored_label(ERROR, message);
+                        ui.colored_label(ERROR, crate::i18n::message(language, message));
                     }
                 }
                 ui.separator();
-                section_header(ui, "Enlarge", None);
+                section_header(ui, tr("Enlarge"), None);
                 crate::views::text_edit_row(
                     ui,
                     &mut state.worker_model_id,
-                    "MDL upscaler ID",
+                    tr("MDL upscaler ID"),
                     |ui| {
                         ComboBox::from_id_salt("enlarge-scale")
                             .selected_text(format!("{}×", state.enlarge_scale.factor()))
@@ -545,7 +584,7 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
                 );
                 ui.add(
                     TextEdit::singleline(&mut state.enlarge_output)
-                        .hint_text("Enlarge output")
+                        .hint_text(tr("Enlarge output"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
@@ -554,7 +593,7 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
                             .prefix("Tile ")
                             .range(64..=4096),
                     );
-                    ui.checkbox(&mut state.face_enhance, "Face enhance");
+                    ui.checkbox(&mut state.face_enhance, tr("Face enhance"));
                     ComboBox::from_id_salt("enlarge-format")
                         .selected_text(format!("{:?}", state.enlarge_format))
                         .show_ui(ui, |ui| {
@@ -570,16 +609,20 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
                             );
                         });
                 });
-                if primary_icon_text_button(ui, OrbIcon::Play, "Build Enlarge worker plan")
+                if primary_icon_text_button(ui, OrbIcon::Play, tr("Build Enlarge worker plan"))
                     .clicked()
                 {
                     *action = Some(Action::Enlarge);
                 }
                 ui.separator();
-                section_header(ui, "Clarity", Some("SDR, non-generative restoration"));
+                section_header(
+                    ui,
+                    tr("Clarity"),
+                    Some(tr("SDR, non-generative restoration")),
+                );
                 ui.add(
                     TextEdit::singleline(&mut state.clarity_output)
-                        .hint_text("Clarity output")
+                        .hint_text(tr("Clarity output"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.add(
@@ -600,16 +643,16 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
                         .range(0.0..=ClarityLimits::STRICT.max_sharpen_strength)
                         .fixed_decimals(2),
                 );
-                ui.checkbox(&mut state.clarity.preserve_grain, "Preserve grain");
+                ui.checkbox(&mut state.clarity.preserve_grain, tr("Preserve grain"));
                 ui.label(
                     RichText::new(format!(
-                        "{:?} only · interpolation and generated detail disabled",
-                        DynamicRange::Sdr
+                        "SDR · {}",
+                        tr("interpolation and generated detail disabled")
                     ))
                     .small()
                     .color(TEXT_SECONDARY),
                 );
-                if primary_icon_text_button(ui, OrbIcon::Play, "Build Clarity worker plan")
+                if primary_icon_text_button(ui, OrbIcon::Play, tr("Build Clarity worker plan"))
                     .clicked()
                 {
                     *action = Some(Action::Clarity);
@@ -618,18 +661,24 @@ fn inspector(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option
     });
 }
 
-fn batch_panel(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Option<Action>) {
+fn batch_panel(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut ViewerViewState,
+    action: &mut Option<Action>,
+) {
+    let tr = |text| t(language, text);
     show_card(ui, |ui| {
         section_header(
             ui,
-            "Batch convert",
-            Some("Plan all indexed inputs without executing writes"),
+            tr("Batch convert"),
+            Some(tr("Plan all indexed inputs without executing writes")),
         );
-        ui.label("Output");
+        ui.label(tr("Output"));
         crate::views::path_edit_row(
             ui,
             &mut state.batch.output_directory,
-            "Output directory",
+            tr("Output directory"),
             |ui| {
                 ComboBox::from_id_salt("batch-format")
                     .selected_text(state.batch.encoder.format.canonical_extension())
@@ -656,9 +705,12 @@ fn batch_panel(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Opti
             ui.add(
                 TextEdit::singleline(&mut state.batch.naming_template).hint_text("{name}-{index}"),
             );
-            ui.checkbox(&mut state.batch.preserve_provenance, "Preserve provenance");
-            ui.checkbox(&mut state.batch.dry_run, "Dry run");
-            if primary_icon_text_button(ui, OrbIcon::Play, "Build batch plan").clicked() {
+            ui.checkbox(
+                &mut state.batch.preserve_provenance,
+                tr("Preserve provenance"),
+            );
+            ui.checkbox(&mut state.batch.dry_run, tr("Dry run"));
+            if primary_icon_text_button(ui, OrbIcon::Play, tr("Build batch plan")).clicked() {
                 *action = Some(Action::Batch);
             }
         });
@@ -666,8 +718,10 @@ fn batch_panel(ui: &mut egui::Ui, state: &mut ViewerViewState, action: &mut Opti
             pill(
                 ui,
                 format!(
-                    "{} planned · {} skipped",
+                    "{}: {} · {}: {}",
+                    tr("Planned"),
                     plan.planned_count(),
+                    tr("Skipped"),
                     plan.skipped_count()
                 ),
             );

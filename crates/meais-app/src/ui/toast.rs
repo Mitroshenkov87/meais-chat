@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Context, Frame, Id, IdSalt, Label, Order, RichText, Stroke, Vec2};
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{icon_button, paint_icon_tinted, OrbIcon};
 use crate::theme::{
     BORDER, ELEVATED, ERROR, HONEY_HOVER, RADIUS, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY,
@@ -20,12 +21,15 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Info => "Information",
-            Self::Success => "Success",
-            Self::Error => "Error",
-        }
+    pub fn label(self, language: Language) -> &'static str {
+        t(
+            language,
+            match self {
+                Self::Info => "Information",
+                Self::Success => "Success",
+                Self::Error => "Error",
+            },
+        )
     }
 
     fn color(self) -> Color32 {
@@ -175,7 +179,7 @@ impl ToastCenter {
         (start, &self.toasts[start..])
     }
 
-    pub fn show(&mut self, ctx: &Context, reduced: bool) {
+    pub fn show(&mut self, ctx: &Context, language: Language, reduced: bool) {
         let now = Instant::now();
         self.update_at(now, reduced);
         if self.toasts.is_empty() {
@@ -214,19 +218,21 @@ impl ToastCenter {
                         ui.vertical(|ui| {
                             ui.set_width(244.0);
                             ui.label(
-                                RichText::new(toast.kind.label())
+                                RichText::new(toast.kind.label(language))
                                     .strong()
                                     .color(toast.kind.color()),
                             );
                             ui.add(
-                                Label::new(RichText::new(&toast.text).color(TEXT_PRIMARY)).wrap(),
+                                Label::new(
+                                    RichText::new(message(language, &toast.text))
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .wrap(),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            let label = format!(
-                                "Dismiss {} notification",
-                                toast.kind.label().to_ascii_lowercase()
-                            );
+                            let label =
+                                format!("{}: {}", t(language, "Close"), toast.kind.label(language));
                             if icon_button(ui, OrbIcon::Close, &label, false).clicked() {
                                 dismissed.push(toast.id);
                             }
@@ -237,7 +243,7 @@ impl ToastCenter {
                 }
                 if overflow > 0 {
                     ui.label(
-                        RichText::new(format!("+{overflow} more"))
+                        RichText::new(format!("+{overflow} {}", t(language, "more")))
                             .color(TEXT_SECONDARY)
                             .strong(),
                     );

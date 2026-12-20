@@ -2520,6 +2520,7 @@ dependencies = [
 name = "meais-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "chrono",
  "ed25519-dalek",
  "eframe",
@@ -2535,6 +2536,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sys-locale",
  "tempfile",
  "tokio",
  "tracing",

@@ -123,6 +123,9 @@ mod tests {
             vec!["meais", "gui", "action", "discard-restore"],
             vec!["meais", "gui", "set", "autosave", "true"],
             vec!["meais", "gui", "set", "autosave-interval", "30"],
+            vec!["meais", "gui", "set", "language", "en"],
+            vec!["meais", "gui", "set", "language", "ru"],
+            vec!["meais", "gui", "action", "toggle-language"],
         ] {
             Cli::try_parse_from(arguments).expect("new CLI command should parse");
         }

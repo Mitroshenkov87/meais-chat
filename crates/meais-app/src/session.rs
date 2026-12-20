@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::i18n::Language;
 use crate::jobs::DownloadFormState;
 use crate::state::{AppState, BooksMode, ModelForgeTab, StudioTab};
 
@@ -169,6 +170,8 @@ pub struct ViewerSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsSnapshot {
     pub reduce_motion: bool,
+    #[serde(default)]
+    pub language: Language,
     pub autosave_enabled: bool,
     pub autosave_interval_seconds: u64,
 }
@@ -282,6 +285,7 @@ impl SessionSnapshot {
             download_form: state.jobs.download_form.clone(),
             settings: SettingsSnapshot {
                 reduce_motion: state.settings.reduce_motion,
+                language: state.settings.language,
                 autosave_enabled: state.settings.autosave_enabled,
                 autosave_interval_seconds: state.settings.autosave_interval_seconds,
             },
@@ -406,6 +410,7 @@ impl SessionSnapshot {
 
         state.jobs.download_form = self.download_form;
         state.settings.reduce_motion = self.settings.reduce_motion;
+        state.settings.language = self.settings.language;
         state.settings.autosave_enabled = self.settings.autosave_enabled;
         state.settings.autosave_interval_seconds =
             self.settings.autosave_interval_seconds.clamp(5, 3_600);
@@ -624,6 +629,7 @@ mod tests {
         let mut state = AppState::new(paths);
         state.active_tab = StudioTab::ModelForge;
         state.chat.composer = "Draft text".into();
+        state.settings.language = Language::Russian;
         state.images.training.model_age = Some(18);
         state.images.model_age_input = "18".into();
         state.images.training.dataset_root = PathBuf::from(r"C:\MEAIS\dataset");
@@ -637,6 +643,7 @@ mod tests {
 
         assert_eq!(state.active_tab, StudioTab::ModelForge);
         assert_eq!(state.chat.composer, "Draft text");
+        assert_eq!(state.settings.language, Language::Russian);
         assert_eq!(state.images.training.model_age, Some(18));
         assert_eq!(
             state.images.training.dataset_root,

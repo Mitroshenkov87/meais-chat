@@ -3,6 +3,7 @@ use meais_core::automode::HardwareCapacity;
 use meais_core::mdl::ModelDescriptor;
 use meais_core::MeaisPaths;
 
+use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
 use crate::state::{HardwareSnapshot, ModelsViewState};
@@ -17,12 +18,14 @@ use crate::views::{format_bytes, notice};
 
 pub fn show(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut ModelsViewState,
     jobs: &mut JobsState,
     paths: &MeaisPaths,
     hardware: &HardwareSnapshot,
     reduced_motion: bool,
 ) {
+    let tr = |text| t(language, text);
     let mut refresh = false;
     let mut load_catalog = false;
     let mut start_download = false;
@@ -31,18 +34,23 @@ pub fn show(
     ui.horizontal(|ui| {
         page_header(
             ui,
-            "Model Manager",
-            Some("MDL catalog, installation, integrity, and license gates"),
+            tr("Model Manager"),
+            Some(tr(
+                "MDL catalog, installation, integrity, and license gates",
+            )),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_text_button(ui, OrbIcon::Refresh, "Refresh").clicked() {
+            if icon_text_button(ui, OrbIcon::Refresh, tr("Refresh")).clicked() {
                 refresh = true;
             }
         });
     });
     ui.horizontal_wrapped(|ui| {
-        pill(ui, format!("{} installed", state.installed.len()));
-        CollapsingHeader::new("Details").show(ui, |ui| {
+        pill(
+            ui,
+            format!("{}: {}", tr("Installed"), state.installed.len()),
+        );
+        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
             ui.label(
                 RichText::new(paths.models().display().to_string())
                     .monospace()
@@ -53,70 +61,73 @@ pub fn show(
     crate::views::text_edit_row(
         ui,
         &mut state.catalog_path,
-        "Signed catalog index.json",
+        tr("Signed catalog index.json"),
         |ui| {
-            if primary_icon_text_button(ui, OrbIcon::Check, "Verify + load catalog").clicked() {
+            if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify + load catalog")).clicked() {
                 load_catalog = true;
             }
         },
     );
     if let Some(catalog) = &state.catalog {
         ui.label(format!(
-            "Catalog serial {} · generated {} · {} entries",
+            "{}: {} · {}: {}",
+            tr("Catalog serial"),
             catalog.serial(),
-            catalog.generated_at().to_rfc3339(),
+            tr("Entries"),
             catalog.entries().len()
         ));
     }
     ui.add(
         TextEdit::singleline(&mut state.filter)
             .desired_width(f32::INFINITY)
-            .hint_text("Filter models by name, ID, or kind"),
+            .hint_text(tr("Filter models by name, ID, or kind")),
     );
     ui.add_space(SPACE_3);
     show_card(ui, |ui| {
         section_header(
             ui,
-            "Download model file",
-            Some("HTTPS download with resumable transfer and SHA-256 verification"),
+            tr("Download model file"),
+            Some(tr(
+                "HTTPS download with resumable transfer and SHA-256 verification",
+            )),
         );
         Grid::new("model-download-fields")
             .num_columns(2)
             .spacing([SPACE_3, SPACE_2])
             .show(ui, |ui| {
-                ui.label("Model ID");
+                ui.label(tr("Model ID"));
                 ui.add(
                     TextEdit::singleline(&mut jobs.download_form.model_id)
                         .desired_width(f32::INFINITY),
                 );
                 ui.end_row();
-                ui.label("Download URL");
+                ui.label(tr("Download URL"));
                 ui.add(
                     TextEdit::singleline(&mut jobs.download_form.url)
                         .desired_width(f32::INFINITY)
                         .hint_text("https://…"),
                 );
                 ui.end_row();
-                ui.label("Destination");
+                ui.label(tr("Destination"));
                 ui.add(
                     TextEdit::singleline(&mut jobs.download_form.destination)
                         .desired_width(f32::INFINITY),
                 );
                 ui.end_row();
-                ui.label("Expected SHA-256");
+                ui.label(tr("Expected SHA-256"));
                 ui.add(
                     TextEdit::singleline(&mut jobs.download_form.sha256)
                         .desired_width(f32::INFINITY),
                 );
                 ui.end_row();
-                ui.label("Expected bytes (optional)");
+                ui.label(tr("Expected bytes (optional)"));
                 ui.add(
                     TextEdit::singleline(&mut jobs.download_form.expected_size)
                         .desired_width(160.0),
                 );
                 ui.end_row();
             });
-        if primary_icon_text_button(ui, OrbIcon::Download, "Start download").clicked() {
+        if primary_icon_text_button(ui, OrbIcon::Download, tr("Start download")).clicked() {
             start_download = true;
         }
     });
@@ -133,17 +144,17 @@ pub fn show(
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    section_header(ui, "Available models", None);
+                    section_header(ui, tr("Available models"), None);
                     if state.installed.is_empty()
                         && state.catalog.is_none()
                         && empty_state(
                             ui,
                             EmptyState::new(
                                 OrbIcon::Models,
-                                "No models installed",
-                                "Load the signed catalog to discover models available for this workspace.",
+                                tr("No models installed"),
+                                tr("Load the signed catalog to discover models available for this workspace."),
                             )
-                            .action("Load catalog"),
+                            .action(tr("Load catalog")),
                         )
                     {
                         load_catalog = true;
@@ -156,6 +167,7 @@ pub fn show(
                         let detail = format!("{:?} · {}", descriptor.kind, descriptor.version);
                         let action = model_card(
                             ui,
+                            language,
                             ModelCardData {
                                 name: &descriptor.name,
                                 id: &descriptor.id,
@@ -192,6 +204,7 @@ pub fn show(
                             let detail = format!("{:?} · {}", descriptor.kind, descriptor.version);
                             let action = model_card(
                                 ui,
+                                language,
                                 ModelCardData {
                                     name: &descriptor.name,
                                     id: &descriptor.id,
@@ -232,7 +245,7 @@ pub fn show(
                         if let Some(description) = &model.descriptor.description {
                             ui.label(description);
                         }
-                        CollapsingHeader::new("Details").show(ui, |ui| {
+                        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
                             ui.label(
                                 RichText::new(model.root.display().to_string())
                                     .monospace()
@@ -240,30 +253,33 @@ pub fn show(
                             );
                             for file in &model.descriptor.files {
                                 ui.label(format!(
-                                    "{} · {} · required: {}",
+                                    "{} · {} · {}: {}",
                                     file.path,
                                     format_bytes(file.size_bytes),
-                                    file.required
+                                    tr("required"),
+                                    if file.required { tr("yes") } else { tr("no") }
                                 ));
                             }
                         });
-                        ui.label(format!("License: {}", model.descriptor.license.spdx));
+                        ui.label(format!("{}: {}", tr("License"), model.descriptor.license.spdx));
                         let allowed = state
                             .license_gate
                             .allows(&model.descriptor.license.spdx);
                         ui.colored_label(
                             if allowed { SUCCESS } else { WARNING },
                             format!(
-                                "License gate: {}",
+                                "{}: {}",
+                                tr("License gate"),
                                 if allowed {
-                                    "allowed"
+                                    tr("allowed")
                                 } else {
-                                    "review required"
+                                    tr("review required")
                                 }
                             ),
                         );
                         ui.label(format!(
-                            "Views: {}",
+                            "{}: {}",
+                            tr("Views"),
                             model
                                 .views
                                 .iter()
@@ -274,20 +290,20 @@ pub fn show(
                         if primary_icon_text_button(
                             ui,
                             OrbIcon::Check,
-                            "Verify manifest + required file checksums",
+                            tr("Verify manifest + required file checksums"),
                         )
                         .clicked()
                         {
                             state.verify_requested = Some(model.descriptor.id.clone());
                         }
                         if let Some(result) = state.verification.get(&model.descriptor.id) {
-                            ui.label(result);
+                            ui.label(message(language, result));
                         }
                     });
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("Select an installed model to inspect it")
+                        RichText::new(tr("Select an installed model to inspect it"))
                             .color(TEXT_SECONDARY),
                     );
                 });
@@ -309,7 +325,7 @@ pub fn show(
     });
     if unmatched_downloads.next().is_some() {
         ui.add_space(SPACE_2);
-        section_header(ui, "Other downloads", None);
+        section_header(ui, tr("Other downloads"), None);
         for download in jobs.downloads.values().filter(|download| {
             !state
                 .installed
@@ -322,7 +338,7 @@ pub fn show(
                         .any(|model| model.id == download.job.model_id)
                 })
         }) {
-            if job_progress_card(ui, &download.progress, reduced_motion) {
+            if job_progress_card(ui, language, &download.progress, reduced_motion) {
                 cancel_download = Some(download.job.id);
             }
             ui.add_space(SPACE_2);
@@ -331,7 +347,7 @@ pub fn show(
     if let Some(model_id) = select_model {
         state.selected = Some(model_id);
     }
-    notice(ui, &state.notice);
+    notice(ui, language, &state.notice);
     if refresh {
         state.refresh(paths);
     }

@@ -1,6 +1,10 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ab_glyph::{Font, FontArc};
 use egui::{
-    Button, Color32, Context, CornerRadius, FontId, Frame, Margin, Response, RichText, Stroke, Ui,
-    Visuals,
+    Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
+    Margin, Response, RichText, Stroke, Ui, Visuals,
 };
 use meais_core::theme::{ColorRgba, SpacingScale, ThemeMode, ThemeTokens, TypographyScale};
 
@@ -72,10 +76,93 @@ pub const RADIUS_SMALL: f32 = 4.0;
 pub const RADIUS: f32 = 8.0;
 
 pub fn apply_theme(ctx: &Context) {
+    install_cyrillic_fallback(ctx);
     ctx.set_theme(egui::Theme::Dark);
     let style = graphite_style();
     ctx.set_style_of(egui::Theme::Dark, style.clone());
     ctx.set_style_of(egui::Theme::Light, style);
+}
+
+fn install_cyrillic_fallback(ctx: &Context) {
+    let mut definitions = FontDefinitions::default();
+    let missing = [FontFamily::Proportional, FontFamily::Monospace]
+        .into_iter()
+        .filter(|family| !family_has_cyrillic(&definitions, family))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return;
+    }
+    let Some(bytes) = read_cyrillic_system_font() else {
+        return;
+    };
+    let name = "meais-cyrillic-fallback".to_owned();
+    definitions
+        .font_data
+        .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+    for family in missing {
+        definitions
+            .families
+            .entry(family)
+            .or_default()
+            .push(name.clone());
+    }
+    ctx.set_fonts(definitions);
+}
+
+fn family_has_cyrillic(definitions: &FontDefinitions, family: &FontFamily) -> bool {
+    definitions
+        .families
+        .get(family)
+        .into_iter()
+        .flatten()
+        .filter_map(|name| definitions.font_data.get(name))
+        .any(|data| font_has_cyrillic(data.font.as_ref().as_ref()))
+}
+
+fn font_has_cyrillic(bytes: &[u8]) -> bool {
+    FontArc::try_from_vec(bytes.to_vec()).is_ok_and(|font| {
+        ['Я', 'я', 'Ж', 'ж']
+            .into_iter()
+            .all(|character| font.glyph_id(character).0 != 0)
+    })
+}
+
+fn read_cyrillic_system_font() -> Option<Vec<u8>> {
+    cyrillic_font_candidates().into_iter().find_map(|path| {
+        std::fs::read(path)
+            .ok()
+            .filter(|bytes| font_has_cyrillic(bytes))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cyrillic_font_candidates() -> Vec<PathBuf> {
+    [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/local/share/fonts/DejaVuSans.ttf",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+#[cfg(windows)]
+fn cyrillic_font_candidates() -> Vec<PathBuf> {
+    let windows = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts = windows.join("Fonts");
+    ["segoeui.ttf", "arial.ttf"]
+        .into_iter()
+        .map(|name| fonts.join(name))
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn cyrillic_font_candidates() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn graphite_style() -> egui::Style {
@@ -290,4 +377,24 @@ pub fn paint_focus_ring(ctx: &Context) {
         Stroke::new(2.0, HONEY),
         egui::StrokeKind::Middle,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_bundled_font_family_contains_cyrillic_glyphs() {
+        let definitions = FontDefinitions::default();
+        assert!(family_has_cyrillic(&definitions, &FontFamily::Proportional));
+        assert!(family_has_cyrillic(&definitions, &FontFamily::Monospace));
+    }
+
+    #[test]
+    fn system_fallback_is_used_only_with_real_cyrillic_font_data() {
+        if let Some(bytes) = read_cyrillic_system_font() {
+            assert!(font_has_cyrillic(&bytes));
+        }
+        assert!(!font_has_cyrillic(b"not a font"));
+    }
 }

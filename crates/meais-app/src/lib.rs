@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod control;
+pub mod i18n;
 pub mod icons;
 pub mod job_runtime;
 pub mod jobs;

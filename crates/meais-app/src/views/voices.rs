@@ -3,6 +3,7 @@ use meais_books::audiobook::voice_training::total_audio_minutes;
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_core::MeaisPaths;
 
+use crate::i18n::{t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
 use crate::state::VoiceTrainingState;
@@ -12,6 +13,7 @@ use crate::views::{error, format_duration, notice, path_editor};
 
 pub fn show(
     ui: &mut egui::Ui,
+    language: Language,
     state: &mut VoiceTrainingState,
     jobs: &mut JobsState,
     paths: &MeaisPaths,
@@ -19,39 +21,44 @@ pub fn show(
     manual_settings: bool,
     reduced_motion: bool,
 ) -> Option<VoiceProfile> {
+    let tr = |text| t(language, text);
     let mut action = None;
     section_header(
         ui,
-        "Voice training",
-        Some("Prepare an audiobook voice adapter and inspect its training plan"),
+        tr("Voice training"),
+        Some(tr(
+            "Prepare an audiobook voice adapter and inspect its training plan",
+        )),
     );
     ui.add_space(SPACE_3);
 
     show_card(ui, |ui| {
         section_header(
             ui,
-            "Dataset and adapter",
-            Some("WAV clips with TXT sidecars or metadata.csv transcripts"),
+            tr("Dataset and adapter"),
+            Some(tr(
+                "WAV clips with TXT sidecars or metadata.csv transcripts",
+            )),
         );
         Grid::new("voice-training-fields")
             .num_columns(2)
             .spacing([SPACE_3, SPACE_2])
             .show(ui, |ui| {
-                ui.label("Voice name");
+                ui.label(tr("Voice name"));
                 ui.add(
                     TextEdit::singleline(&mut state.config.voice_name).desired_width(f32::INFINITY),
                 );
                 ui.end_row();
-                ui.label("Dataset directory");
+                ui.label(tr("Dataset directory"));
                 path_editor(ui, &mut state.config.dataset_dir);
                 ui.end_row();
             });
         ui.add_space(SPACE_2);
         if manual_settings {
-            CollapsingHeader::new("Advanced")
+            CollapsingHeader::new(tr("Advanced"))
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.label("Base model ID");
+                    ui.label(tr("Base model ID"));
                     ui.add(
                         TextEdit::singleline(&mut state.config.base_model_id)
                             .desired_width(f32::INFINITY),
@@ -99,12 +106,15 @@ pub fn show(
                     });
                 });
         }
-        ui.checkbox(&mut state.config.tempo_tags, "Analyze and apply tempo tags");
+        ui.checkbox(
+            &mut state.config.tempo_tags,
+            tr("Analyze and apply tempo tags"),
+        );
         ui.horizontal_wrapped(|ui| {
-            if icon_text_button(ui, OrbIcon::Scan, "Scan dataset").clicked() {
+            if icon_text_button(ui, OrbIcon::Scan, tr("Scan dataset")).clicked() {
                 action = Some(Action::Scan);
             }
-            if primary_icon_text_button(ui, OrbIcon::Train, "Dry run").clicked() {
+            if primary_icon_text_button(ui, OrbIcon::Train, tr("Dry run")).clicked() {
                 action = Some(Action::DryRun);
             }
             let running = jobs
@@ -112,13 +122,14 @@ pub fn show(
                 .progress
                 .as_ref()
                 .is_some_and(|progress| progress.is_running());
-            if icon_text_button(ui, OrbIcon::Play, "Start voice training").clicked() && !running {
+            if icon_text_button(ui, OrbIcon::Play, tr("Start voice training")).clicked() && !running
+            {
                 action = Some(Action::StartTraining);
             }
-            if icon_text_button(ui, OrbIcon::Save, "Save dry-run manifest").clicked() {
+            if icon_text_button(ui, OrbIcon::Save, tr("Save dry-run manifest")).clicked() {
                 action = Some(Action::SaveManifest);
             }
-            if icon_text_button(ui, OrbIcon::Voice, "Register voice in Books").clicked() {
+            if icon_text_button(ui, OrbIcon::Voice, tr("Register voice in Books")).clicked() {
                 action = Some(Action::Register);
             }
         });
@@ -127,7 +138,8 @@ pub fn show(
     ui.add_space(SPACE_3);
     if training_dashboard(
         ui,
-        "Voice training dashboard",
+        language,
+        tr("Voice training dashboard"),
         jobs.voice.progress.as_ref(),
         &jobs.voice.telemetry,
         thumbnails,
@@ -137,10 +149,10 @@ pub fn show(
         jobs.cancel_voice();
     }
 
-    error(ui, &state.error);
-    notice(ui, &state.notice);
+    error(ui, language, &state.error);
+    notice(ui, language, &state.notice);
     if let Some(path) = &state.manifest_path {
-        CollapsingHeader::new("Details").show(ui, |ui| {
+        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
             ui.label(
                 RichText::new(path.display().to_string())
                     .monospace()
@@ -163,15 +175,15 @@ pub fn show(
                 .iter()
                 .filter(|clip| clip.transcript_source == "metadata_csv")
                 .count();
-            section_header(ui, "Dataset scan", None);
+            section_header(ui, tr("Dataset scan"), None);
             ui.horizontal_wrapped(|ui| {
-                pill(ui, format!("{} clips", state.clips.len()));
+                pill(ui, format!("{}: {}", tr("Clips"), state.clips.len()));
                 pill(
                     ui,
-                    format!("{:.2} minutes", total_audio_minutes(&state.clips)),
+                    format!("{:.2} {}", total_audio_minutes(&state.clips), tr("minutes")),
                 );
-                pill(ui, format!("{txt} TXT sidecars"));
-                pill(ui, format!("{metadata} metadata.csv rows"));
+                pill(ui, format!("{txt} {}", tr("TXT sidecars")));
+                pill(ui, format!("{metadata} {}", tr("metadata.csv rows")));
             });
             ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -212,40 +224,57 @@ pub fn show(
         show_card(ui, |ui| {
             section_header(
                 ui,
-                "Dry-run plan",
-                Some("No training process has been started"),
+                tr("Dry-run plan"),
+                Some(tr("No training process has been started")),
             );
             ui.horizontal_wrapped(|ui| {
                 pill(
                     ui,
-                    format!("{} steps / epoch", plan.optimizer_steps_per_epoch),
+                    format!("{} {}", plan.optimizer_steps_per_epoch, tr("steps / epoch")),
                 );
-                pill(ui, format!("{} optimizer steps", plan.optimizer_steps));
+                pill(
+                    ui,
+                    format!("{} {}", plan.optimizer_steps, tr("optimizer steps")),
+                );
                 pill(ui, format!("{:.1} GiB VRAM", plan.vram_estimate_gb));
             });
-            ui.label(format!("Needed models: {}", plan.needed_models.join(", ")));
             ui.label(format!(
-                "Base model: {} · voice: {}",
-                plan.base_model_id, plan.voice_name
+                "{}: {}",
+                tr("Needed models"),
+                plan.needed_models.join(", ")
+            ));
+            ui.label(format!(
+                "{}: {} · {}: {}",
+                tr("Base model"),
+                plan.base_model_id,
+                tr("voice"),
+                plan.voice_name
             ));
             ui.add_space(SPACE_2);
-            section_header(ui, "Tempo report", None);
+            section_header(ui, tr("Tempo report"), None);
             for (tag, summary) in &plan.tempo.tags {
                 let rate = summary
                     .median_chars_per_second
-                    .map(|value| format!("{value:.1} chars/s"))
-                    .unwrap_or_else(|| "unmeasured".into());
+                    .map(|value| format!("{value:.1} {}", tr("chars/s")))
+                    .unwrap_or_else(|| tr("unmeasured").into());
                 let wpm = summary
                     .median_words_per_minute
                     .map(|value| format!("{value:.0} WPM"))
-                    .unwrap_or_else(|| "unmeasured".into());
+                    .unwrap_or_else(|| tr("unmeasured").into());
                 ui.label(format!(
-                    "{tag}: {} clips · {} script tags · {rate} · {wpm}",
-                    summary.clips, summary.script_clips
+                    "{tag}: {} {} · {} {} · {rate} · {wpm}",
+                    summary.clips,
+                    tr("clips"),
+                    summary.script_clips,
+                    tr("script tags")
                 ));
             }
             if !plan.tempo.reread.is_empty() {
-                ui.label(format!("Clips to reread: {}", plan.tempo.reread.join(", ")));
+                ui.label(format!(
+                    "{}: {}",
+                    tr("Clips to reread"),
+                    plan.tempo.reread.join(", ")
+                ));
             }
         });
     }

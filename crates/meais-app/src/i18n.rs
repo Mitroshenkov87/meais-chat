@@ -1,0 +1,1096 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    English,
+    Russian,
+}
+
+impl Language {
+    pub fn from_locale(locale: Option<&str>) -> Self {
+        match locale {
+            Some(locale) if locale.trim().to_ascii_lowercase().starts_with("ru") => Self::Russian,
+            _ => Self::English,
+        }
+    }
+
+    pub fn detect() -> Self {
+        Self::from_locale(sys_locale::get_locale().as_deref())
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Russian => "ru",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "en" => Ok(Self::English),
+            "ru" => Ok(Self::Russian),
+            _ => Err(format!("Expected language `en` or `ru`, got `{value}`")),
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::English => Self::Russian,
+            Self::Russian => Self::English,
+        }
+    }
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::detect()
+    }
+}
+
+pub fn t(language: Language, english: &'static str) -> &'static str {
+    match language {
+        Language::English => english,
+        Language::Russian => TRANSLATIONS
+            .iter()
+            .find_map(|(source, russian)| (*source == english).then_some(*russian))
+            .unwrap_or(english),
+    }
+}
+
+pub fn message(language: Language, english: &str) -> String {
+    if language == Language::English {
+        return english.to_owned();
+    }
+    if let Some((_, russian)) = TRANSLATIONS.iter().find(|(source, _)| *source == english) {
+        return (*russian).to_owned();
+    }
+    dynamic_message(english).unwrap_or_else(|| english.to_owned())
+}
+
+fn dynamic_message(english: &str) -> Option<String> {
+    if let Some(error) = english.strip_prefix("Session restore failed: ") {
+        return Some(format!("Не удалось восстановить сессию: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Final autosave failed: ") {
+        return Some(format!("Ошибка финального автосохранения: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Sidecar start failed: ") {
+        return Some(format!("Не удалось запустить локальный сервер: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Invalid seed: ") {
+        return Some(format!("Некорректное начальное число: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Signature verification failed: ") {
+        return Some(format!("Ошибка проверки подписи: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Unable to save job history: ") {
+        return Some(format!("Не удалось сохранить журнал задач: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Checksum mismatch: ") {
+        return Some(format!("Контрольная сумма не совпадает: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Verification failed: ") {
+        return Some(format!("Ошибка проверки: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Manifest valid · ") {
+        return Some(format!("Манифест корректен · {error}"));
+    }
+    if let Some(rest) = english.strip_prefix("Recovered ") {
+        if let Some((path, error)) = rest.split_once(" from its backup after: ") {
+            return Some(format!(
+                "{path} восстановлен из резервной копии после ошибки: {error}"
+            ));
+        }
+    }
+    if let Some(rest) = english.strip_prefix("Received ") {
+        if let Some(target) = rest.strip_suffix(" handoff") {
+            return Some(format!("Получены данные из {target}"));
+        }
+    }
+    if let Some(count) = english.strip_suffix(" handoffs") {
+        return Some(format!("Передач между экранами: {count}"));
+    }
+    if let Some(count) = english
+        .strip_prefix("Queued ")
+        .and_then(|rest| rest.strip_suffix(" narration segments"))
+    {
+        return Some(format!("Сегментов озвучания в очереди: {count}"));
+    }
+    if let Some(minutes) = english
+        .strip_prefix("Assembly planned: ")
+        .and_then(|rest| rest.strip_suffix(" minutes"))
+    {
+        return Some(format!("Сборка запланирована: {minutes} мин."));
+    }
+    if let Some(path) = english.strip_prefix("Exported ") {
+        return Some(format!("Экспортировано: {path}"));
+    }
+    if let Some(rest) = english
+        .strip_prefix("Canvas job ")
+        .and_then(|rest| rest.strip_suffix(" is valid"))
+    {
+        return Some(format!("Задание Canvas {rest} корректно"));
+    }
+    if let Some(path) = english.strip_prefix("Canvas source set to ") {
+        return Some(format!("Источник Canvas: {path}"));
+    }
+    if let Some(path) = english.strip_prefix("Added ") {
+        return Some(format!("Добавлено: {path}"));
+    }
+    if let Some(count) = english
+        .strip_prefix("Scanned ")
+        .and_then(|rest| rest.strip_suffix(" dataset images"))
+    {
+        return Some(format!("Изображений набора данных проверено: {count}"));
+    }
+    if let Some(count) = english
+        .strip_prefix("Scanned ")
+        .and_then(|rest| rest.strip_suffix(" voice clips"))
+    {
+        return Some(format!("Голосовых фрагментов проверено: {count}"));
+    }
+    if let Some(rest) = english.strip_prefix("Dry run ready: ") {
+        return Some(format!("Проверка готова: {rest}"));
+    }
+    if let Some(path) = english.strip_prefix("Saved dry-run manifest to ") {
+        return Some(format!("Манифест проверки сохранён: {path}"));
+    }
+    if let Some(name) = english
+        .strip_prefix("Registered ")
+        .and_then(|rest| rest.strip_suffix(" for Books narration"))
+    {
+        return Some(format!("Голос {name} зарегистрирован для озвучания книг"));
+    }
+    if let Some(count) = english
+        .strip_prefix("Created ")
+        .and_then(|rest| rest.strip_suffix(" pipeline stages"))
+    {
+        return Some(format!("Создано этапов обработки: {count}"));
+    }
+    if let Some(count) = english
+        .strip_prefix("Indexed ")
+        .and_then(|rest| rest.strip_suffix(" files"))
+    {
+        return Some(format!("Файлов проиндексировано: {count}"));
+    }
+    if let Some(rest) = english.strip_prefix("Batch plan: ") {
+        if let Some((planned, skipped)) = rest
+            .split_once(" planned, ")
+            .and_then(|(left, right)| right.strip_suffix(" skipped").map(|right| (left, right)))
+        {
+            return Some(format!(
+                "План пакетной обработки: запланировано {planned}, пропущено {skipped}"
+            ));
+        }
+    }
+    if let Some(rest) = english.strip_prefix("Verified catalog serial ") {
+        if let Some((serial, count)) = rest
+            .split_once(" with ")
+            .and_then(|(left, right)| right.strip_suffix(" entries").map(|right| (left, right)))
+        {
+            return Some(format!("Каталог проверен: серия {serial}, записей {count}"));
+        }
+    }
+    if let Some(rest) = english.strip_prefix("Retried ") {
+        if let Some((old, new)) = rest.split_once(" as job ") {
+            return Some(format!("Задача {old} перезапущена как {new}"));
+        }
+    }
+    if let Some(rest) = english.strip_prefix("Downloaded and verified ") {
+        return Some(format!("Загружено и проверено: {rest}"));
+    }
+    if let Some(rest) = english.strip_prefix("Restricted datasets need at least 20 images; found ")
+    {
+        return Some(format!(
+            "Для ограниченного набора нужно не менее 20 изображений; найдено {rest}"
+        ));
+    }
+    if let Some(count) = english.strip_suffix(" images scanned") {
+        return Some(format!("Проверено изображений: {count}"));
+    }
+    if let Some(count) = english.strip_suffix(" entries have technical issues") {
+        return Some(format!("Записей с техническими проблемами: {count}"));
+    }
+    if let Some(rest) = english.strip_prefix("invalid model age: ") {
+        return Some(format!(
+            "Некорректный возраст модели: {}",
+            message(Language::Russian, rest)
+        ));
+    }
+    if let Some(rest) = english.strip_prefix("invalid training dataset: ") {
+        return Some(format!(
+            "Некорректный набор данных: {}",
+            message(Language::Russian, rest)
+        ));
+    }
+    if let Some(rest) = english.strip_prefix("invalid training configuration: ") {
+        return Some(format!(
+            "Некорректная конфигурация обучения: {}",
+            message(Language::Russian, rest)
+        ));
+    }
+    if let Some(rest) = english.strip_prefix("invalid training output: ") {
+        return Some(format!(
+            "Некорректный путь результатов: {}",
+            message(Language::Russian, rest)
+        ));
+    }
+    if let Some(rest) = english.strip_prefix("invalid source LoRA: ") {
+        return Some(format!(
+            "Некорректный исходный LoRA: {}",
+            message(Language::Russian, rest)
+        ));
+    }
+    if let Some(rest) = english.strip_prefix("invalid quality gate: ") {
+        return Some(format!(
+            "Некорректный порог качества: {}",
+            message(Language::Russian, rest)
+        ));
+    }
+    if let Some(name) = english.strip_suffix(" threshold must be between zero and one") {
+        return Some(format!("Порог «{name}» должен быть от нуля до единицы"));
+    }
+    if let Some(count) = english.strip_suffix(" checkpoint(s)") {
+        return Some(format!("контрольных точек: {count}"));
+    }
+    if let Some(rest) = english.strip_prefix("Enlarge plan ready: ") {
+        return Some(format!("План увеличения готов: {rest}"));
+    }
+    if let Some(rest) = english.strip_prefix("Clarity plan ready: ") {
+        return Some(format!("План восстановления готов: {rest}"));
+    }
+    if let Some(rest) = english.strip_prefix("Resume plan starts at ") {
+        if let Some((stage, _)) = rest.split_once("; completed artifacts are retained") {
+            return Some(format!(
+                "Возобновление с этапа {}; готовые файлы сохранятся",
+                message(Language::Russian, stage)
+            ));
+        }
+    }
+    if let Some(rest) = english.strip_prefix("Restricted policy gate: ") {
+        return Some(format!("Проверка ограниченного контента: {rest}"));
+    }
+    if let Some(rest) = english.strip_prefix("Source LoRA: ") {
+        return Some(format!("Исходный LoRA: {rest}"));
+    }
+    if let Some(rest) = english.strip_prefix("Downloading ") {
+        return Some(format!("Загрузка {rest}"));
+    }
+    if let Some(rest) = english.strip_suffix(" required checksums verified") {
+        return Some(format!("проверено обязательных контрольных сумм: {rest}"));
+    }
+    if let Some((downloaded, total)) = english.split_once(" of ") {
+        return Some(format!("{downloaded} из {total}"));
+    }
+    if let Some(rest) = english.strip_suffix(" downloaded · total unknown") {
+        return Some(format!("Загружено {rest} · общий размер неизвестен"));
+    }
+    if let Some((left, right)) = english.split_once(" · ") {
+        let left = message(Language::Russian, left);
+        let right = message(Language::Russian, right);
+        return Some(format!("{left} · {right}"));
+    }
+    None
+}
+
+const TRANSLATIONS: &[(&str, &str)] = &[
+    ("Chat", "Чат"),
+    ("Books", "Книги"),
+    ("Canvas Studio", "Canvas Studio"),
+    ("Model Forge", "Model Forge"),
+    ("Dubbing", "Дубляж"),
+    ("Viewer", "Просмотр"),
+    ("MEAIS Chat · local conversations", "MEAIS Chat · локальные диалоги"),
+    ("BookCraft · narration and drafting", "BookCraft · озвучание и работа над текстом"),
+    ("ForgeCraft · image generation", "ForgeCraft · генерация изображений"),
+    ("ForgeCraft · image LoRA and voice training", "ForgeCraft · обучение LoRA и голосов"),
+    ("Movie Dubber · resumable local pipelines", "Movie Dubber · локальная обработка с возобновлением"),
+    ("ViewCraft · inspection and restoration", "ViewCraft · просмотр и восстановление"),
+    ("Expand sidebar", "Развернуть панель"),
+    ("Collapse sidebar", "Свернуть панель"),
+    ("Job log", "Журнал задач"),
+    ("Model Manager", "Менеджер моделей"),
+    ("Theme", "Тема"),
+    ("Theme & Settings", "Тема и настройки"),
+    ("Open setup guide", "Открыть помощник настройки"),
+    ("Open model sources", "Открыть источники моделей"),
+    ("Quick command", "Быстрая команда"),
+    ("Search studios, settings, and actions", "Поиск экранов, настроек и действий"),
+    ("Collapse setup guide", "Свернуть помощник настройки"),
+    ("Model Manager · MDL", "Менеджер моделей · MDL"),
+    ("Hardware unavailable", "Оборудование недоступно"),
+    ("GPU lock unreadable", "Не удалось прочитать блокировку GPU"),
+    ("GPU lock free", "GPU свободен"),
+    ("Cross-tab action queued", "Действие между экранами поставлено в очередь"),
+    ("ViewCraft handoff received", "Данные из ViewCraft получены"),
+    ("Local chat sidecar is ready", "Локальный сервер чата готов"),
+    ("Local chat sidecar stopped", "Локальный сервер чата остановлен"),
+    ("Session restored", "Сессия восстановлена"),
+    ("Session saved", "Сессия сохранена"),
+    ("Saved session discarded; new changes will be autosaved", "Сохранённая сессия удалена; новые изменения будут сохраняться автоматически"),
+    ("Recovered the previous session after an unclean shutdown", "Предыдущая сессия восстановлена после некорректного завершения"),
+    ("Wait for running jobs to finish before restoring a session", "Дождитесь завершения задач перед восстановлением сессии"),
+    ("Appearance, diagnostics, and GPU arbitration", "Внешний вид, диагностика и доступ к GPU"),
+    ("Appearance & accessibility", "Внешний вид и доступность"),
+    ("Graphite palette and interaction preferences", "Палитра Graphite и параметры взаимодействия"),
+    ("Language / Язык", "Language / Язык"),
+    ("Interface language", "Язык интерфейса"),
+    ("Reduce motion", "Уменьшить анимацию"),
+    ("Panel, tab, dialog, and notification transitions become instant.", "Переходы панелей, вкладок, окон и уведомлений станут мгновенными."),
+    ("Session autosave", "Автосохранение сессии"),
+    ("Restore the last session silently after a clean exit and with a notification after a crash", "После обычного выхода сессия восстанавливается автоматически, после сбоя — с уведомлением"),
+    ("Autosave open projects", "Автоматически сохранять открытые проекты"),
+    ("Interval (seconds)", "Интервал (секунды)"),
+    ("Save session now", "Сохранить сессию"),
+    ("Restore saved session", "Восстановить сохранённую сессию"),
+    ("Discard saved session", "Удалить сохранённую сессию"),
+    ("Paths & storage", "Пути и хранилище"),
+    ("Details", "Подробности"),
+    ("Hardware profile", "Конфигурация оборудования"),
+    ("No discrete GPU reported; CPU workers remain available", "Дискретный GPU не обнаружен; обработка на CPU доступна"),
+    ("Refresh hardware + GPU lock", "Обновить сведения об оборудовании и GPU"),
+    ("GPU lock", "Блокировка GPU"),
+    ("GPU lock is free", "GPU свободен"),
+    ("Palette", "Палитра"),
+    ("Maximally dark graphite · nuclear honey accents", "Тёмный графит · яркие медовые акценты"),
+    ("Keyboard shortcuts", "Горячие клавиши"),
+    ("Show shortcut guide", "Показать справку по клавишам"),
+    ("Graphite surfaces · honey actions · 4/8 px grid", "Графитовые панели · медовые действия · сетка 4/8 px"),
+    ("Use Ctrl+K to search studios, settings, and actions.", "Нажмите Ctrl+K для поиска экранов, настроек и действий."),
+    ("Home", "Домашняя папка"),
+    ("Models", "Модели"),
+    ("Runtime", "Среда выполнения"),
+    ("Cache", "Кэш"),
+    ("State", "Состояние"),
+    ("Driver", "Драйвер"),
+    ("Holder", "Владелец"),
+    ("Model", "Модель"),
+    ("waiting requests", "запросов в ожидании"),
+    ("Waiting", "Ожидание"),
+    ("Canvas", "Холст"),
+    ("Panel", "Панель"),
+    ("Elevated", "Приподнятая панель"),
+    ("Border", "Граница"),
+    ("Primary text", "Основной текст"),
+    ("Secondary text", "Дополнительный текст"),
+    ("Honey", "Медовый"),
+    ("Deep honey", "Тёмно-медовый"),
+    ("Success", "Успешно"),
+    ("Warning", "Предупреждение"),
+    ("Error", "Ошибка"),
+    ("Information", "Информация"),
+    ("Close", "Закрыть"),
+    ("Select", "Выбрать"),
+    ("Run", "Выполнить"),
+    ("No matching commands", "Подходящих команд нет"),
+    ("Search studios, settings, and actions…", "Поиск экранов, настроек и действий…"),
+    ("? opens this guide only when no text field is active.", "Клавиша ? открывает справку, только если текстовое поле не активно."),
+    ("Open Chat", "Открыть чат"),
+    ("Open Books", "Открыть книги"),
+    ("Open Canvas Studio", "Открыть Canvas Studio"),
+    ("Open Model Forge", "Открыть Model Forge"),
+    ("Open Dubbing", "Открыть дубляж"),
+    ("Open Viewer", "Открыть просмотр"),
+    ("Toggle Model Manager", "Переключить менеджер моделей"),
+    ("Toggle Theme & Settings", "Переключить тему и настройки"),
+    ("Open quick command palette", "Открыть палитру быстрых команд"),
+    ("Show keyboard shortcuts", "Показать горячие клавиши"),
+    ("Toggle navigation sidebar", "Переключить панель навигации"),
+    ("Toggle Setup guide", "Переключить помощник настройки"),
+    ("Send chat prompt", "Отправить сообщение"),
+    ("Close overlay", "Закрыть окно"),
+    ("Conversations", "Диалоги"),
+    ("Local sessions and branches", "Локальные сессии и ветки"),
+    ("New conversation", "Новый диалог"),
+    ("Create conversation", "Создать диалог"),
+    ("No conversations yet", "Диалогов пока нет"),
+    ("Start a private local conversation with a new chat.", "Начните приватный локальный диалог."),
+    ("New chat", "Новый чат"),
+    ("Untitled", "Без названия"),
+    ("Sidecar Ready", "Локальный сервер: готов"),
+    ("Sidecar Failed", "Локальный сервер: ошибка"),
+    ("Sidecar Starting", "Локальный сервер: запуск"),
+    ("Sidecar Stopped", "Локальный сервер: остановлен"),
+    ("Start local server", "Запустить локальный сервер"),
+    ("Stop", "Остановить"),
+    ("Branch", "Ветка"),
+    ("Root", "Корневая ветка"),
+    ("Rename", "Переименовать"),
+    ("Delete", "Удалить"),
+    ("Delete the selected local conversation", "Удалить выбранный локальный диалог"),
+    ("Conversation title", "Название диалога"),
+    ("Begin a private, local conversation", "Начните приватный локальный диалог"),
+    ("Sampling", "Параметры генерации"),
+    ("Cancel", "Отмена"),
+    ("Send", "Отправить"),
+    ("Write a prompt for the local model…", "Введите запрос для локальной модели…"),
+    ("Handoff", "Передать"),
+    ("Send to Books", "Отправить в книги"),
+    ("Send to Canvas", "Отправить в Canvas"),
+    ("Send to Dubbing", "Отправить в дубляж"),
+    ("Open in Viewer", "Открыть в просмотре"),
+    ("Image path for ViewCraft", "Путь к изображению для ViewCraft"),
+    ("You", "Вы"),
+    ("System", "Система"),
+    ("Tool", "Инструмент"),
+    ("Copy", "Копировать"),
+    ("Thinking", "Думаю"),
+    ("Message copied to clipboard", "Сообщение скопировано"),
+    ("Conversation renamed", "Диалог переименован"),
+    ("Create or select a conversation first", "Сначала создайте или выберите диалог"),
+    ("Cancellation requested", "Отмена запрошена"),
+    ("The local model returned an empty response", "Локальная модель вернула пустой ответ"),
+    ("The chat worker disconnected unexpectedly", "Процесс чата неожиданно отключился"),
+    ("BookCraft", "BookCraft"),
+    ("Audiobook production and Plotweaver drafting", "Создание аудиокниг и работа с Plotweaver"),
+    ("Plotweaver Studio", "Plotweaver Studio"),
+    ("Audiobook Pipeline", "Аудиокнига"),
+    ("Source document", "Исходный документ"),
+    ("Ingest book", "Загрузить книгу"),
+    ("Russian stress dictionary", "Словарь русских ударений"),
+    ("Unicode normalization", "Нормализация Unicode"),
+    ("No voice profile", "Нет голосового профиля"),
+    ("Train voices in Model Forge", "Обучите голоса в Model Forge"),
+    ("Chapters", "Главы"),
+    ("Segment preview", "Предпросмотр фрагмента"),
+    ("Normalization and stress are applied before synthesis", "Нормализация и ударения применяются перед синтезом"),
+    ("Queue chapter narration", "Озвучить главу"),
+    ("Audiobook output path", "Путь к аудиокниге"),
+    ("Play / pause", "Воспроизведение / пауза"),
+    ("Plan assembly", "Запланировать сборку"),
+    ("Ingest a book to inspect chapters and build a narration queue.", "Загрузите книгу, чтобы просмотреть главы и подготовить озвучание."),
+    ("Plotweaver project", "Проект Plotweaver"),
+    ("Story bible, drafting, continuity, and export", "Мир истории, главы, связность и экспорт"),
+    ("Title", "Название"),
+    ("Genre", "Жанр"),
+    ("New project", "Новый проект"),
+    ("Premise", "Завязка"),
+    ("Project JSON path", "Путь к JSON проекта"),
+    ("Save", "Сохранить"),
+    ("Load", "Загрузить"),
+    ("Story bible", "Мир истории"),
+    ("Characters, locations, and timeline", "Персонажи, места и хронология"),
+    ("Name", "Имя"),
+    ("Description", "Описание"),
+    ("Add to story bible", "Добавить в мир истории"),
+    ("Chapter drafting", "Работа над главами"),
+    ("Add and revise manuscript chapters", "Добавление и редактирование глав рукописи"),
+    ("Chapter title", "Название главы"),
+    ("Chapter draft", "Черновик главы"),
+    ("Add chapter", "Добавить главу"),
+    ("Existing chapters", "Существующие главы"),
+    ("Run continuity check", "Проверить связность"),
+    ("Export path", "Путь экспорта"),
+    ("Export manuscript", "Экспортировать рукопись"),
+    ("Book ingested", "Книга загружена"),
+    ("Create a voice profile before queuing narration", "Создайте голосовой профиль перед озвучанием"),
+    ("Plotweaver project created", "Проект Plotweaver создан"),
+    ("Plotweaver project loaded", "Проект Plotweaver загружен"),
+    ("Plotweaver project saved", "Проект Plotweaver сохранён"),
+    ("Choose a project JSON path before saving", "Укажите путь к JSON проекта перед сохранением"),
+    ("Create a Plotweaver project first", "Сначала создайте проект Plotweaver"),
+    ("MDL catalog, installation, integrity, and license gates", "Каталог MDL, установка, целостность и лицензии"),
+    ("Refresh", "Обновить"),
+    ("Signed catalog index.json", "Подписанный каталог index.json"),
+    ("Verify + load catalog", "Проверить и загрузить каталог"),
+    ("Filter models by name, ID, or kind", "Фильтр моделей по имени, ID или типу"),
+    ("Download model file", "Загрузить файл модели"),
+    ("HTTPS download with resumable transfer and SHA-256 verification", "Загрузка по HTTPS с возобновлением и проверкой SHA-256"),
+    ("Model ID", "ID модели"),
+    ("Download URL", "URL загрузки"),
+    ("Destination", "Назначение"),
+    ("Expected SHA-256", "Ожидаемый SHA-256"),
+    ("Expected bytes (optional)", "Ожидаемый размер в байтах (необязательно)"),
+    ("Start download", "Начать загрузку"),
+    ("Available models", "Доступные модели"),
+    ("No models installed", "Модели не установлены"),
+    ("Load the signed catalog to discover models available for this workspace.", "Загрузите подписанный каталог, чтобы найти модели для этого рабочего пространства."),
+    ("Load catalog", "Загрузить каталог"),
+    ("Verify manifest + required file checksums", "Проверить манифест и контрольные суммы файлов"),
+    ("Select an installed model to inspect it", "Выберите установленную модель для просмотра"),
+    ("Other downloads", "Другие загрузки"),
+    ("Model download queued", "Загрузка модели поставлена в очередь"),
+    ("Installed", "Установлена"),
+    ("Not installed", "Не установлена"),
+    ("Cancel download", "Отменить загрузку"),
+    ("Fits", "Подходит"),
+    ("Tight", "Впритык"),
+    ("Too large", "Слишком большая"),
+    ("Setup guide", "Помощник настройки"),
+    ("Automatic mode", "Автоматический режим"),
+    ("Choose models and settings for this computer", "Подбор моделей и настроек для этого компьютера"),
+    ("Manual settings", "Ручные настройки"),
+    ("Detected hardware", "Обнаруженное оборудование"),
+    ("CPU mode · no NVIDIA GPU detected", "Режим CPU · GPU NVIDIA не обнаружен"),
+    ("CPU / low-memory fallback", "Резервный режим CPU / малого объёма памяти"),
+    ("Recommended setup", "Рекомендуемая настройка"),
+    ("Current setup", "Текущая настройка"),
+    ("Canvas Studio image generation", "Генерация изображений Canvas Studio"),
+    ("Voice training", "Обучение голоса"),
+    ("Image LoRA training", "Обучение LoRA изображений"),
+    ("Manual settings are active. Adjust the Advanced controls on the page.", "Включены ручные настройки. Измените дополнительные параметры на странице."),
+    ("Model sources", "Источники моделей"),
+    ("Curated mirrors first, public hub search second", "Сначала проверенные зеркала, затем поиск в открытом каталоге"),
+    ("Filter our models", "Фильтр наших моделей"),
+    ("Show all Hugging Face models", "Показать все модели Hugging Face"),
+    ("Public metadata search only · no weights are downloaded", "Только поиск открытых метаданных · веса не загружаются"),
+    ("Search Hugging Face", "Поиск Hugging Face"),
+    ("Loading models…", "Загрузка моделей…"),
+    ("No models found", "Модели не найдены"),
+    ("Queued", "В очереди"),
+    ("Running", "Выполняется"),
+    ("Completed", "Завершено"),
+    ("Failed", "Ошибка"),
+    ("Cancelled", "Отменено"),
+    ("ETA unknown", "Оставшееся время неизвестно"),
+    ("Idle", "Ожидание"),
+    ("Done", "Готово"),
+    ("Waiting for training", "Ожидание обучения"),
+    ("Progress pending", "Ожидание прогресса"),
+    ("Loss curve", "График потерь"),
+    ("Checkpoint samples", "Примеры контрольных точек"),
+    ("No samples yet", "Примеров пока нет"),
+    ("No loss values reported yet", "Значения потерь пока не поступали"),
+    ("Pending", "Ожидает проверки"),
+    ("Pass", "Пройдено"),
+    ("Fail", "Не пройдено"),
+    ("Training configuration", "Конфигурация обучения"),
+    ("Likeness quality gates", "Проверки сходства"),
+    ("Dataset scan", "Проверка набора данных"),
+    ("Restricted-content policy", "Правила ограниченного контента"),
+    ("Run Validate to evaluate this check", "Нажмите «Проверить» для выполнения проверки"),
+    ("Run Validate to evaluate the declared model age", "Нажмите «Проверить» для оценки указанного возраста модели"),
+    ("NSFW LoRA requires Model age 18 or more", "Для NSFW LoRA возраст модели должен быть не менее 18"),
+    ("Set Model age to 18 or more.", "Укажите возраст модели не менее 18."),
+    ("Declared age passed; photo age thresholds and the 15% tolerance run during training preflight", "Возраст указан; пороги возраста на фото и допуск 15% проверяются перед обучением"),
+    ("General policy gate is ready", "Общая проверка правил готова"),
+    ("No scanned dataset is available", "Проверенный набор данных недоступен"),
+    ("Choose a dataset directory and run Scan + caption plan.", "Выберите папку набора данных и запустите проверку и план подписей."),
+    ("Add at least 20 suitable images to the dataset.", "Добавьте в набор не менее 20 подходящих изображений."),
+    ("Review the listed image issues before training.", "Перед обучением проверьте указанные проблемы изображений."),
+    ("Choose and scan a valid dataset; restricted datasets need at least 20 images.", "Выберите и проверьте корректный набор; для ограниченного набора нужно не менее 20 изображений."),
+    ("Choose an output directory different from the source LoRA.", "Выберите папку результатов, отличную от исходного LoRA."),
+    ("Read the source LoRA and match its base model and rank.", "Прочитайте исходный LoRA и сопоставьте базовую модель и ранг."),
+    ("Enable face training, full-figure training, or both.", "Включите обучение по лицу, по фигуре или оба варианта."),
+    ("Set quality thresholds between zero and one.", "Укажите пороги качества от нуля до единицы."),
+    ("Review the highlighted training fields.", "Проверьте выделенные поля обучения."),
+    ("Make uncensored requires a scanned dataset containing images", "Режим без ограничений требует проверенный набор с изображениями"),
+    ("Make uncensored requires a dataset containing images", "Режим без ограничений требует набор с изображениями"),
+    ("dataset and output directories must be populated", "Укажите папки набора данных и результатов"),
+    ("the output path must differ from the source LoRA", "Путь результатов должен отличаться от исходного LoRA"),
+    ("face or full-figure training must be enabled", "Включите обучение по лицу или по фигуре"),
+    ("rank, steps, and gradient accumulation must be greater than zero", "Ранг, число шагов и накопление градиента должны быть больше нуля"),
+    ("learning rate must be a finite positive number", "Скорость обучения должна быть положительным конечным числом"),
+    ("preview start must fit within training, and interval and count must be positive", "Начало предпросмотра должно быть в пределах обучения, а интервал и количество — положительными"),
+    ("portrait strength must be a finite positive number", "Сила портрета должна быть положительным конечным числом"),
+    ("LoRA v2 training configuration is valid", "Конфигурация обучения LoRA v2 корректна"),
+    ("LoRA training validation failed", "Проверка настроек обучения LoRA не пройдена"),
+    ("LoRA training is already running", "Обучение LoRA уже выполняется"),
+    ("Voice name must contain a letter or number", "Имя голоса должно содержать букву или цифру"),
+    ("Image generation is already running", "Генерация изображения уже выполняется"),
+    ("Image generation validation failed", "Проверка настроек генерации не пройдена"),
+    ("Voice training is already running", "Обучение голоса уже выполняется"),
+    ("Dubbing is already running", "Дубляж уже выполняется"),
+    ("Dubbing checkpoint could not be loaded", "Не удалось загрузить контрольную точку дубляжа"),
+    ("Enter an image folder path, then run Open folder", "Введите путь к папке изображений и нажмите «Открыть папку»"),
+    ("Select an image first", "Сначала выберите изображение"),
+    ("Choose an existing image output", "Выберите существующий файл изображения"),
+    ("Model ID, download URL, and destination are required", "Укажите ID модели, URL загрузки и назначение"),
+    ("The last 500 completed, failed, and cancelled jobs", "Последние 500 завершённых, неудачных и отменённых задач"),
+    ("Clear history", "Очистить журнал"),
+    ("Finished jobs will appear here and remain available after restart.", "Завершённые задачи появятся здесь и сохранятся после перезапуска."),
+    ("Outputs:", "Результаты:"),
+    ("Retry", "Повторить"),
+    ("Run with the saved parameters and current validation", "Запустить с сохранёнными параметрами и текущей проверкой"),
+    ("Job history cleared", "Журнал задач очищен"),
+    ("How to fix", "Как исправить"),
+    ("Started", "Начато"),
+    ("ended", "завершено"),
+    ("Release to use these files", "Отпустите, чтобы использовать файлы"),
+    ("Drop a dataset folder", "Перетащите папку набора данных"),
+    ("Drop a folder or an image; the first suitable item sets the dataset path", "Перетащите папку или изображение; будет использован первый подходящий элемент"),
+    ("Drop input media", "Перетащите исходное медиа"),
+    ("Video or audio file; multiple drops use the first supported media file", "Видео- или аудиофайл; из нескольких будет выбран первый поддерживаемый"),
+    ("Drop a dubbing project", "Перетащите проект дубляжа"),
+    ("Checkpoint JSON; multiple drops use the first JSON file", "JSON контрольной точки; из нескольких будет выбран первый JSON"),
+    ("Drop an image folder", "Перетащите папку изображений"),
+    ("Drop a folder or an image; multiple drops use the first suitable item", "Перетащите папку или изображение; из нескольких будет выбран первый подходящий"),
+    ("more", "ещё"),
+    ("Fix", "Исправление"),
+    ("ETA", "Осталось"),
+    ("Elapsed", "Прошло"),
+    ("Step", "Шаг"),
+    ("step", "шаг"),
+    ("Stage", "Этап"),
+    ("Sample", "Пример"),
+    ("Checkpoints saved", "Контрольных точек сохранено"),
+    ("Latest loss", "Последние потери"),
+    ("Loading", "Загрузка"),
+    ("Context", "Контекст"),
+    ("omitted", "пропущено"),
+    ("tokens", "токенов"),
+    ("Balanced", "Сбалансировано"),
+    ("Creative", "Творчески"),
+    ("Precise", "Точно"),
+    ("Translation", "Перевод"),
+    ("Drafting", "Черновик"),
+    ("Custom", "Вручную"),
+    ("paragraphs", "абзацев"),
+    ("Assembly", "Сборка"),
+    ("chapter markers", "меток глав"),
+    ("Playback", "Воспроизведение"),
+    ("Playing", "Воспроизводится"),
+    ("Paused", "Пауза"),
+    ("Stopped", "Остановлено"),
+    ("Characters", "Персонажи"),
+    ("Character", "Персонаж"),
+    ("Locations", "Места"),
+    ("Location", "Место"),
+    ("Timeline events", "События хронологии"),
+    ("Timeline event", "Событие хронологии"),
+    ("Continuity", "Связность"),
+    ("consistent", "связно"),
+    ("yes", "да"),
+    ("no", "нет"),
+    ("Info", "Информация"),
+    ("Critical", "Критично"),
+    ("Saved entries", "Сохранено записей"),
+    ("Catalog serial", "Серия каталога"),
+    ("Entries", "Записей"),
+    ("required", "обязателен"),
+    ("License", "Лицензия"),
+    ("License gate", "Проверка лицензии"),
+    ("allowed", "разрешена"),
+    ("review required", "нужна проверка"),
+    ("Views", "Представления"),
+    ("Our models", "Наши модели"),
+    ("Verified snapshot", "Проверенный снимок"),
+    ("works offline", "работает без сети"),
+    ("Task filter", "Фильтр задачи"),
+    ("Downloads", "Загрузки"),
+    ("steps", "шагов"),
+    ("guidance", "направление"),
+    ("custom", "вручную"),
+    ("precision", "точность"),
+    ("Rank", "Ранг"),
+    ("gradient accumulation", "накопление градиента"),
+    ("Learning rate", "Скорость обучения"),
+    ("alpha", "альфа"),
+    ("epochs", "эпох"),
+    ("Batch", "Пакет"),
+    ("CPU / low memory", "CPU / мало памяти"),
+    ("Output sent to Chat", "Результат отправлен в чат"),
+    ("Send to Chat", "Отправить в чат"),
+    ("Image LoRA", "LoRA изображений"),
+    ("Voices", "Голоса"),
+    ("dataset folder", "папка набора данных"),
+    ("Canvas job", "Задание Canvas"),
+    ("Prompt", "Запрос"),
+    ("Negative prompt", "Негативный запрос"),
+    ("Generation mode", "Режим генерации"),
+    ("TextToImage", "Текст в изображение"),
+    ("Img2Img", "Изображение в изображение"),
+    ("Inpaint", "Дорисовка области"),
+    ("RegionRefine", "Уточнение области"),
+    ("Restyle", "Изменение стиля"),
+    ("Outpaint", "Расширение холста"),
+    ("Output format", "Формат результата"),
+    ("Square", "Квадрат"),
+    ("Portrait", "Портрет"),
+    ("Landscape", "Альбомная"),
+    ("Advanced", "Дополнительно"),
+    ("Base model", "Базовая модель"),
+    ("Seed", "Начальное число"),
+    ("Sampler", "Сэмплер"),
+    ("Scheduler", "Планировщик"),
+    ("Signed provenance metadata", "Подписанные метаданные происхождения"),
+    ("General", "Обычный"),
+    ("Sexual", "Для взрослых"),
+    ("Restricted adult", "Ограниченный 18+"),
+    ("Generate image plan", "Подготовить генерацию"),
+    ("Generate image", "Сгенерировать изображение"),
+    ("Ready", "Готово"),
+    ("seed", "начальное число"),
+    ("Output gallery", "Галерея результатов"),
+    ("Existing Canvas outputs and handoffs", "Результаты Canvas и передача между экранами"),
+    ("Generated image path", "Путь к сгенерированному изображению"),
+    ("Add output", "Добавить результат"),
+    ("No generated outputs", "Нет сгенерированных результатов"),
+    ("Generate an image plan or add an existing output to start a gallery.", "Подготовьте генерацию или добавьте существующее изображение в галерею."),
+    ("Use as Canvas source", "Использовать как источник Canvas"),
+    ("Image LoRA v2 training", "Обучение LoRA изображений v2"),
+    ("Dataset checks, captions, likeness gates, and signatures", "Проверка набора, подписи к изображениям, сходство и цифровые подписи"),
+    ("Training mode", "Режим обучения"),
+    ("New LoRA", "Новый LoRA"),
+    ("Continue training", "Продолжить обучение"),
+    ("Fix / correct", "Исправление"),
+    ("Make censored", "Сделать цензурированным"),
+    ("Make uncensored", "Снять ограничения"),
+    ("Source LoRA", "Исходный LoRA"),
+    ("Existing LoRA .safetensors", "Существующий LoRA .safetensors"),
+    ("Read source", "Прочитать источник"),
+    ("Dataset", "Набор данных"),
+    ("Dataset directory", "Папка набора данных"),
+    ("Simple", "Простой"),
+    ("Expert", "Экспертный"),
+    ("Output directory", "Папка результатов"),
+    ("Loads the source adapter and trains additional steps at a lower learning rate.", "Загружает исходный адаптер и продолжает обучение с меньшей скоростью."),
+    ("Uses a small image-and-caption correction dataset.", "Использует небольшой набор изображений и подписей для исправления."),
+    ("Trains the source adapter toward clothed outputs.", "Обучает исходный адаптер создавать изображения в одежде."),
+    ("Requires a scanned image dataset and restricted-adult age checks.", "Требует проверенный набор изображений и проверку возраста для контента 18+."),
+    ("Model age", "Возраст модели"),
+    ("Not specified", "Не указан"),
+    ("Enter a number", "Введите число"),
+    ("Scan + caption plan", "Проверить и планировать подписи"),
+    ("Face training", "Обучение по лицу"),
+    ("Full-figure training", "Обучение по фигуре"),
+    ("Select and scan a dataset with images to enable this action", "Выберите и проверьте набор с изображениями, чтобы включить действие"),
+    ("Validate training", "Проверить обучение"),
+    ("Start training", "Начать обучение"),
+    ("Validation checklist", "Контрольный список"),
+    ("Images", "Изображения"),
+    ("entries with technical issues", "записей с техническими проблемами"),
+    ("caption tasks", "задач подписания"),
+    ("Incoming caption", "Полученная подпись"),
+    ("LoRA training dashboard", "Панель обучения LoRA"),
+    ("Ed25519 signature & file integrity", "Подпись Ed25519 и целостность файла"),
+    ("LoRA verification record v2", "Запись проверки LoRA v2"),
+    ("Record JSON path", "Путь к JSON записи"),
+    ("Inspect record", "Проверить запись"),
+    ("Trusted Ed25519 public key (hex)", "Доверенный открытый ключ Ed25519 (hex)"),
+    ("Verify signature", "Проверить подпись"),
+    ("LoRA safetensors path", "Путь к LoRA safetensors"),
+    ("Verify file hash", "Проверить хеш файла"),
+    ("trigger", "триггер"),
+    ("Real person", "Реальный человек"),
+    ("permission", "разрешение"),
+    ("General policy gate: ready", "Общая проверка правил: готова"),
+    ("LoRA v2 record is structurally valid; supply a trusted key to authenticate it", "Структура записи LoRA v2 корректна; укажите доверенный ключ для подтверждения"),
+    ("Legacy LoRA record loaded", "Загружена запись LoRA старого формата"),
+    ("Ed25519 signature verified with the trusted key", "Подпись Ed25519 подтверждена доверенным ключом"),
+    ("LoRA file hash matches the signed record", "Хеш файла LoRA совпадает с подписанной записью"),
+    ("LoRA file hash mismatch", "Хеш файла LoRA не совпадает"),
+    ("Ed25519 public key must contain 32 bytes", "Открытый ключ Ed25519 должен содержать 32 байта"),
+    ("Local media translation with resumable checkpoints", "Локальный перевод медиа с контрольными точками"),
+    ("Source video", "Исходное видео"),
+    ("Working directory", "Рабочая папка"),
+    ("Source language", "Исходный язык"),
+    ("Target language", "Целевой язык"),
+    ("Auto", "Авто"),
+    ("Create job plan", "Создать план задачи"),
+    ("Existing ffprobe JSON output", "Существующий JSON ffprobe"),
+    ("Load probe JSON", "Загрузить JSON анализа"),
+    ("Media probe", "Анализ медиа"),
+    ("Video", "Видео"),
+    ("Audio", "Аудио"),
+    ("Subtitles", "Субтитры"),
+    ("unknown rate", "частота неизвестна"),
+    ("channels", "каналов"),
+    ("unknown language", "язык неизвестен"),
+    ("Pipeline checkpoint", "Контрольная точка обработки"),
+    ("Completed stages are preserved when resuming", "Завершённые этапы сохраняются при возобновлении"),
+    ("Checkpoint JSON", "JSON контрольной точки"),
+    ("Resume at", "Возобновить с этапа"),
+    ("Plan resume", "Планировать возобновление"),
+    ("Run pipeline", "Запустить обработку"),
+    ("Reset job", "Сбросить задачу"),
+    ("media file", "медиафайл"),
+    ("project checkpoint", "контрольная точка проекта"),
+    ("Active", "Активен"),
+    ("Status", "Статус"),
+    ("Stage progress", "Прогресс этапа"),
+    ("Finished", "Завершено"),
+    ("Produced artifacts", "Созданные файлы"),
+    ("No produced artifact paths yet", "Пути к созданным файлам пока отсутствуют"),
+    ("Source audio", "Исходный звук"),
+    ("Vocals", "Вокал"),
+    ("Accompaniment", "Аккомпанемент"),
+    ("Dubbed dialogue", "Дублированный диалог"),
+    ("Mixed audio", "Сведённый звук"),
+    ("Output video", "Итоговое видео"),
+    ("Provenance", "Происхождение"),
+    ("Probe", "Анализ"),
+    ("Extract audio", "Извлечение звука"),
+    ("Separate stems", "Разделение дорожек"),
+    ("ASR + speakers", "ASR + говорящие"),
+    ("Voice TTS", "Синтез голоса"),
+    ("Time align", "Синхронизация"),
+    ("Mix audio", "Сведение звука"),
+    ("Mux MKV", "Сборка MKV"),
+    ("Dialogue timeline", "Шкала диалогов"),
+    ("Inline transcript and spoken-duration budgets", "Редактирование текста и длительности речи"),
+    ("speech", "речи"),
+    ("reference clips", "образцов голоса"),
+    ("chars", "символов"),
+    ("syllables", "слогов"),
+    ("Rebuild speaker totals", "Пересчитать показатели говорящих"),
+    ("No dubbing project", "Нет проекта дубляжа"),
+    ("Load a checkpoint to inspect its dialogue timeline and resume work.", "Загрузите контрольную точку, чтобы просмотреть диалоги и продолжить работу."),
+    ("Load project", "Загрузить проект"),
+    ("Media probe loaded", "Анализ медиа загружен"),
+    ("Checkpoint loaded", "Контрольная точка загружена"),
+    ("Checkpoint saved", "Контрольная точка сохранена"),
+    ("Translation handoff added to the transcript editor", "Перевод добавлен в редактор текста"),
+    ("The dubbing job is complete", "Задача дубляжа завершена"),
+    ("Fast browsing, inspection, restoration, and conversion", "Быстрый просмотр, анализ, восстановление и конвертация"),
+    ("Inspector", "Инспектор"),
+    ("Image folder", "Папка изображений"),
+    ("Recursive", "Рекурсивно"),
+    ("Open folder", "Открыть папку"),
+    ("NaturalName", "Естественный порядок"),
+    ("ModifiedTime", "Время изменения"),
+    ("Size", "Размер"),
+    ("Dimensions", "Размеры"),
+    ("Extension", "Расширение"),
+    ("Toggle direction", "Изменить направление"),
+    ("Visible", "Видимо"),
+    ("Total", "Всего"),
+    ("No folder open", "Папка не открыта"),
+    ("Open an image folder to browse files and inspect their metadata.", "Откройте папку изображений для просмотра файлов и метаданных."),
+    ("folder", "папка"),
+    ("Viewer handoff queued", "Передача из просмотра поставлена в очередь"),
+    ("Fit", "По размеру"),
+    ("Rotate", "Повернуть"),
+    ("Off", "Выкл."),
+    ("SplitVertical", "Вертикальное разделение"),
+    ("SplitHorizontal", "Горизонтальное разделение"),
+    ("SideBySide", "Рядом"),
+    ("Blink", "Мигание"),
+    ("Slideshow", "Слайд-шоу"),
+    ("Pause", "Пауза"),
+    ("Checkerboard", "Шахматный фон"),
+    ("Zoom", "Масштаб"),
+    ("pan", "сдвиг"),
+    ("rotation", "поворот"),
+    ("Select an item to inspect", "Выберите элемент для просмотра"),
+    ("ratio", "соотношение"),
+    ("Format", "Формат"),
+    ("Color profile", "Цветовой профиль"),
+    ("not described", "не описан"),
+    ("EXIF orientation", "Ориентация EXIF"),
+    ("Histogram", "Гистограмма"),
+    ("Luma histogram decoded", "Гистограмма яркости обработана"),
+    ("hash", "хеш"),
+    ("Enlarge", "Увеличение"),
+    ("MDL upscaler ID", "ID модели увеличения MDL"),
+    ("Enlarge output", "Результат увеличения"),
+    ("Face enhance", "Улучшение лица"),
+    ("Build Enlarge worker plan", "Подготовить план увеличения"),
+    ("Clarity", "Чёткость"),
+    ("SDR, non-generative restoration", "SDR, восстановление без генерации"),
+    ("Clarity output", "Результат восстановления"),
+    ("Preserve grain", "Сохранять зернистость"),
+    ("interpolation and generated detail disabled", "интерполяция и генерация деталей отключены"),
+    ("Build Clarity worker plan", "Подготовить план восстановления"),
+    ("Batch convert", "Пакетная конвертация"),
+    ("Plan all indexed inputs without executing writes", "Планирование всех файлов без записи изменений"),
+    ("Output", "Результат"),
+    ("Preserve provenance", "Сохранять происхождение"),
+    ("Dry run", "Пробный запуск"),
+    ("Build batch plan", "Подготовить пакетный план"),
+    ("Planned", "Запланировано"),
+    ("Skipped", "Пропущено"),
+    ("Prepare an audiobook voice adapter and inspect its training plan", "Подготовка голосового адаптера и плана обучения"),
+    ("Dataset and adapter", "Набор данных и адаптер"),
+    ("WAV clips with TXT sidecars or metadata.csv transcripts", "Фрагменты WAV с файлами TXT или текстами metadata.csv"),
+    ("Voice name", "Имя голоса"),
+    ("Base model ID", "ID базовой модели"),
+    ("Analyze and apply tempo tags", "Анализировать и применять метки темпа"),
+    ("Scan dataset", "Проверить набор данных"),
+    ("Start voice training", "Начать обучение голоса"),
+    ("Save dry-run manifest", "Сохранить манифест проверки"),
+    ("Register voice in Books", "Зарегистрировать голос в книгах"),
+    ("Voice training dashboard", "Панель обучения голоса"),
+    ("Clips", "Фрагменты"),
+    ("minutes", "минут"),
+    ("TXT sidecars", "файлов TXT"),
+    ("metadata.csv rows", "строк metadata.csv"),
+    ("Dry-run plan", "План пробного запуска"),
+    ("No training process has been started", "Процесс обучения не запущен"),
+    ("steps / epoch", "шагов / эпоху"),
+    ("optimizer steps", "шагов оптимизатора"),
+    ("Needed models", "Необходимые модели"),
+    ("voice", "голос"),
+    ("Tempo report", "Отчёт о темпе"),
+    ("chars/s", "симв./с"),
+    ("unmeasured", "не измерено"),
+    ("clips", "фрагментов"),
+    ("script tags", "меток текста"),
+    ("Clips to reread", "Фрагменты для перечитывания"),
+    ("Open viewer folder", "Открыть папку просмотра"),
+    ("Open Job log", "Открыть журнал задач"),
+    ("Open Theme & Settings", "Открыть тему и настройки"),
+    ("Turn reduced motion off", "Включить анимацию"),
+    ("Turn reduced motion on", "Уменьшить анимацию"),
+    ("Start local chat server", "Запустить локальный сервер чата"),
+    ("Stop local chat server", "Остановить локальный сервер чата"),
+    ("Cancel chat generation", "Отменить генерацию ответа"),
+    ("Cancel image generation", "Отменить генерацию изображения"),
+    ("Start image generation", "Начать генерацию изображения"),
+    ("Cancel LoRA training", "Отменить обучение LoRA"),
+    ("Start LoRA training", "Начать обучение LoRA"),
+    ("Cancel voice training", "Отменить обучение голоса"),
+    ("Cancel dubbing pipeline", "Отменить дубляж"),
+    ("Start dubbing pipeline", "Запустить дубляж"),
+    ("Cancel all model downloads", "Отменить все загрузки моделей"),
+    ("Start configured model download", "Загрузить указанную модель"),
+    ("Studios", "Экраны"),
+    ("Actions", "Действия"),
+    ("Panels", "Панели"),
+    ("Jobs", "Задачи"),
+    ("Settings", "Настройки"),
+    ("Chat jobs", "Задачи чата"),
+    ("Current studio", "Текущий экран"),
+    ("Model jobs", "Задачи моделей"),
+    ("Image generation", "Генерация изображения"),
+    ("LoRA training", "Обучение LoRA"),
+    ("Dubbing pipeline", "Обработка дубляжа"),
+    ("Waiting for the Canvas worker", "Ожидание процесса Canvas"),
+    ("Running training preflight", "Проверка перед обучением"),
+    ("Waiting for the voice training worker", "Ожидание процесса обучения голоса"),
+    ("Loading the checkpoint", "Загрузка контрольной точки"),
+    ("Waiting for the download queue", "Ожидание очереди загрузки"),
+    ("Image generation completed", "Генерация изображения завершена"),
+    ("Image saved", "Изображение сохранено"),
+    ("LoRA training completed", "Обучение LoRA завершено"),
+    ("Voice training completed", "Обучение голоса завершено"),
+    ("Voice worker completed in CPU baseline mode", "Процесс голоса завершил базовую проверку на CPU"),
+    ("Voice adapter artifacts saved", "Файлы голосового адаптера сохранены"),
+    ("Dubbing pipeline completed", "Дубляж завершён"),
+    ("Dubbed video saved", "Дублированное видео сохранено"),
+    ("Download verified", "Загрузка проверена"),
+    ("The Canvas worker disconnected", "Процесс Canvas отключился"),
+    ("The LoRA training worker disconnected", "Процесс обучения LoRA отключился"),
+    ("The voice training worker disconnected", "Процесс обучения голоса отключился"),
+    ("The dubbing worker disconnected", "Процесс дубляжа отключился"),
+    ("The download worker disconnected", "Процесс загрузки отключился"),
+    ("The operation was cancelled", "Операция отменена"),
+    ("The model search worker disconnected", "Процесс поиска моделей отключился"),
+    ("GiB RAM free", "ГиБ ОЗУ свободно"),
+    ("Use Retry when you are ready to run the job again.", "Когда будете готовы, нажмите «Повторить»."),
+    ("Free GPU memory, close other GPU workloads, or choose smaller image, batch, and model settings that fit 16 GB before retrying.", "Освободите память GPU, закройте другие задачи или уменьшите размер изображения, пакета и модели до 16 ГБ, затем повторите."),
+    ("Verify the source URL and the expected SHA-256, then remove or replace the mismatched destination or partial download before retrying.", "Проверьте URL и ожидаемый SHA-256, удалите или замените несовпадающий файл и повторите загрузку."),
+    ("Check the network connection and source URL, then retry the download.", "Проверьте сетевое соединение и URL, затем повторите загрузку."),
+    ("Check that the saved input, model, dataset, and output paths exist and are accessible, then retry.", "Проверьте доступность сохранённых путей к исходным файлам, модели, набору и результатам, затем повторите."),
+    ("Open Model Forge and correct the validation errors, including Model age, dataset, and training paths, before retrying.", "Откройте Model Forge и исправьте ошибки проверки: возраст модели, набор данных и пути обучения."),
+    ("Check that Python, the MEAIS worker scripts, and the selected model are installed, then retry.", "Проверьте установку Python, скриптов MEAIS и выбранной модели, затем повторите."),
+    ("Review the error and the saved input paths, correct the local environment, and then use Retry.", "Проверьте ошибку и сохранённые пути, исправьте локальное окружение и нажмите «Повторить»."),
+    ("Restricted policy gate: ready", "Проверка ограниченного контента: готова"),
+    ("Automatic hardware recommendation", "Параметры подобраны под обнаруженное оборудование и доступную память."),
+    ("reject_failed must remain enabled", "Параметр reject_failed должен оставаться включённым"),
+    ("sample preview path must be populated", "Укажите путь к изображению предпросмотра"),
+    ("checkpoint path must be populated", "Укажите путь к контрольной точке"),
+    ("Training", "Обучение"),
+    ("Working", "Выполняется"),
+    ("Preflight", "Предварительная проверка"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn lookup_works_for_both_languages() {
+        assert_eq!(t(Language::English, "Chat"), "Chat");
+        assert_eq!(t(Language::Russian, "Chat"), "Чат");
+        assert_eq!(
+            t(Language::Russian, "NSFW LoRA requires Model age 18 or more"),
+            "Для NSFW LoRA возраст модели должен быть не менее 18"
+        );
+        assert_eq!(
+            message(Language::Russian, "Indexed 12 files"),
+            "Файлов проиндексировано: 12"
+        );
+        assert_eq!(
+            message(
+                Language::Russian,
+                "invalid model age: NSFW LoRA requires Model age 18 or more"
+            ),
+            "Некорректный возраст модели: Для NSFW LoRA возраст модели должен быть не менее 18"
+        );
+    }
+
+    #[test]
+    fn every_english_key_has_a_nonempty_russian_translation() {
+        let mut keys = BTreeSet::new();
+        for (english, russian) in TRANSLATIONS {
+            assert!(!english.trim().is_empty());
+            assert!(!russian.trim().is_empty(), "missing Russian: {english}");
+            assert!(keys.insert(*english), "duplicate English key: {english}");
+            assert_eq!(t(Language::English, english), *english);
+            assert_eq!(t(Language::Russian, english), *russian);
+        }
+    }
+
+    #[test]
+    fn locale_detection_accepts_russian_regional_variants() {
+        assert_eq!(
+            Language::from_locale(Some("ru_RU.UTF-8")),
+            Language::Russian
+        );
+        assert_eq!(Language::from_locale(Some("RU-BY")), Language::Russian);
+        assert_eq!(
+            Language::from_locale(Some("en_US.UTF-8")),
+            Language::English
+        );
+        assert_eq!(Language::from_locale(Some("de_DE")), Language::English);
+        assert_eq!(Language::from_locale(None), Language::English);
+    }
+
+    #[test]
+    fn static_ui_calls_have_russian_translations() {
+        let sources = [
+            include_str!("commands.rs"),
+            include_str!("shell.rs"),
+            include_str!("shortcuts.rs"),
+            include_str!("ui/drop_zone.rs"),
+            include_str!("ui/job_progress.rs"),
+            include_str!("ui/model_card.rs"),
+            include_str!("ui/thumbnail.rs"),
+            include_str!("ui/toast.rs"),
+            include_str!("ui/training.rs"),
+            include_str!("ui/validation.rs"),
+            include_str!("views/books.rs"),
+            include_str!("views/chat.rs"),
+            include_str!("views/command_palette.rs"),
+            include_str!("views/dubbing.rs"),
+            include_str!("views/images.rs"),
+            include_str!("views/job_log.rs"),
+            include_str!("views/models.rs"),
+            include_str!("views/right_panel.rs"),
+            include_str!("views/settings.rs"),
+            include_str!("views/viewer.rs"),
+            include_str!("views/voices.rs"),
+        ];
+        for source in sources {
+            for marker in [
+                "tr(\"",
+                "t(language, \"",
+                "t(state.settings.language, \"",
+                "t(self.state.settings.language, \"",
+            ] {
+                let mut rest = source;
+                while let Some(start) = rest.find(marker) {
+                    rest = &rest[start + marker.len()..];
+                    let end = rest.find('"').expect("closed translation string");
+                    let key = &rest[..end];
+                    assert!(
+                        TRANSLATIONS.iter().any(|(english, _)| *english == key),
+                        "missing Russian catalog entry for {key}"
+                    );
+                    rest = &rest[end + 1..];
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn language_codes_are_stable() {
+        assert_eq!(Language::parse("en"), Ok(Language::English));
+        assert_eq!(Language::parse("ru"), Ok(Language::Russian));
+        assert!(Language::parse("english").is_err());
+        assert_eq!(Language::Russian.toggled(), Language::English);
+    }
+}
