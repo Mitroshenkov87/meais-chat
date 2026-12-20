@@ -2496,6 +2496,7 @@ dependencies = [
  "meais-chat-engine",
  "meais-core",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

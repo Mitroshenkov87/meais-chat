@@ -317,32 +317,6 @@ def synthesize_tts(request_id, data, parameters=None):
     return {"segment": segment, **mode}, [str(output_path)]
 
 
-def time_stretch_align(request_id, data):
-    _object(data, "time alignment")
-    translated = _object(data.get("translated"), "translated segment")
-    output_path = _path(data.get("output_path"), "output_path")
-    target_start = int(translated.get("start_ms", 0))
-    target_end = int(translated.get("end_ms", target_start + 500))
-    if target_end <= target_start:
-        raise InvalidRequest("translated segment must have positive duration")
-    time_fit = data.get("time_fit", {})
-    minimum = float(time_fit.get("min_rate", 0.75))
-    maximum = float(time_fit.get("max_rate", 1.25))
-    stretch_rate = min(maximum, max(minimum, 1.0))
-    duration_sec = min(30.0, (target_end - target_start) / 1000)
-    emit_progress(request_id, 0.5, "aligning")
-    info = write_pcm_wav(output_path, duration_sec=duration_sec, sample_rate=24000)
-    segment = {
-        "source_segment_id": translated.get("source_segment_id"), "speaker": translated.get("speaker"),
-        "target_start_ms": target_start, "target_end_ms": target_end, "start_ms": target_start,
-        "end_ms": target_start + info["duration_ms"], "audio_path": str(output_path),
-        "stretch_rate": stretch_rate, "shift_ms": 0, "translated_text": translated.get("translated_text", ""),
-    }
-    if segment["end_ms"] <= segment["start_ms"]:
-        segment["end_ms"] = target_end
-    return {"segment": segment, "fallback_mode": "cpu_baseline"}, [str(output_path)]
-
-
 def _silero_vad(request_id, path, model_id):
     if force_cpu():
         return None
@@ -434,8 +408,6 @@ def dispatch(request_id, operation, data, parameters):
         return asr_diarize(request_id, data, parameters)
     if operation == "synthesize_tts":
         return synthesize_tts(request_id, data, parameters)
-    if operation == "time_stretch_align":
-        return time_stretch_align(request_id, data)
     if operation == "dubbing.vad":
         return vad(request_id, data, parameters)
     raise InvalidRequest(f"unsupported operation: {operation}")

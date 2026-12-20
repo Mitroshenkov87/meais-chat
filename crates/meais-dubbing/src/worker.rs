@@ -11,10 +11,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    audio::read_wav,
     config::{LanguageCode, TimeFitConfig},
+    ffmpeg::ensure_ffmpeg,
     segments::{
         AlignedSegment, DiarizedTranscript, ReferenceClip, SynthesizedSegment, TranslatedSegment,
     },
+    timefit::{run_time_stretch, time_stretch_command},
     DubbingError, Result,
 };
 
@@ -78,12 +81,22 @@ pub struct TimeStretchAlignResponse {
 pub struct DubbingWorkerBridge {
     spec: WorkerSpec,
     gpu_lock: GpuLock,
+    ffmpeg: Option<PathBuf>,
 }
 
 impl DubbingWorkerBridge {
     pub fn new(mut spec: WorkerSpec, gpu_lock: GpuLock) -> Self {
         spec.requires_gpu = true;
-        Self { spec, gpu_lock }
+        Self {
+            spec,
+            gpu_lock,
+            ffmpeg: None,
+        }
+    }
+
+    pub fn with_ffmpeg(mut self, ffmpeg: impl Into<PathBuf>) -> Self {
+        self.ffmpeg = Some(ffmpeg.into());
+        self
     }
 
     pub fn spec(&self) -> &WorkerSpec {
@@ -198,20 +211,73 @@ impl DubbingWorkerBridge {
                 "translated and synthesized segment identifiers must match",
             ));
         }
-        let response: TimeStretchAlignResponse = self
-            .execute(
-                "time_stretch_align",
-                &request.model_id,
-                &request,
-                cancellation,
-            )
-            .await?;
+        if cancellation.is_cancelled() {
+            return Err(DubbingError::Cancelled);
+        }
+        let source_segment_id = request.translated.source_segment_id;
+        let speaker = request.translated.speaker.clone();
+        let time_fit = request.time_fit;
+        let (request, stretch_rate) = tokio::task::spawn_blocking(move || {
+            let input = read_wav(&request.synthesized.audio_path)?;
+            let input_duration_sec = input.duration_sec();
+            if input_duration_sec <= 0.0 {
+                return Err(DubbingError::invalid_input(
+                    "time alignment",
+                    "synthesized audio must have positive duration",
+                ));
+            }
+            let target_duration_sec = request.translated.duration_ms() as f64 / 1_000.0;
+            let stretch_rate = (input_duration_sec / target_duration_sec).clamp(
+                f64::from(request.time_fit.min_rate),
+                f64::from(request.time_fit.max_rate),
+            );
+            Ok::<_, DubbingError>((request, stretch_rate))
+        })
+        .await??;
+        let ffmpeg = match &self.ffmpeg {
+            Some(ffmpeg) => ffmpeg.clone(),
+            None => ensure_ffmpeg(cancellation.clone()).await?,
+        };
+        let command = time_stretch_command(
+            ffmpeg,
+            &request.synthesized.audio_path,
+            &request.output_path,
+            stretch_rate,
+        )?;
+        run_time_stretch(command, cancellation.clone()).await?;
+        let output_path = request.output_path.clone();
+        let output = tokio::task::spawn_blocking(move || read_wav(output_path)).await??;
+        let duration_ms = (output.duration_sec() * 1_000.0).round().max(1.0) as u64;
+        let end_ms = request
+            .translated
+            .start_ms
+            .checked_add(duration_ms)
+            .ok_or_else(|| {
+                DubbingError::invalid_input("time alignment", "aligned segment end overflows")
+            })?;
+        let response = TimeStretchAlignResponse {
+            segment: AlignedSegment {
+                source_segment_id: request.translated.source_segment_id,
+                speaker: request.translated.speaker,
+                target_start_ms: request.translated.start_ms,
+                target_end_ms: request.translated.end_ms,
+                start_ms: request.translated.start_ms,
+                end_ms,
+                audio_path: request.output_path,
+                stretch_rate: stretch_rate as f32,
+                shift_ms: 0,
+                translated_text: request.translated.translated_text,
+            },
+        };
+        if cancellation.is_cancelled() {
+            return Err(DubbingError::Cancelled);
+        }
         response.segment.validate()?;
-        if response.segment.source_segment_id != request.translated.source_segment_id
-            || response.segment.speaker != request.translated.speaker
-            || response.segment.stretch_rate < request.time_fit.min_rate
-            || response.segment.stretch_rate > request.time_fit.max_rate
-            || response.segment.shift_ms.unsigned_abs() > request.time_fit.max_shift_ms
+        if response.segment.source_segment_id != source_segment_id
+            || response.segment.speaker != speaker
+            || response.segment.stretch_rate < time_fit.min_rate
+            || response.segment.stretch_rate > time_fit.max_rate
+            || response.segment.shift_ms.unsigned_abs() > time_fit.max_shift_ms
         {
             return Err(DubbingError::Worker(
                 "time alignment returned a segment outside the requested identity or timing bounds"
@@ -356,6 +422,8 @@ fn validate_path(kind: &str, path: &PathBuf) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use meais_chat_engine::CancellationToken;
     use meais_core::{
         gpu_lock::GpuLock,
@@ -365,12 +433,13 @@ mod tests {
 
     use super::{
         DubbingWorkerBridge, StemSeparateRequest, SynthesizeTtsRequest, TimeStretchAlignRequest,
+        TimeStretchAlignResponse,
     };
     use crate::{
+        audio::{read_wav, write_wav, WavAudio},
         config::{LanguageCode, TimeFitConfig},
-        segments::{
-            ReferenceClip, SpeakerId, SynthesizedSegment, TranslatedSegment,
-        },
+        ffmpeg::discover_ffmpeg,
+        segments::{ReferenceClip, SpeakerId, SynthesizedSegment, TranslatedSegment},
         DubbingError,
     };
 
@@ -442,6 +511,163 @@ mod tests {
         };
         let value = serde_json::to_value(alignment).expect("alignment JSON");
         assert_eq!(value["time_fit"]["min_rate"], 0.75);
+    }
+
+    async fn align_tone(
+        target_duration_ms: u64,
+        time_fit: TimeFitConfig,
+        ffmpeg: PathBuf,
+    ) -> (tempfile::TempDir, TimeStretchAlignResponse, WavAudio) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let input = directory.path().join("synthesized.wav");
+        let output = directory.path().join("aligned.wav");
+        let samples = (0..8_000)
+            .map(|index| 0.5 * (std::f32::consts::TAU * 440.0 * index as f32 / 8_000.0).sin())
+            .collect();
+        write_wav(&input, &WavAudio::new(samples, 8_000, 1).expect("tone")).expect("write tone");
+        let id = Uuid::from_u128(42);
+        let speaker = SpeakerId::new("speaker-a").expect("speaker");
+        let bridge = DubbingWorkerBridge::new(
+            WorkerSpec::new("worker-that-must-not-start"),
+            GpuLock::new(directory.path().join("gpu.lock")),
+        )
+        .with_ffmpeg(ffmpeg);
+        let response = bridge
+            .time_stretch_align(
+                TimeStretchAlignRequest {
+                    model_id: "meais-xtts-v2".into(),
+                    translated: TranslatedSegment {
+                        source_segment_id: id,
+                        speaker: speaker.clone(),
+                        start_ms: 2_000,
+                        end_ms: 2_000 + target_duration_ms,
+                        source_text: "Source tone".into(),
+                        translated_text: "Aligned tone".into(),
+                        character_budget: 20,
+                        syllable_budget: 4,
+                        used_fallback: false,
+                    },
+                    synthesized: SynthesizedSegment {
+                        source_segment_id: id,
+                        speaker,
+                        audio_path: input,
+                        natural_duration_ms: 9_000,
+                        sample_rate: 8_000,
+                        channels: 1,
+                    },
+                    output_path: output,
+                    time_fit,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("alignment");
+        assert!(!directory.path().join("gpu.lock").exists());
+        let audio = read_wav(directory.path().join("aligned.wav")).expect("aligned WAV");
+        (directory, response, audio)
+    }
+
+    fn dominant_frequency_hz(audio: &WavAudio) -> f64 {
+        let start = audio.frame_count() / 10;
+        let end = audio.frame_count() * 9 / 10;
+        let samples = &audio.samples[start..end];
+        (300..=600)
+            .map(|frequency| {
+                let step =
+                    std::f64::consts::TAU * f64::from(frequency) / f64::from(audio.sample_rate);
+                let (real, imaginary) = samples.iter().enumerate().fold(
+                    (0.0_f64, 0.0_f64),
+                    |(real, imaginary), (index, sample)| {
+                        let angle = step * index as f64;
+                        (
+                            real + f64::from(*sample) * angle.cos(),
+                            imaginary + f64::from(*sample) * angle.sin(),
+                        )
+                    },
+                );
+                (frequency, real * real + imaginary * imaginary)
+            })
+            .max_by(|left, right| left.1.total_cmp(&right.1))
+            .expect("frequency range")
+            .0 as f64
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_alignment_preserves_tone_pitch() {
+        let Some(ffmpeg) = discover_ffmpeg(Path::new("")) else {
+            return;
+        };
+        let time_fit = TimeFitConfig {
+            min_rate: 0.75,
+            max_rate: 1.25,
+            max_shift_ms: 500,
+            silence_padding_ms: 80,
+        };
+        let (_directory, _response, audio) = align_tone(800, time_fit, ffmpeg).await;
+        let frequency = dominant_frequency_hz(&audio);
+        assert!(
+            (frequency - 440.0).abs() <= 2.0,
+            "expected 440 Hz after stretching, got {frequency} Hz"
+        );
+    }
+
+    #[tokio::test]
+    async fn alignment_fits_shorter_and_longer_windows_without_worker_or_gpu() {
+        let Some(ffmpeg) = discover_ffmpeg(Path::new("")) else {
+            return;
+        };
+        let time_fit = TimeFitConfig {
+            min_rate: 0.75,
+            max_rate: 1.25,
+            max_shift_ms: 500,
+            silence_padding_ms: 80,
+        };
+        for (target_duration_ms, expected_rate) in [(800, 1.25), (1_300, 10.0 / 13.0)] {
+            let (directory, response, audio) =
+                align_tone(target_duration_ms, time_fit, ffmpeg.clone()).await;
+            let segment = response.segment;
+            assert!((segment.stretch_rate - expected_rate).abs() < 1e-6);
+            let actual_duration_ms = (audio.duration_sec() * 1_000.0).round() as u64;
+            assert!((actual_duration_ms as f64 - target_duration_ms as f64).abs() <= 50.0);
+            assert_eq!(segment.end_ms - segment.start_ms, actual_duration_ms);
+            assert_eq!(segment.source_segment_id, Uuid::from_u128(42));
+            assert_eq!(segment.speaker.as_str(), "speaker-a");
+            assert_eq!(segment.target_start_ms, 2_000);
+            assert_eq!(segment.target_end_ms, 2_000 + target_duration_ms);
+            assert_eq!(segment.start_ms, 2_000);
+            assert_eq!(segment.shift_ms, 0);
+            assert_eq!(segment.audio_path, directory.path().join("aligned.wav"));
+            assert_eq!(segment.translated_text, "Aligned tone");
+            assert!(audio.samples.iter().any(|sample| sample.abs() > 0.1));
+        }
+    }
+
+    #[tokio::test]
+    async fn alignment_clamps_rate_to_both_time_fit_limits() {
+        let Some(ffmpeg) = discover_ffmpeg(Path::new("")) else {
+            return;
+        };
+        let time_fit = TimeFitConfig {
+            min_rate: 0.75,
+            max_rate: 1.25,
+            max_shift_ms: 500,
+            silence_padding_ms: 80,
+        };
+        for (target_duration_ms, expected_rate, expected_duration_ms) in
+            [(100, 1.25, 800), (10_000, 0.75, 1_333)]
+        {
+            let (_directory, response, audio) =
+                align_tone(target_duration_ms, time_fit, ffmpeg.clone()).await;
+            assert_eq!(response.segment.stretch_rate, expected_rate);
+            assert!(
+                (audio.duration_sec() * 1_000.0 - f64::from(expected_duration_ms)).abs() <= 50.0
+            );
+            assert_eq!(
+                response.segment.end_ms - response.segment.start_ms,
+                (audio.duration_sec() * 1_000.0).round() as u64
+            );
+            assert!(response.segment.end_ms > response.segment.start_ms);
+        }
     }
 
     #[tokio::test]

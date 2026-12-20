@@ -2,6 +2,7 @@ pub mod actor_voice;
 pub mod audio;
 pub mod config;
 pub mod error;
+pub mod ffmpeg;
 pub mod media;
 pub mod pipeline;
 pub mod profanity;

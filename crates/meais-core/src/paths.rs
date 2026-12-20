@@ -51,6 +51,10 @@ impl MeaisPaths {
         self.home.join("cache")
     }
 
+    pub fn tools(&self) -> PathBuf {
+        self.home.join("tools")
+    }
+
     pub fn state(&self) -> PathBuf {
         self.home.join("state")
     }
@@ -68,6 +72,7 @@ impl MeaisPaths {
             self.home.clone(),
             self.runtime(),
             self.cache(),
+            self.tools(),
             self.state(),
             self.models_dir.clone(),
         ] {
