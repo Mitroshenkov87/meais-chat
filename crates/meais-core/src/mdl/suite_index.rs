@@ -143,6 +143,22 @@ pub enum ModelFit {
     TooLarge,
 }
 
+pub fn model_fit(
+    available_vram_gib: f64,
+    min_vram_gib: Option<f64>,
+    recommended_vram_gib: Option<f64>,
+    size_bytes: u64,
+) -> ModelFit {
+    let size_gib = size_bytes as f64 / 1024.0_f64.powi(3);
+    let minimum = min_vram_gib
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(size_gib);
+    let recommended = recommended_vram_gib
+        .filter(|value| value.is_finite() && *value >= minimum)
+        .unwrap_or(minimum * 1.25);
+    ModelFit::from_vram(minimum, recommended, available_vram_gib)
+}
+
 impl ModelFit {
     pub fn from_vram(min_vram_gib: f64, recommended_vram_gib: f64, vram_gib: f64) -> Self {
         if vram_gib >= recommended_vram_gib {
@@ -294,12 +310,43 @@ impl SuiteModelDescriptor {
         Ok(())
     }
 
+    pub fn size_bytes(&self) -> u64 {
+        self.files
+            .iter()
+            .fold(0_u64, |total, file| total.saturating_add(file.size))
+    }
+
     pub fn fit(&self, vram_gib: f64) -> ModelFit {
         ModelFit::from_vram(
             self.tier.min_vram_gib,
             self.tier.recommended_vram_gib,
             vram_gib,
         )
+    }
+}
+
+impl crate::mdl::ModelDescriptor {
+    pub fn size_bytes(&self) -> u64 {
+        self.files
+            .iter()
+            .fold(0_u64, |total, file| total.saturating_add(file.size_bytes))
+    }
+
+    pub fn fit(&self, vram_gib: f64) -> ModelFit {
+        let metadata_gib = |key: &str| self.metadata.get(key).and_then(serde_json::Value::as_f64);
+        let metadata_mb = |key: &str| {
+            self.metadata
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .map(|value| value / 1024.0)
+        };
+        let minimum = metadata_gib("min_vram_gib")
+            .or_else(|| metadata_gib("min_free_vram_gib"))
+            .or_else(|| metadata_mb("min_vram_mb"))
+            .or_else(|| metadata_mb("min_free_vram_mb"));
+        let recommended =
+            metadata_gib("recommended_vram_gib").or_else(|| metadata_mb("recommended_vram_mb"));
+        model_fit(vram_gib, minimum, recommended, self.size_bytes())
     }
 }
 
@@ -369,8 +416,9 @@ fn public_key_from_pem(pem: &str) -> Result<VerifyingKey> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ModelFit, SuiteCatalog, SuiteMirror, SuiteMirrorKind, SuiteModelDescriptor, SuiteModelFile,
-        SuiteTier, BUNDLED_DESCRIPTORS, BUNDLED_INDEX, BUNDLED_PUBLIC_KEY, BUNDLED_SIGNATURE,
+        model_fit, ModelFit, SuiteCatalog, SuiteMirror, SuiteMirrorKind, SuiteModelDescriptor,
+        SuiteModelFile, SuiteTier, BUNDLED_DESCRIPTORS, BUNDLED_INDEX, BUNDLED_PUBLIC_KEY,
+        BUNDLED_SIGNATURE,
     };
 
     #[test]
@@ -469,5 +517,53 @@ mod tests {
         assert_eq!(ModelFit::from_vram(8.0, 16.0, 16.0), ModelFit::Fits);
         assert_eq!(ModelFit::from_vram(8.0, 16.0, 8.0), ModelFit::Tight);
         assert_eq!(ModelFit::from_vram(8.0, 16.0, 7.5), ModelFit::TooLarge);
+    }
+
+    #[test]
+    fn model_fit_uses_requirements_before_size_and_allows_tight_size_estimates() {
+        let gib = 1024_u64.pow(3);
+        assert_eq!(model_fit(12.0, Some(8.0), Some(11.5), gib), ModelFit::Fits);
+        assert_eq!(model_fit(9.0, Some(8.0), Some(11.5), gib), ModelFit::Tight);
+        assert_eq!(
+            model_fit(7.0, Some(8.0), Some(11.5), gib),
+            ModelFit::TooLarge
+        );
+        assert_eq!(model_fit(10.0, None, None, 8 * gib), ModelFit::Fits);
+        assert_eq!(model_fit(9.0, None, None, 8 * gib), ModelFit::Tight);
+        assert_eq!(model_fit(7.0, None, None, 8 * gib), ModelFit::TooLarge);
+    }
+
+    #[test]
+    fn model_fit_ignores_invalid_requirements_and_saturates_sizes() {
+        assert_eq!(
+            model_fit(2.2, Some(f64::NAN), Some(-1.0), 2 * 1024_u64.pow(3)),
+            ModelFit::Tight
+        );
+        let descriptor = SuiteModelDescriptor {
+            schema: "meais-model/1".into(),
+            id: "large".into(),
+            display_name: "Large".into(),
+            task: "test".into(),
+            license: "MIT".into(),
+            files: vec![
+                SuiteModelFile {
+                    path: "a".into(),
+                    size: u64::MAX,
+                    sha256: "0".repeat(64),
+                },
+                SuiteModelFile {
+                    path: "b".into(),
+                    size: 1,
+                    sha256: "0".repeat(64),
+                },
+            ],
+            mirrors: Vec::new(),
+            tier: SuiteTier {
+                min_vram_gib: 0.0,
+                recommended_vram_gib: 0.0,
+                gpu_min_cc: 0.0,
+            },
+        };
+        assert_eq!(descriptor.size_bytes(), u64::MAX);
     }
 }

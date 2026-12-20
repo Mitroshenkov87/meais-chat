@@ -2,20 +2,24 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::{Align, Key, Layout, Modifiers, RichText, Vec2};
+use egui::{Align, Key, Layout, RichText, Vec2};
 use meais_chat_engine::{LlamaSidecar, LocalChatClient, SidecarStatus, DEFAULT_MODEL_ID};
 use meais_core::mdl::{verify_file_sha256, ModelStore};
 use meais_core::MeaisPaths;
 use tokio::runtime::Runtime;
 
-use crate::icons::{icon_button, paint_icon, OrbIcon};
+use crate::control::{ControlServer, PendingControl};
+use crate::icons::{icon_button, icon_button_with_shortcut, paint_icon, OrbIcon};
+use crate::job_runtime::JobRuntime;
+use crate::shortcuts::{shortcut_tooltip, ShortcutId, SHORTCUTS};
 use crate::state::{AppState, ChatControl, ChatSendRequest, Overlay, StudioTab};
 use crate::theme::{
-    apply_theme, nested_panel_frame, pill, show_card, CANVAS, ELEVATED,
-    ERROR, PANEL, RIGHT_PANEL_COLLAPSED_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH,
+    apply_theme, nested_panel_frame, paint_focus_ring, pill, show_card, TypeRole, CANVAS, ELEVATED,
+    PANEL, RIGHT_PANEL_COLLAPSED_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH,
     RIGHT_PANEL_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_ROW_HEIGHT, SIDEBAR_WIDTH, SPACE_1,
-    SPACE_2, SPACE_3, SPACE_4, SPACE_6, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
+    SPACE_2, SPACE_3, SPACE_4, SPACE_6, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui::motion::{Fade, Motion, OverlayFade, TAB_CHANGE};
 use crate::views;
 
 pub struct MeaisApp {
@@ -23,12 +27,23 @@ pub struct MeaisApp {
     runtime: Runtime,
     sidecar: Option<LlamaSidecar>,
     active_chat: Option<ActiveChat>,
+    job_runtime: JobRuntime,
     last_status_refresh: Instant,
+    last_active_tab: StudioTab,
+    tab_fade: Fade,
+    overlay_fade: OverlayFade<Overlay>,
+    control_receiver: Receiver<PendingControl>,
+    _control_server: ControlServer,
 }
 
 struct ActiveChat {
     request: ChatSendRequest,
-    receiver: Receiver<Result<String, String>>,
+    receiver: Receiver<ChatEvent>,
+}
+
+enum ChatEvent {
+    Delta(String),
+    Finished(Result<String, String>),
 }
 
 impl MeaisApp {
@@ -41,53 +56,87 @@ impl MeaisApp {
             .enable_all()
             .thread_name("meais-app")
             .build()?;
+        let (control_server, control_receiver) =
+            ControlServer::start(paths.clone(), creation.egui_ctx.clone())?;
         let state = AppState::new(paths);
+        let now = Instant::now();
+        let last_active_tab = state.active_tab;
         Ok(Self {
             state,
             runtime,
             sidecar: None,
             active_chat: None,
-            last_status_refresh: Instant::now(),
+            job_runtime: JobRuntime::default(),
+            last_status_refresh: now,
+            last_active_tab,
+            tab_fade: Fade::finished(now, TAB_CHANGE),
+            overlay_fade: OverlayFade::new(now),
+            control_receiver,
+            _control_server: control_server,
         })
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        for tab in StudioTab::ALL {
-            let key = match tab.shortcut_index() {
-                1 => Key::Num1,
-                2 => Key::Num2,
-                3 => Key::Num3,
-                4 => Key::Num4,
-                5 => Key::Num5,
-                6 => Key::Num6,
-                _ => unreachable!("studio shortcuts are numbered 1 through 6"),
+        for shortcut in SHORTCUTS {
+            if matches!(shortcut.id, ShortcutId::SendChat | ShortcutId::CloseOverlay) {
+                continue;
+            }
+            let Some(key) = shortcut.key else {
+                continue;
             };
-            if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key)) {
-                self.state.active_tab = tab;
-                self.state.overlay = None;
+            if !ctx.input_mut(|input| input.consume_key(shortcut.modifiers, key)) {
+                continue;
+            }
+            match shortcut.id {
+                ShortcutId::StudioChat
+                | ShortcutId::StudioBooks
+                | ShortcutId::StudioCanvas
+                | ShortcutId::StudioForge
+                | ShortcutId::StudioDubbing
+                | ShortcutId::StudioViewer => {
+                    let index = SHORTCUTS
+                        .iter()
+                        .take_while(|entry| entry.id != shortcut.id)
+                        .count();
+                    self.state.select_tab(StudioTab::ALL[index]);
+                }
+                ShortcutId::Models => self.state.toggle_overlay(Overlay::Models),
+                ShortcutId::Settings => self.state.toggle_overlay(Overlay::Settings),
+                ShortcutId::CommandPalette => self.state.open_command_palette(),
+                ShortcutId::Shortcuts => self.state.show_shortcuts(),
+                ShortcutId::ToggleSidebar => self.state.toggle_sidebar(),
+                ShortcutId::ToggleSetupGuide => {
+                    let collapsed = self.state.right_panel.collapsed;
+                    self.state.set_right_panel_collapsed(!collapsed);
+                }
+                ShortcutId::SendChat | ShortcutId::CloseOverlay => {}
             }
         }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::M)) {
-            self.state.overlay = match self.state.overlay {
-                Some(Overlay::Models) => None,
-                _ => Some(Overlay::Models),
-            };
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Text(text) if text == "?"))
+            })
+        {
+            self.state.show_shortcuts();
         }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Comma)) {
-            self.state.overlay = match self.state.overlay {
-                Some(Overlay::Settings) => None,
-                _ => Some(Overlay::Settings),
-            };
-        }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.state.overlay = None;
+        if ctx.input(|input| input.key_pressed(Key::Escape)) && self.state.overlay.is_some() {
+            self.state.close_overlay();
         }
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let collapsed = self.state.sidebar_collapsed;
-        let width = if collapsed { SIDEBAR_COLLAPSED_WIDTH } else { SIDEBAR_WIDTH };
+        let motion = Motion::new(self.state.reduce_motion());
+        let openness = motion.openness(
+            &ctx,
+            egui::Id::unique(egui::IdSalt::new("sidebar-collapse")),
+            !collapsed,
+        );
+        let width = motion.width(SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, openness);
         egui::Panel::left("graphite-navigation")
             .resizable(false)
             .exact_size(width)
@@ -95,21 +144,44 @@ impl MeaisApp {
             .show(ui, |ui| {
                 if collapsed {
                     ui.vertical_centered(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
                         paint_icon(ui.painter(), rect, OrbIcon::AppLogo, true);
                         ui.add_space(SPACE_2);
-                        if icon_button(ui, OrbIcon::Expand, "Expand sidebar", false).clicked() {
-                            self.state.sidebar_collapsed = false;
+                        if icon_button_with_shortcut(
+                            ui,
+                            OrbIcon::Expand,
+                            "Expand sidebar",
+                            false,
+                            ShortcutId::ToggleSidebar,
+                        )
+                        .clicked()
+                        {
+                            self.state.toggle_sidebar();
                         }
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
                         paint_icon(ui.painter(), rect, OrbIcon::AppLogo, true);
-                        ui.label(RichText::new("MEAIS Chat").size(19.0).strong().color(TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new("MEAIS Chat")
+                                .size(19.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(ui, OrbIcon::Collapse, "Collapse sidebar", false).clicked() {
-                                self.state.sidebar_collapsed = true;
+                            if icon_button_with_shortcut(
+                                ui,
+                                OrbIcon::Collapse,
+                                "Collapse sidebar",
+                                false,
+                                ShortcutId::ToggleSidebar,
+                            )
+                            .clicked()
+                            {
+                                self.state.toggle_sidebar();
                             }
                         });
                     });
@@ -117,44 +189,80 @@ impl MeaisApp {
                 ui.add_space(SPACE_6);
                 for tab in StudioTab::ALL {
                     let active = self.state.active_tab == tab && self.state.overlay.is_none();
-                    let tooltip = format!("{} · Ctrl+{}", tab.title(), tab.shortcut_index());
-                    if navigation_item(ui, tab_icon(tab), tab.title(), &tooltip, active, collapsed) {
-                        self.state.active_tab = tab;
-                        self.state.overlay = None;
+                    if navigation_item(
+                        ui,
+                        tab_icon(tab),
+                        tab.title(),
+                        tab.title(),
+                        Some(crate::shortcuts::studio_shortcut(tab)),
+                        active,
+                        collapsed,
+                    ) {
+                        self.state.select_tab(tab);
                     }
                     ui.add_space(SPACE_2);
                 }
                 let footer_height = if collapsed { 128.0 } else { 176.0 };
-                let footer_space = ctx.content_rect().bottom() - SPACE_3 - ui.cursor().top() - footer_height;
+                let footer_space =
+                    ctx.content_rect().bottom() - SPACE_3 - ui.cursor().top() - footer_height;
                 ui.add_space(footer_space.max(0.0));
-                if navigation_item(ui, OrbIcon::Models, "Model Manager", "Model Manager · Ctrl+M", self.state.overlay == Some(Overlay::Models), collapsed) {
-                    self.state.overlay = match self.state.overlay {
-                        Some(Overlay::Models) => None,
-                        _ => Some(Overlay::Models),
-                    };
+                if navigation_item(
+                    ui,
+                    OrbIcon::Models,
+                    "Model Manager",
+                    "Model Manager",
+                    Some(ShortcutId::Models),
+                    self.state.overlay == Some(Overlay::Models),
+                    collapsed,
+                ) {
+                    self.state.toggle_overlay(Overlay::Models);
                 }
                 ui.add_space(SPACE_2);
-                if navigation_item(ui, OrbIcon::Settings, "Theme", "Theme & Settings · Ctrl+,", self.state.overlay == Some(Overlay::Settings), collapsed) {
-                    self.state.overlay = match self.state.overlay {
-                        Some(Overlay::Settings) => None,
-                        _ => Some(Overlay::Settings),
-                    };
+                if navigation_item(
+                    ui,
+                    OrbIcon::Settings,
+                    "Theme",
+                    "Theme & Settings",
+                    Some(ShortcutId::Settings),
+                    self.state.overlay == Some(Overlay::Settings),
+                    collapsed,
+                ) {
+                    self.state.toggle_overlay(Overlay::Settings);
                 }
                 ui.add_space(SPACE_2);
-                let gpu_tooltip = format!("{}\n{}", self.state.gpu_lock.label(), self.state.hardware.summary());
+                let gpu_tooltip = format!(
+                    "{}\n{}",
+                    self.state.gpu_lock.label(),
+                    self.state.hardware.summary()
+                );
                 if collapsed {
                     ui.vertical_centered(|ui| {
-                        icon_button(ui, OrbIcon::GpuLock, &gpu_tooltip, self.state.gpu_lock.state.is_some());
+                        icon_button(
+                            ui,
+                            OrbIcon::GpuLock,
+                            &gpu_tooltip,
+                            self.state.gpu_lock.state.is_some(),
+                        );
                     });
                 } else {
                     show_card(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
-                            paint_icon(ui.painter(), rect, OrbIcon::GpuLock, self.state.gpu_lock.state.is_some());
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+                            paint_icon(
+                                ui.painter(),
+                                rect,
+                                OrbIcon::GpuLock,
+                                self.state.gpu_lock.state.is_some(),
+                            );
                             response.on_hover_text(&gpu_tooltip);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(self.state.gpu_lock.label()).size(11.0));
-                                ui.label(RichText::new(self.state.hardware.summary()).small().color(TEXT_SECONDARY));
+                                ui.label(
+                                    RichText::new(self.state.hardware.summary())
+                                        .small()
+                                        .color(TEXT_SECONDARY),
+                                );
                             });
                         });
                     });
@@ -164,33 +272,52 @@ impl MeaisApp {
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if self.state.right_panel.collapsed {
-            egui::Panel::right("graphite-setup-guide")
-                .resizable(false)
-                .exact_size(RIGHT_PANEL_COLLAPSED_WIDTH)
-                .frame(egui::Frame::new().fill(PANEL).inner_margin(SPACE_2))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        if icon_button(ui, OrbIcon::Expand, "Open setup guide", false).clicked() {
-                            self.state.right_panel.collapsed = false;
-                        }
-                        ui.add_space(SPACE_2);
-                        if icon_button(ui, OrbIcon::Models, "Open model sources", true).clicked() {
-                            self.state.right_panel.collapsed = false;
-                        }
-                    });
-                });
-            return;
-        }
+        let collapsed = self.state.right_panel.collapsed;
+        let motion = Motion::new(self.state.reduce_motion());
+        let openness = motion.openness(
+            &ctx,
+            egui::Id::unique(egui::IdSalt::new("right-panel-collapse")),
+            !collapsed,
+        );
+        let width = motion.width(RIGHT_PANEL_COLLAPSED_WIDTH, RIGHT_PANEL_WIDTH, openness);
         let max_width = RIGHT_PANEL_MAX_WIDTH
             .min((ctx.content_rect().width() - 360.0).max(RIGHT_PANEL_MIN_WIDTH));
-        egui::Panel::right("graphite-setup-guide")
-            .resizable(true)
-            .default_size(RIGHT_PANEL_WIDTH)
-            .min_size(RIGHT_PANEL_MIN_WIDTH)
-            .max_size(max_width)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(SPACE_3))
-            .show(ui, |ui| {
+        let fully_open = !collapsed && openness >= 1.0;
+        let panel = egui::Panel::right("graphite-setup-guide")
+            .resizable(fully_open)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(if openness < 0.5 { SPACE_2 } else { SPACE_3 }),
+            );
+        let panel = if fully_open {
+            panel
+                .default_size(RIGHT_PANEL_WIDTH)
+                .min_size(RIGHT_PANEL_MIN_WIDTH)
+                .max_size(max_width)
+        } else {
+            panel.exact_size(width)
+        };
+        panel.show(ui, |ui| {
+            if openness < 0.5 {
+                ui.vertical_centered(|ui| {
+                    if icon_button_with_shortcut(
+                        ui,
+                        OrbIcon::Expand,
+                        "Open setup guide",
+                        false,
+                        ShortcutId::ToggleSetupGuide,
+                    )
+                    .clicked()
+                    {
+                        self.state.set_right_panel_collapsed(false);
+                    }
+                    ui.add_space(SPACE_2);
+                    if icon_button(ui, OrbIcon::Models, "Open model sources", true).clicked() {
+                        self.state.set_right_panel_collapsed(false);
+                    }
+                });
+            } else {
                 views::right_panel::show(
                     ui,
                     &mut self.state.right_panel,
@@ -200,9 +327,12 @@ impl MeaisApp {
                     &self.state.images,
                     &self.state.voices,
                     &self.state.models.installed,
+                    &mut self.state.jobs,
+                    self.state.settings.reduce_motion,
                     &self.runtime,
                 );
-            });
+            }
+        });
         if self.state.right_panel.hf_needs_repaint() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -211,15 +341,20 @@ impl MeaisApp {
     fn context_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("graphite-context")
             .exact_size(56.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_2 as i8)))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_2 as i8)),
+            )
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    let (title_rect, _) = ui.allocate_exact_size(Vec2::new(320.0, 40.0), egui::Sense::hover());
+                    let (title_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(320.0, 40.0), egui::Sense::hover());
                     ui.painter().text(
                         title_rect.left_top(),
                         egui::Align2::LEFT_TOP,
                         self.state.active_tab.title(),
-                        egui::FontId::proportional(16.0),
+                        egui::FontId::proportional(TypeRole::PageTitle.size()),
                         TEXT_PRIMARY,
                     );
                     ui.painter().text(
@@ -230,92 +365,162 @@ impl MeaisApp {
                         TEXT_SECONDARY,
                     );
                     ui.separator();
-                    ui.label(RichText::new("Quick command  Ctrl+1…6").color(TEXT_SECONDARY));
+                    let command =
+                        crate::icons::icon_text_button(ui, OrbIcon::Search, "Quick command");
+                    if shortcut_tooltip(
+                        command,
+                        "Search studios, settings, and actions",
+                        ShortcutId::CommandPalette,
+                    )
+                    .clicked()
+                    {
+                        self.state.open_command_palette();
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let open = !self.state.right_panel.collapsed;
-                        if icon_button(
+                        if icon_button_with_shortcut(
                             ui,
                             OrbIcon::PanelRight,
-                            if open { "Collapse setup guide" } else { "Open setup guide" },
+                            if open {
+                                "Collapse setup guide"
+                            } else {
+                                "Open setup guide"
+                            },
                             open,
+                            ShortcutId::ToggleSetupGuide,
                         )
                         .clicked()
                         {
-                            self.state.right_panel.collapsed = open;
+                            self.state.set_right_panel_collapsed(open);
                         }
-                        pill(ui, format!("{} · {:?}", DEFAULT_MODEL_ID, self.state.chat.sidecar_status));
-                        pill(ui, format!("{} handoffs", self.state.cross_tab.dispatched.len()));
+                        pill(
+                            ui,
+                            format!(
+                                "{} · {:?}",
+                                DEFAULT_MODEL_ID, self.state.chat.sidecar_status
+                            ),
+                        );
+                        pill(
+                            ui,
+                            format!("{} handoffs", self.state.cross_tab.dispatched.len()),
+                        );
                     });
                 });
-                let now = Instant::now();
-                self.state.toasts.retain(|toast| now.duration_since(toast.created_at) < Duration::from_secs(7));
-                if let Some(toast) = self.state.toasts.last() {
-                    ui.label(RichText::new(&toast.text).small().color(if toast.is_error { ERROR } else { SUCCESS }));
-                }
             });
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        if self.last_active_tab != self.state.active_tab {
+            self.last_active_tab = self.state.active_tab;
+            self.tab_fade.restart(now);
+        }
+        let reduced = self.state.reduce_motion();
+        let opacity = self.tab_fade.alpha_at(now, reduced);
+        if self.tab_fade.is_animating(now, reduced) {
+            ui.ctx().request_repaint();
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(SPACE_4))
-            .show(ui, |ui| match self.state.active_tab {
-                StudioTab::Chat => {
-                    let commands = views::chat::show(ui, &mut self.state.chat, &self.state.chat_store);
-                    for command in commands {
-                        self.state.dispatch(command);
+            .show(ui, |ui| {
+                ui.set_opacity(opacity);
+                match self.state.active_tab {
+                    StudioTab::Chat => {
+                        let commands = views::chat::show(
+                            ui,
+                            &mut self.state.chat,
+                            &self.state.chat_store,
+                            reduced,
+                        );
+                        for command in commands {
+                            self.state.dispatch(command);
+                        }
                     }
-                }
-                StudioTab::Books => views::books::show(ui, &mut self.state.books),
-                StudioTab::CanvasStudio => {
-                    if let Some(command) = views::images::show_canvas(
+                    StudioTab::Books => views::books::show(ui, &mut self.state.books),
+                    StudioTab::CanvasStudio => {
+                        if let Some(command) = views::images::show_canvas(
+                            ui,
+                            &mut self.state.images,
+                            &mut self.state.jobs,
+                            &mut self.state.cross_tab,
+                            &mut self.state.thumbnails,
+                            self.state.right_panel.manual_settings,
+                            reduced,
+                        ) {
+                            self.state.dispatch(command);
+                        }
+                    }
+                    StudioTab::ModelForge => {
+                        let output = views::images::show_forge(
+                            ui,
+                            &mut self.state.images,
+                            &mut self.state.voices,
+                            &mut self.state.jobs,
+                            &self.state.paths,
+                            &mut self.state.thumbnails,
+                            self.state.right_panel.manual_settings,
+                            reduced,
+                        );
+                        if let Some(command) = output.command {
+                            self.state.dispatch(command);
+                        }
+                        if let Some(profile) = output.registered_voice {
+                            self.state.books.selected_voice = Some(profile.id);
+                            self.state.books.voices.push(profile);
+                        }
+                    }
+                    StudioTab::Dubbing => views::dubbing::show(
                         ui,
-                        &mut self.state.images,
-                        self.state.right_panel.manual_settings,
-                    ) {
-                        self.state.dispatch(command);
-                    }
-                }
-                StudioTab::ModelForge => {
-                    let output = views::images::show_forge(
+                        &mut self.state.dubbing,
+                        &mut self.state.jobs,
+                        reduced,
+                    ),
+                    StudioTab::Viewer => views::viewer::show(
                         ui,
-                        &mut self.state.images,
-                        &mut self.state.voices,
-                        &self.state.paths,
-                        self.state.right_panel.manual_settings,
-                    );
-                    if let Some(command) = output.command {
-                        self.state.dispatch(command);
-                    }
-                    if let Some(profile) = output.registered_voice {
-                        self.state.books.selected_voice = Some(profile.id);
-                        self.state.books.voices.push(profile);
-                    }
+                        &mut self.state.viewer,
+                        &mut self.state.cross_tab,
+                        &mut self.state.thumbnails,
+                    ),
                 }
-                StudioTab::Dubbing => views::dubbing::show(ui, &mut self.state.dubbing),
-                StudioTab::Viewer => views::viewer::show(
-                    ui,
-                    &mut self.state.viewer,
-                    &mut self.state.cross_tab,
-                ),
             });
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
-        let Some(overlay) = self.state.overlay else {
+        let now = Instant::now();
+        let reduced = self.state.reduce_motion();
+        let Some((overlay, opacity)) = self.overlay_fade.update(self.state.overlay, now, reduced)
+        else {
             return;
         };
+        if opacity < 1.0 {
+            ctx.request_repaint();
+        }
+        match overlay {
+            Overlay::CommandPalette => {
+                views::command_palette::show(ctx, &mut self.state, opacity);
+                return;
+            }
+            Overlay::Shortcuts => {
+                crate::shortcuts::show_overlay(ctx, &mut self.state, opacity);
+                return;
+            }
+            Overlay::Models | Overlay::Settings => {}
+        }
         let mut open = true;
         let title = match overlay {
             Overlay::Models => "Model Manager · MDL",
             Overlay::Settings => "Theme & Settings",
+            Overlay::CommandPalette | Overlay::Shortcuts => unreachable!(),
         };
         let screen = ctx.content_rect();
         let max_size = (screen.size() - Vec2::splat(64.0)).max(Vec2::new(320.0, 240.0));
         let default_size = (screen.size() * 0.8).min(max_size);
         let min_size = Vec2::new(700.0, 480.0).min(max_size);
-        egui::Window::new(title)
+        let mut frame = nested_panel_frame();
+        frame.fill = frame.fill.gamma_multiply(opacity);
+        egui::Window::new(RichText::new(title).color(TEXT_PRIMARY.gamma_multiply(opacity)))
             .open(&mut open)
-            .frame(nested_panel_frame())
+            .frame(frame)
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -324,14 +529,29 @@ impl MeaisApp {
             .min_size(min_size)
             .max_size(max_size)
             .scroll([false, true])
-            .show(ctx, |ui| match overlay {
-                Overlay::Models => {
-                    views::models::show(ui, &mut self.state.models, &self.state.paths)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                match overlay {
+                    Overlay::Models => views::models::show(
+                        ui,
+                        &mut self.state.models,
+                        &mut self.state.jobs,
+                        &self.state.paths,
+                        &self.state.hardware,
+                        self.state.settings.reduce_motion,
+                    ),
+                    Overlay::Settings => views::settings::show(ui, &mut self.state),
+                    Overlay::CommandPalette | Overlay::Shortcuts => unreachable!(),
                 }
-                Overlay::Settings => views::settings::show(ui, &mut self.state),
             });
         if !open {
-            self.state.overlay = None;
+            self.state.close_overlay();
+        }
+    }
+
+    fn process_control(&mut self, ctx: &egui::Context) {
+        while let Ok(pending) = self.control_receiver.try_recv() {
+            crate::control::handle_pending(self, pending, ctx);
         }
     }
 
@@ -355,7 +575,8 @@ impl MeaisApp {
                         Err(error) => {
                             self.state.chat.sidecar_status = SidecarStatus::Failed;
                             self.state.chat.sidecar_error = Some(error.to_string());
-                            self.state.error_toast(format!("Sidecar start failed: {error}"));
+                            self.state
+                                .error_toast(format!("Sidecar start failed: {error}"));
                         }
                     }
                 }
@@ -398,12 +619,16 @@ impl MeaisApp {
                             .map_err(|error| error.to_string())?;
                         let mut content = String::new();
                         while let Some(chunk) = stream.recv().await {
-                            content.push_str(&chunk.map_err(|error| error.to_string())?.delta);
+                            let delta = chunk.map_err(|error| error.to_string())?.delta;
+                            content.push_str(&delta);
+                            if sender.send(ChatEvent::Delta(delta)).is_err() {
+                                break;
+                            }
                         }
                         Ok(content)
                     }
                     .await;
-                    let _ = sender.send(result);
+                    let _ = sender.send(ChatEvent::Finished(result));
                 });
                 self.active_chat = Some(ActiveChat { request, receiver });
             } else {
@@ -411,23 +636,32 @@ impl MeaisApp {
             }
         }
 
-        let completed = match self.active_chat.as_ref() {
-            Some(active) => match active.receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("The chat worker disconnected unexpectedly".into()))
+        let mut completed = None;
+        let mut disconnected = false;
+        if let Some(active) = &mut self.active_chat {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(ChatEvent::Delta(delta)) => self.state.chat.append_stream_delta(&delta),
+                    Ok(ChatEvent::Finished(result)) => {
+                        completed = Some(result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-            },
-            None => None,
-        };
+            }
+        }
+        if disconnected && completed.is_none() {
+            completed = Some(Err("The chat worker disconnected unexpectedly".into()));
+        }
         if let Some(result) = completed {
             if let Some(active) = self.active_chat.take() {
-                self.state.chat.finish_response(
-                    &self.state.chat_store,
-                    &active.request,
-                    result,
-                );
+                self.state
+                    .chat
+                    .finish_response(&self.state.chat_store, &active.request, result);
             }
         }
     }
@@ -438,9 +672,13 @@ impl MeaisApp {
         };
         let store = ModelStore::new(self.state.paths.models());
         let result = (|| {
-            let descriptor = store.read_model(&model_id).map_err(|error| error.to_string())?;
+            let descriptor = store
+                .read_model(&model_id)
+                .map_err(|error| error.to_string())?;
             descriptor.validate().map_err(|error| error.to_string())?;
-            let root = store.resolve_model_path(&model_id).map_err(|error| error.to_string())?;
+            let root = store
+                .resolve_model_path(&model_id)
+                .map_err(|error| error.to_string())?;
             let required = descriptor.required_files().cloned().collect::<Vec<_>>();
             self.runtime.block_on(async move {
                 let mut verified = 0_usize;
@@ -455,7 +693,9 @@ impl MeaisApp {
                         return Err(format!("Checksum mismatch: {}", path.display()));
                     }
                 }
-                Ok(format!("Manifest valid · {verified} required checksums verified"))
+                Ok(format!(
+                    "Manifest valid · {verified} required checksums verified"
+                ))
             })
         })();
         self.state.models.verification.insert(
@@ -472,9 +712,11 @@ impl eframe::App for MeaisApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_shortcuts(&ctx);
+        self.process_control(&ctx);
         self.state.poll_cross_tab();
         self.process_chat();
         self.process_model_verification();
+        self.job_runtime.poll(&mut self.state, &self.runtime);
         self.state.apply_automatic_mode();
         if self.last_status_refresh.elapsed() >= Duration::from_secs(2) {
             self.state.gpu_lock = crate::state::GpuLockSnapshot::read(&self.state.paths);
@@ -485,11 +727,18 @@ impl eframe::App for MeaisApp {
         self.context_bar(ui);
         self.central(ui);
         self.overlays(&ctx);
-        ctx.request_repaint_after(if self.active_chat.is_some() {
-            Duration::from_millis(80)
-        } else {
-            Duration::from_millis(500)
-        });
+        self.state.toasts.show(&ctx, self.state.reduce_motion());
+        paint_focus_ring(&ctx);
+        ctx.request_repaint_after(
+            if self.active_chat.is_some()
+                || self.job_runtime.is_active()
+                || self.state.thumbnails.has_pending()
+            {
+                Duration::from_millis(80)
+            } else {
+                Duration::from_millis(500)
+            },
+        );
     }
 }
 
@@ -498,12 +747,19 @@ fn navigation_item(
     icon: OrbIcon,
     label: &str,
     tooltip: &str,
+    shortcut: Option<ShortcutId>,
     active: bool,
     collapsed: bool,
 ) -> bool {
     if collapsed {
         return ui
-            .vertical_centered(|ui| icon_button(ui, icon, tooltip, active).clicked())
+            .vertical_centered(|ui| {
+                if let Some(shortcut) = shortcut {
+                    icon_button_with_shortcut(ui, icon, tooltip, active, shortcut).clicked()
+                } else {
+                    icon_button(ui, icon, tooltip, active).clicked()
+                }
+            })
             .inner;
     }
     ui.allocate_ui_with_layout(
@@ -515,11 +771,19 @@ fn navigation_item(
                 .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS as u8))
                 .inner_margin(egui::Margin::symmetric(SPACE_1 as i8, 0))
                 .show(ui, |ui| {
-                    let mut clicked = icon_button(ui, icon, tooltip, active).clicked();
-                    clicked |= ui
-                        .selectable_label(active, RichText::new(label).size(14.0))
-                        .on_hover_text(tooltip)
-                        .clicked();
+                    let mut clicked = if let Some(shortcut) = shortcut {
+                        icon_button_with_shortcut(ui, icon, tooltip, active, shortcut).clicked()
+                    } else {
+                        icon_button(ui, icon, tooltip, active).clicked()
+                    };
+                    let label_response =
+                        ui.selectable_label(active, RichText::new(label).size(14.0));
+                    let label_response = if let Some(shortcut) = shortcut {
+                        shortcut_tooltip(label_response, tooltip, shortcut)
+                    } else {
+                        label_response.on_hover_text(tooltip)
+                    };
+                    clicked |= label_response.clicked();
                     clicked
                 })
                 .inner

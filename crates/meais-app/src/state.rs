@@ -11,17 +11,13 @@ use meais_books::audiobook::playback::{PlaybackState, PlaybackStatus};
 use meais_books::audiobook::russian::{normalize_explicit_stress, StressDictionary};
 use meais_books::audiobook::tts_worker::NarrationQueue;
 use meais_books::audiobook::voice_training::{
-    dry_run as dry_run_voice, scan_dataset as scan_voice_dataset, voice_id,
-    write_dry_run_manifest, TrainingClip, VoiceTrainingConfig, VoiceTrainingPlan,
+    dry_run as dry_run_voice, scan_dataset as scan_voice_dataset, voice_id, write_dry_run_manifest,
+    TrainingClip, VoiceTrainingConfig, VoiceTrainingPlan,
 };
 use meais_books::audiobook::voices::{VoiceProfile, VoiceRegistry};
-use meais_books::plotweaver::bible::{
-    CharacterSheet, PlotProject, TimelineEvent, WorldEntry,
-};
+use meais_books::plotweaver::bible::{CharacterSheet, PlotProject, TimelineEvent, WorldEntry};
 use meais_books::plotweaver::continuity::{ContinuityChecker, ContinuityReport};
-use meais_books::plotweaver::export::{
-    ManuscriptExporter, ManuscriptFormat, ManuscriptProvenance,
-};
+use meais_books::plotweaver::export::{ManuscriptExporter, ManuscriptFormat, ManuscriptProvenance};
 use meais_books::plotweaver::workflow::{ChapterDraft, OutlineNode};
 use meais_chat_engine::{
     CancellationToken, ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter, CrossTabCommand,
@@ -40,9 +36,7 @@ use meais_core::mdl::{
 };
 use meais_core::MeaisPaths;
 use meais_dubbing::media::{ffprobe_command, parse_ffprobe_json, CommandSpec, MediaProbeResult};
-use meais_dubbing::segments::{
-    DiarizedTranscript, SpeakerId, TranscriptSegment,
-};
+use meais_dubbing::segments::{DiarizedTranscript, SpeakerId, TranscriptSegment};
 use meais_dubbing::{
     DubbingJobConfig, DubbingJobState, DubbingPipeline, LanguageCode, PipelineStage,
     DEFAULT_CHECKPOINT_FILE, PIPELINE_STAGES,
@@ -50,10 +44,12 @@ use meais_dubbing::{
 use meais_images::canvas::{CanvasJobSpec, DEFAULT_BASE_MODEL_ID};
 use meais_images::forge::{
     scan_dataset, BaseModelKind, CaptionQueue, DatasetManifest, LoraRecord, LoraTrainingConfig,
-    LoraTrainingMode, QualityGateConfig,
+    LoraTrainingMode, QualityGateConfig, TrainingJob,
 };
 use meais_images::policy::{AdultContext, FailClosedAgeEstimator};
-use meais_viewer::browser::{FolderEntry, FolderIndex, FolderScanOptions, SortDirection, SortOrder};
+use meais_viewer::browser::{
+    FolderEntry, FolderIndex, FolderScanOptions, SortDirection, SortOrder,
+};
 use meais_viewer::formats::MediaFormat;
 use meais_viewer::handoff::{ViewerHandoffDispatcher, ViewerHandoffEnvelope};
 use meais_viewer::metadata::{Histogram, ImageMetadata, ProvenanceBadge};
@@ -63,6 +59,9 @@ use meais_viewer::{
     ViewportState,
 };
 use uuid::Uuid;
+
+use crate::jobs::JobsState;
+use crate::ui::{ThumbnailCache, ToastCenter, ToastKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StudioTab {
@@ -122,6 +121,8 @@ impl StudioTab {
 pub enum Overlay {
     Models,
     Settings,
+    CommandPalette,
+    Shortcuts,
 }
 
 #[derive(Debug, Clone)]
@@ -196,13 +197,6 @@ impl GpuLockSnapshot {
     }
 }
 
-#[derive(Debug)]
-pub struct Toast {
-    pub text: String,
-    pub is_error: bool,
-    pub created_at: Instant,
-}
-
 #[derive(Default)]
 pub struct CrossTabQueue {
     pub dispatcher: CrossTabDispatcher,
@@ -213,7 +207,10 @@ pub struct CrossTabQueue {
 
 impl CrossTabQueue {
     pub fn dispatch(&mut self, command: CrossTabCommand) -> Result<(), String> {
-        let dispatch = self.dispatcher.dispatch(command).map_err(|error| error.to_string())?;
+        let dispatch = self
+            .dispatcher
+            .dispatch(command)
+            .map_err(|error| error.to_string())?;
         self.dispatched.push_back(dispatch);
         Ok(())
     }
@@ -322,7 +319,10 @@ impl RightPanelViewState {
     }
 
     pub fn poll_hf(&mut self, runtime: &tokio::runtime::Runtime, pipeline_tag: Option<&str>) {
-        let completed = self.hf_receiver.as_ref().map(|receiver| receiver.try_recv());
+        let completed = self
+            .hf_receiver
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
         match completed {
             Some(Ok(Ok(models))) => {
                 self.hf_results = models;
@@ -406,7 +406,9 @@ pub struct AppState {
     pub viewer: ViewerViewState,
     pub models: ModelsViewState,
     pub settings: SettingsViewState,
-    pub toasts: Vec<Toast>,
+    pub jobs: JobsState,
+    pub thumbnails: ThumbnailCache,
+    pub toasts: ToastCenter,
 }
 
 impl AppState {
@@ -435,7 +437,9 @@ impl AppState {
             viewer: ViewerViewState::default(),
             models,
             settings: SettingsViewState::default(),
-            toasts: Vec::new(),
+            jobs: JobsState::default(),
+            thumbnails: ThumbnailCache::default(),
+            toasts: ToastCenter::default(),
         }
     }
 
@@ -463,7 +467,11 @@ impl AppState {
                 total_ram_gib: 0.0,
             });
         let dataset_size = match task {
-            AutomaticTask::ImageLora => self.images.dataset.as_ref().map(|dataset| dataset.entries.len()),
+            AutomaticTask::ImageLora => self
+                .images
+                .dataset
+                .as_ref()
+                .map(|dataset| dataset.entries.len()),
             AutomaticTask::Voices if !self.voices.clips.is_empty() => Some(self.voices.clips.len()),
             _ => None,
         };
@@ -483,7 +491,8 @@ impl AppState {
             .unwrap_or_default();
         match task {
             AutomaticTask::Canvas => {
-                let preset = generation_preset(capacity.tier(), capacity.memory_budget_gib(), &descriptors);
+                let preset =
+                    generation_preset(capacity.tier(), capacity.memory_budget_gib(), &descriptors);
                 self.right_panel.automatic_reason = preset.reason.clone();
                 self.right_panel.automatic_precision = preset.precision.into();
                 self.images.job.base_model_id = preset.model_id;
@@ -529,19 +538,52 @@ impl AppState {
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast {
-            text: text.into(),
-            is_error: false,
-            created_at: Instant::now(),
-        });
+        self.toasts.push(ToastKind::Info, text);
+    }
+
+    pub fn success_toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(ToastKind::Success, text);
     }
 
     pub fn error_toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast {
-            text: text.into(),
-            is_error: true,
-            created_at: Instant::now(),
-        });
+        self.toasts.push(ToastKind::Error, text);
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.dismiss(id);
+    }
+
+    pub fn select_tab(&mut self, tab: StudioTab) {
+        self.active_tab = tab;
+        self.overlay = None;
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    pub fn set_right_panel_collapsed(&mut self, collapsed: bool) {
+        self.right_panel.collapsed = collapsed;
+    }
+
+    pub fn toggle_overlay(&mut self, overlay: Overlay) {
+        self.overlay = if self.overlay == Some(overlay) {
+            None
+        } else {
+            Some(overlay)
+        };
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.overlay = None;
+    }
+
+    pub fn set_reduce_motion(&mut self, reduced: bool) {
+        self.settings.reduce_motion = reduced;
+    }
+
+    pub fn reduce_motion(&self) -> bool {
+        self.settings.reduce_motion
     }
 
     pub fn refresh_runtime_status(&mut self) {
@@ -586,7 +628,10 @@ impl AppState {
                 self.images.job.source_image = reference_asset;
                 self.active_tab = StudioTab::CanvasStudio;
             }
-            CrossTabCommand::SendToForgeCaption { caption, asset_path } => {
+            CrossTabCommand::SendToForgeCaption {
+                caption,
+                asset_path,
+            } => {
                 self.images.forge_tab = ModelForgeTab::ImageLora;
                 self.images.incoming_caption = Some((caption, asset_path));
                 self.active_tab = StudioTab::ModelForge;
@@ -681,6 +726,7 @@ pub struct ChatViewState {
     pub sidecar_status: SidecarStatus,
     pub sidecar_error: Option<String>,
     pub generating: bool,
+    pub streaming_text: String,
     pub cancellation: Option<CancellationToken>,
     pub pending_send: Option<ChatSendRequest>,
     pub pending_control: Option<ChatControl>,
@@ -707,6 +753,7 @@ impl ChatViewState {
             sidecar_status: SidecarStatus::Stopped,
             sidecar_error: None,
             generating: false,
+            streaming_text: String::new(),
             cancellation: None,
             pending_send: None,
             pending_control: None,
@@ -794,13 +841,18 @@ impl ChatViewState {
         let Some(leaf_id) = session.metadata.active_leaf_id.as_deref() else {
             return Vec::new();
         };
-        let parent_id = session.message(leaf_id).and_then(|message| message.parent_id.as_deref());
+        let parent_id = session
+            .message(leaf_id)
+            .and_then(|message| message.parent_id.as_deref());
         session
             .children(parent_id)
             .into_iter()
             .map(|message| {
                 let preview: String = message.content.chars().take(32).collect();
-                (message.id.clone(), format!("{} · {preview}", message.role.as_str()))
+                (
+                    message.id.clone(),
+                    format!("{} · {preview}", message.role.as_str()),
+                )
             })
             .collect()
     }
@@ -820,6 +872,7 @@ impl ChatViewState {
             return;
         }
         let content = self.composer.trim().to_owned();
+        self.streaming_text.clear();
         if content.is_empty() {
             return;
         }
@@ -874,6 +927,14 @@ impl ChatViewState {
         }
     }
 
+    pub fn append_stream_delta(&mut self, delta: &str) {
+        self.streaming_text.push_str(delta);
+    }
+
+    pub fn is_thinking(&self) -> bool {
+        self.generating && self.streaming_text.is_empty()
+    }
+
     pub fn cancel(&mut self) {
         if let Some(cancellation) = &self.cancellation {
             cancellation.cancel();
@@ -888,6 +949,7 @@ impl ChatViewState {
         result: Result<String, String>,
     ) {
         self.generating = false;
+        self.streaming_text.clear();
         self.cancellation = None;
         match result {
             Ok(content) if !content.trim().is_empty() => {
@@ -1058,11 +1120,8 @@ impl BooksViewState {
         let Some(book) = &self.book else {
             return;
         };
-        let spec = AssemblySpec::from_project(
-            book,
-            self.audiobook_output.clone(),
-            self.audiobook_format,
-        );
+        let spec =
+            AssemblySpec::from_project(book, self.audiobook_output.clone(), self.audiobook_format);
         match AssemblyPlanner::plan(spec) {
             Ok(plan) => {
                 self.notice = Some(format!(
@@ -1243,6 +1302,7 @@ pub struct ImagesViewState {
     pub lora_record: Option<LoraRecord>,
     pub signature_status: Option<String>,
     pub incoming_caption: Option<(String, PathBuf)>,
+    pub validation_attempted: bool,
     pub notice: Option<String>,
 }
 
@@ -1275,6 +1335,7 @@ impl Default for ImagesViewState {
             lora_record: None,
             signature_status: None,
             incoming_caption: None,
+            validation_attempted: false,
             notice: None,
         }
     }
@@ -1302,26 +1363,46 @@ impl ImagesViewState {
         self.model_age_input_value = self.training.model_age;
     }
 
-    pub fn plan_canvas(&mut self) {
+    pub fn prepare_canvas_job(&mut self) -> Option<CanvasJobSpec> {
         match self.seed_input.trim().parse::<u64>() {
             Ok(seed) => self.job.seed = seed,
             Err(error) => {
                 self.notice = Some(format!("Invalid seed: {error}"));
-                return;
+                return None;
             }
         }
         match self.job.validate() {
-            Ok(()) => {
-                self.last_canvas_plan = Some(self.job.clone());
-                self.notice = Some(format!("Canvas job {} is valid", self.job.id));
+            Ok(()) => Some(self.job.clone()),
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                None
             }
-            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn plan_canvas(&mut self) {
+        if let Some(job) = self.prepare_canvas_job() {
+            self.notice = Some(format!("Canvas job {} is valid", job.id));
+            self.last_canvas_plan = Some(job);
         }
     }
 
     pub fn set_aspect_ratio(&mut self, width: u32, height: u32) {
         self.job.width = width;
         self.job.height = height;
+    }
+
+    pub fn use_canvas_source(&mut self, path: PathBuf) {
+        self.job.source_image = Some(path.clone());
+        self.notice = Some(format!("Canvas source set to {}", path.display()));
+    }
+
+    pub fn set_forge_dataset_root(&mut self, root: PathBuf) {
+        if self.training.dataset_root != root {
+            self.dataset = None;
+            self.captions = None;
+        }
+        self.training.dataset_root = root;
     }
 
     pub fn add_gallery_output(&mut self) {
@@ -1376,16 +1457,33 @@ impl ImagesViewState {
         }
     }
 
-    pub fn validate_training(&mut self) {
+    pub fn training_validation_error(&self) -> Option<String> {
         if self.training.mode == LoraTrainingMode::MakeUncensored && !self.has_forge_dataset() {
-            self.notice = Some(
-                "Make uncensored requires a scanned dataset containing images".into(),
-            );
-            return;
+            return Some("Make uncensored requires a scanned dataset containing images".into());
         }
-        match self.training.validate().and_then(|()| self.likeness.validate()) {
-            Ok(()) => self.notice = Some("LoRA v2 training configuration is valid".into()),
-            Err(error) => self.notice = Some(error.to_string()),
+        self.training
+            .validate()
+            .and_then(|()| self.likeness.validate())
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    pub fn validate_training(&mut self) {
+        self.validation_attempted = true;
+        self.notice = Some(match self.training_validation_error() {
+            Some(error) => error,
+            None => "LoRA v2 training configuration is valid".into(),
+        });
+    }
+
+    pub fn prepare_training_job(&mut self) -> Option<TrainingJob> {
+        self.validation_attempted = true;
+        match self.training_validation_error() {
+            Some(error) => {
+                self.notice = Some(error);
+                None
+            }
+            None => Some(TrainingJob::new(self.training.clone())),
         }
     }
 
@@ -1409,8 +1507,8 @@ impl ImagesViewState {
             return;
         };
         let result = (|| {
-            let bytes = hex::decode(self.trusted_public_key.trim())
-                .map_err(|error| error.to_string())?;
+            let bytes =
+                hex::decode(self.trusted_public_key.trim()).map_err(|error| error.to_string())?;
             let bytes: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| "Ed25519 public key must contain 32 bytes".to_owned())?;
@@ -1432,7 +1530,9 @@ impl ImagesViewState {
             record,
             self.lora_file_path.trim(),
         ) {
-            Ok(true) => self.signature_status = Some("LoRA file hash matches the signed record".into()),
+            Ok(true) => {
+                self.signature_status = Some("LoRA file hash matches the signed record".into())
+            }
             Ok(false) => self.signature_status = Some("LoRA file hash mismatch".into()),
             Err(error) => self.notice = Some(error.to_string()),
         }
@@ -1529,7 +1629,9 @@ impl VoiceTrainingState {
             let mut profile = VoiceProfile::new(self.config.voice_name.trim(), "und");
             profile.description = "Voice trained in Model Forge".into();
             profile.engine_voice = Some(id);
-            registry.create(profile.clone()).map_err(|error| error.to_string())?;
+            registry
+                .create(profile.clone())
+                .map_err(|error| error.to_string())?;
             registry.save().map_err(|error| error.to_string())?;
             Ok(profile)
         })();
@@ -1556,6 +1658,7 @@ pub struct DubbingViewState {
     pub transcript_draft: Option<DiarizedTranscript>,
     pub probe_json_path: String,
     pub state: Option<DubbingJobState>,
+    pub selected_stage: PipelineStage,
     pub checkpoint_path: String,
     pub translation_options: meais_dubbing::TranslationOptions,
     pub notice: Option<String>,
@@ -1573,6 +1676,7 @@ impl Default for DubbingViewState {
             transcript_draft: None,
             probe_json_path: String::new(),
             state: None,
+            selected_stage: PipelineStage::Probe,
             checkpoint_path: format!("dubbing-work/{DEFAULT_CHECKPOINT_FILE}"),
             translation_options: meais_dubbing::TranslationOptions::default(),
             notice: None,
@@ -1581,8 +1685,18 @@ impl Default for DubbingViewState {
 }
 
 impl DubbingViewState {
+    pub fn set_input_path(&mut self, path: PathBuf) {
+        self.input_path = path.to_string_lossy().into_owned();
+        self.probe = None;
+    }
+
+    pub fn set_project_path(&mut self, path: PathBuf) {
+        self.checkpoint_path = path.to_string_lossy().into_owned();
+    }
+
     pub fn build_config(&self) -> Result<DubbingJobConfig, String> {
-        let target = LanguageCode::new(self.target_language.clone()).map_err(|error| error.to_string())?;
+        let target =
+            LanguageCode::new(self.target_language.clone()).map_err(|error| error.to_string())?;
         let mut config = DubbingJobConfig::new(
             self.input_path.trim(),
             self.output_path.trim(),
@@ -1623,9 +1737,10 @@ impl DubbingViewState {
     }
 
     pub fn create_job(&mut self) {
-        match self.build_config().and_then(|config| {
-            DubbingJobState::new(config).map_err(|error| error.to_string())
-        }) {
+        match self
+            .build_config()
+            .and_then(|config| DubbingJobState::new(config).map_err(|error| error.to_string()))
+        {
             Ok(mut state) => {
                 self.checkpoint_path = DubbingPipeline::checkpoint_path(&state.config)
                     .to_string_lossy()
@@ -1673,11 +1788,16 @@ impl DubbingViewState {
         self.state.as_ref()?.next_pending_stage()
     }
 
+    pub fn select_stage(&mut self, stage: PipelineStage) {
+        self.selected_stage = stage;
+    }
+
     pub fn apply_incoming_translation(&mut self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
-        let speaker = SpeakerId::new("chat-handoff").unwrap_or_else(|_| SpeakerId::new("speaker").expect("valid speaker"));
+        let speaker = SpeakerId::new("chat-handoff")
+            .unwrap_or_else(|_| SpeakerId::new("speaker").expect("valid speaker"));
         let segment = TranscriptSegment::new(speaker.clone(), 0, 4_000, text);
         let transcript = DiarizedTranscript {
             source_language: LanguageCode::new(self.source_language.clone()).ok(),
@@ -1758,12 +1878,22 @@ impl Default for ViewerViewState {
 }
 
 impl ViewerViewState {
+    pub fn open_folder(&mut self, path: PathBuf) {
+        self.folder_path = path.to_string_lossy().into_owned();
+        self.scan();
+    }
+
     pub fn scan(&mut self) {
         match FolderIndex::scan_with_options(self.folder_path.trim(), self.scan_options) {
             Ok(index) => {
                 self.notice = Some(format!("Indexed {} files", index.visible_len()));
                 self.index = Some(index);
-                if self.index.as_mut().and_then(|index| index.first()).is_some() {
+                if self
+                    .index
+                    .as_mut()
+                    .and_then(|index| index.first())
+                    .is_some()
+                {
                     self.inspect_selected();
                 }
             }
@@ -1802,7 +1932,10 @@ impl ViewerViewState {
     }
 
     pub fn selected_path(&self) -> Option<PathBuf> {
-        self.index.as_ref()?.selected().map(|entry| entry.path.clone())
+        self.index
+            .as_ref()?
+            .selected()
+            .map(|entry| entry.path.clone())
     }
 
     pub fn open_asset(&mut self, path: &Path) {
@@ -1815,7 +1948,12 @@ impl ViewerViewState {
                 }
             }
         }
-        if self.index.as_ref().and_then(|index| index.selected()).is_none() {
+        if self
+            .index
+            .as_ref()
+            .and_then(|index| index.selected())
+            .is_none()
+        {
             match FolderEntry::from_path(path.to_path_buf(), true) {
                 Ok(entry) => {
                     let mut index = FolderIndex::from_entries(path.to_path_buf(), vec![entry]);
@@ -1852,21 +1990,33 @@ impl ViewerViewState {
             Err(error) => self.notice = Some(error.to_string()),
         }
         self.clarity.input_path = path.clone();
-        self.enlarge_output = path.with_file_name(format!(
-            "{}-enlarged.{}",
-            path.file_stem().and_then(|name| name.to_str()).unwrap_or("image"),
-            self.enlarge_format.extension()
-        )).to_string_lossy().into_owned();
-        self.clarity_output = path.with_file_name(format!(
-            "{}-clarity.png",
-            path.file_stem().and_then(|name| name.to_str()).unwrap_or("image")
-        )).to_string_lossy().into_owned();
+        self.enlarge_output = path
+            .with_file_name(format!(
+                "{}-enlarged.{}",
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("image"),
+                self.enlarge_format.extension()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        self.clarity_output = path
+            .with_file_name(format!(
+                "{}-clarity.png",
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("image")
+            ))
+            .to_string_lossy()
+            .into_owned();
     }
 
     pub fn enlarge_request(&self) -> Result<EnlargeRequest, String> {
         let request = EnlargeRequest {
             model_id: self.worker_model_id.clone(),
-            input_path: self.selected_path().ok_or_else(|| "Select an image first".to_owned())?,
+            input_path: self
+                .selected_path()
+                .ok_or_else(|| "Select an image first".to_owned())?,
             output_path: self.enlarge_output.clone().into(),
             scale: self.enlarge_scale,
             tile_size: self.enlarge_tiles,
@@ -1880,7 +2030,9 @@ impl ViewerViewState {
     pub fn clarity_request(&self) -> Result<ClarityRequest, String> {
         let mut request = self.clarity.clone();
         request.model_id = self.worker_model_id.clone();
-        request.input_path = self.selected_path().ok_or_else(|| "Select an image first".to_owned())?;
+        request.input_path = self
+            .selected_path()
+            .ok_or_else(|| "Select an image first".to_owned())?;
         request.output_path = self.clarity_output.clone().into();
         request.media_kind = if self
             .metadata
@@ -1900,9 +2052,16 @@ impl ViewerViewState {
         let inputs = self
             .index
             .as_ref()
-            .map(|index| index.entries().iter().map(|entry| entry.path.clone()).collect::<Vec<_>>())
+            .map(|index| {
+                index
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
-        match BatchConverter::new(self.batch.clone()).and_then(|converter| converter.plan(&inputs)) {
+        match BatchConverter::new(self.batch.clone()).and_then(|converter| converter.plan(&inputs))
+        {
             Ok(plan) => {
                 self.notice = Some(format!(
                     "Batch plan: {} planned, {} skipped",
@@ -1930,12 +2089,18 @@ pub struct ModelsViewState {
 
 impl ModelsViewState {
     pub fn new(paths: &MeaisPaths) -> Self {
-        let installed = ModelStore::new(paths.models()).list_installed().unwrap_or_default();
+        let installed = ModelStore::new(paths.models())
+            .list_installed()
+            .unwrap_or_default();
         let selected = installed.first().map(|model| model.descriptor.id.clone());
         Self {
             installed,
             catalog: None,
-            catalog_path: paths.models().join("index.json").to_string_lossy().into_owned(),
+            catalog_path: paths
+                .models()
+                .join("index.json")
+                .to_string_lossy()
+                .into_owned(),
             filter: String::new(),
             selected,
             verification: BTreeMap::new(),
@@ -1950,9 +2115,15 @@ impl ModelsViewState {
             Ok(installed) => {
                 self.installed = installed;
                 if self.selected.as_deref().is_none_or(|selected| {
-                    !self.installed.iter().any(|model| model.descriptor.id == selected)
+                    !self
+                        .installed
+                        .iter()
+                        .any(|model| model.descriptor.id == selected)
                 }) {
-                    self.selected = self.installed.first().map(|model| model.descriptor.id.clone());
+                    self.selected = self
+                        .installed
+                        .first()
+                        .map(|model| model.descriptor.id.clone());
                 }
             }
             Err(error) => self.notice = Some(error.to_string()),
@@ -1977,7 +2148,9 @@ impl ModelsViewState {
 #[derive(Default)]
 pub struct SettingsViewState {
     pub command_query: String,
+    pub command_selection: usize,
     pub license_gate: LicenseGate,
+    pub reduce_motion: bool,
 }
 
 pub fn default_base_model_id() -> &'static str {

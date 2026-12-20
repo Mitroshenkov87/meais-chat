@@ -16,6 +16,43 @@ pub const DEEP_HONEY: Color32 = Color32::from_rgb(201, 138, 18);
 pub const SUCCESS: Color32 = Color32::from_rgb(121, 201, 139);
 pub const WARNING: Color32 = Color32::from_rgb(240, 179, 91);
 pub const ERROR: Color32 = Color32::from_rgb(242, 139, 130);
+pub const HOVER_FILL: Color32 = Color32::from_rgb(39, 37, 32);
+
+pub const PAGE_TITLE_SIZE: f32 = 20.0;
+pub const SECTION_SIZE: f32 = 16.0;
+pub const BODY_SIZE: f32 = 14.0;
+pub const CAPTION_SIZE: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeRole {
+    PageTitle,
+    Section,
+    Body,
+    Caption,
+}
+
+impl TypeRole {
+    pub fn size(self) -> f32 {
+        match self {
+            Self::PageTitle => PAGE_TITLE_SIZE,
+            Self::Section => SECTION_SIZE,
+            Self::Body => BODY_SIZE,
+            Self::Caption => CAPTION_SIZE,
+        }
+    }
+
+    pub fn rich_text(self, text: impl Into<String>) -> RichText {
+        RichText::new(text.into()).size(self.size())
+    }
+
+    pub fn text(self, text: impl Into<String>) -> RichText {
+        let text = self.rich_text(text).color(TEXT_PRIMARY);
+        match self {
+            Self::PageTitle | Self::Section => text.strong(),
+            Self::Body | Self::Caption => text,
+        }
+    }
+}
 
 pub const SPACE_1: f32 = 4.0;
 pub const SPACE_2: f32 = 8.0;
@@ -70,8 +107,8 @@ fn graphite_style() -> egui::Style {
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS as u8);
 
-    visuals.widgets.hovered.bg_fill = ELEVATED;
-    visuals.widgets.hovered.weak_bg_fill = ELEVATED;
+    visuals.widgets.hovered.bg_fill = HOVER_FILL;
+    visuals.widgets.hovered.weak_bg_fill = HOVER_FILL;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, HONEY);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, HONEY_HOVER);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS as u8);
@@ -100,11 +137,22 @@ fn graphite_style() -> egui::Style {
     style.spacing.scroll.handle_min_length = SPACE_8;
     style.spacing.menu_margin = Margin::same(SPACE_2 as i8);
     style.spacing.window_margin = Margin::same(SPACE_4 as i8);
-    style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
-    style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(24.0));
-    style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(CAPTION_SIZE));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(BODY_SIZE));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(BODY_SIZE));
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::proportional(PAGE_TITLE_SIZE),
+    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
     style
 }
 
@@ -159,27 +207,38 @@ pub fn nested_panel_frame() -> Frame {
         .inner_margin(Margin::same(SPACE_3 as i8))
 }
 
-pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
+pub fn page_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(title).size(20.0).strong().color(TEXT_PRIMARY));
+        ui.label(TypeRole::PageTitle.text(title));
         if let Some(subtitle) = subtitle {
-            ui.label(RichText::new(subtitle).size(12.0).color(TEXT_SECONDARY));
+            ui.label(TypeRole::Caption.rich_text(subtitle).color(TEXT_SECONDARY));
         }
+        ui.add_space(SPACE_2);
     });
 }
 
-pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
+    ui.vertical(|ui| {
+        ui.label(TypeRole::Section.text(title));
+        if let Some(subtitle) = subtitle {
+            ui.label(TypeRole::Caption.rich_text(subtitle).color(TEXT_SECONDARY));
+        }
+        ui.add_space(SPACE_1);
+    });
+}
+
+pub fn primary_button(ui: &mut Ui, text: impl Into<RichText>) -> Response {
     ui.add(
-        Button::new(RichText::new(text.into()).color(CANVAS).strong())
+        Button::new(text.into().color(CANVAS).strong())
             .fill(HONEY)
             .stroke(Stroke::new(1.0_f32, HONEY_HOVER))
             .min_size(egui::vec2(40.0, CONTROL_HEIGHT)),
     )
 }
 
-pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+pub fn secondary_button(ui: &mut Ui, text: impl Into<RichText>) -> Response {
     ui.add(
-        Button::new(RichText::new(text.into()).color(TEXT_PRIMARY))
+        Button::new(text.into().color(TEXT_PRIMARY))
             .fill(ELEVATED)
             .stroke(Stroke::new(1.0_f32, BORDER))
             .min_size(egui::vec2(40.0, CONTROL_HEIGHT)),
@@ -192,7 +251,14 @@ pub fn pill(ui: &mut Ui, text: impl Into<String>) -> Response {
         .stroke(Stroke::new(1.0_f32, DEEP_HONEY))
         .corner_radius(CornerRadius::same(RADIUS as u8))
         .inner_margin(Margin::symmetric(SPACE_2 as i8, SPACE_1 as i8))
-        .show(ui, |ui| ui.label(RichText::new(text.into()).size(11.0).strong().color(HONEY_HOVER)))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text.into())
+                    .size(11.0)
+                    .strong()
+                    .color(HONEY_HOVER),
+            )
+        })
         .inner
 }
 
@@ -206,4 +272,22 @@ pub fn status_dot(ui: &mut Ui, color: Color32, label: &str) {
 
 pub fn secondary(text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(TEXT_SECONDARY)
+}
+
+pub fn paint_focus_ring(ctx: &Context) {
+    let Some(id) = ctx.memory(|memory| memory.focused()) else {
+        return;
+    };
+    let Some(response) = ctx
+        .read_response(id)
+        .filter(|response| response.has_focus())
+    else {
+        return;
+    };
+    ctx.layer_painter(response.layer_id).rect_stroke(
+        response.rect.expand(2.0),
+        RADIUS + 2.0,
+        Stroke::new(2.0, HONEY),
+        egui::StrokeKind::Middle,
+    );
 }

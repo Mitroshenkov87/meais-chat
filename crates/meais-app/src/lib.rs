@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
 
+pub mod commands;
+pub mod control;
 pub mod icons;
+pub mod job_runtime;
+pub mod jobs;
 pub mod shell;
+pub mod shortcuts;
 pub mod state;
 pub mod theme;
+pub mod ui;
 pub mod views;
 
 pub use shell::MeaisApp;

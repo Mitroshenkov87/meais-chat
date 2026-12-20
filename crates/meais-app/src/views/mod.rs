@@ -1,5 +1,6 @@
 pub mod books;
 pub mod chat;
+pub mod command_palette;
 pub mod dubbing;
 pub mod images;
 pub mod models;
@@ -72,7 +73,12 @@ pub fn path_edit_row(
 
 pub fn format_duration(milliseconds: u64) -> String {
     let seconds = milliseconds / 1_000;
-    format!("{:02}:{:02}:{:02}", seconds / 3_600, seconds / 60 % 60, seconds % 60)
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 pub fn format_bytes(bytes: u64) -> String {

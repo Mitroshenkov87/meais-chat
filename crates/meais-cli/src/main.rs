@@ -10,12 +10,21 @@ use clap::{Parser, Subcommand};
 use meais_core::MeaisPaths;
 
 #[derive(Debug, Parser)]
-#[command(name = "meais", version, about = "MEAIS Chat local studio and service CLI")]
+#[command(
+    name = "meais",
+    version,
+    about = "MEAIS Chat local studio and service CLI"
+)]
 struct Cli {
     #[arg(long, global = true, help = "Emit structured JSON")]
     pub json: bool,
 
-    #[arg(long, global = true, value_name = "PATH", help = "Override the MEAIS data directory")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Override the MEAIS data directory"
+    )]
     pub data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -30,6 +39,8 @@ enum Command {
     Dubbing(commands::dubbing::DubbingArgs),
     Viewer(commands::viewer::ViewerArgs),
     Models(commands::models::ModelsArgs),
+    Gui(commands::gui::GuiArgs),
+    Jobs(commands::jobs::JobsArgs),
     Doctor(commands::doctor::DoctorArgs),
 }
 
@@ -42,6 +53,8 @@ impl Command {
             Self::Dubbing(_) => "dubbing",
             Self::Viewer(_) => "viewer",
             Self::Models(_) => "models",
+            Self::Gui(_) => "gui",
+            Self::Jobs(_) => "jobs",
             Self::Doctor(_) => "doctor",
         }
     }
@@ -67,6 +80,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Dubbing(args) => commands::dubbing::run(args, &paths, cli.json).await,
         Command::Viewer(args) => commands::viewer::run(args, &paths, cli.json).await,
         Command::Models(args) => commands::models::run(args, &paths, cli.json).await,
+        Command::Gui(args) => commands::gui::run(args, &paths, cli.json).await,
+        Command::Jobs(args) => commands::jobs::run(args, &paths, cli.json).await,
         Command::Doctor(args) => commands::doctor::run(args, &paths, cli.json).await,
     }
 }
@@ -76,5 +91,44 @@ fn resolve_paths(data_dir: Option<&PathBuf>) -> Result<MeaisPaths> {
         Some(path) if path.as_os_str().is_empty() => anyhow::bail!("--data-dir must not be empty"),
         Some(path) => Ok(MeaisPaths::from_home(path)),
         None => MeaisPaths::resolve().context("resolving MEAIS paths"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_and_job_commands_parse_with_global_output_flags() {
+        for arguments in [
+            vec!["meais", "--json", "gui", "status"],
+            vec!["meais", "gui", "open", "viewer", "--path", "/tmp/images"],
+            vec!["meais", "gui", "action", "send-chat", "hello world"],
+            vec!["meais", "gui", "notify", "saved", "--error"],
+            vec!["meais", "jobs", "list", "--data-dir", "/tmp/meais"],
+            vec!["meais", "jobs", "cancel", "job-id"],
+        ] {
+            Cli::try_parse_from(arguments).expect("new CLI command should parse");
+        }
+    }
+
+    #[test]
+    fn forge_check_and_legacy_record_verification_both_parse() {
+        Cli::try_parse_from([
+            "meais",
+            "images",
+            "forge",
+            "check",
+            "--dataset",
+            "dataset",
+            "--output",
+            "output",
+            "--model-age",
+            "18",
+        ])
+        .expect("forge check should parse");
+        Cli::try_parse_from(["meais", "images", "forge", "record.json"])
+            .expect("legacy forge verification should parse");
+        Cli::try_parse_from(["meais", "models", "list"]).expect("models list should still parse");
     }
 }

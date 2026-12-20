@@ -454,7 +454,7 @@ def _train_voice_model(request_id, data, model_id, manifest_path):
                     optimizer.zero_grad(set_to_none=True)
                 completed += 1
                 losses.append(float(loss.detach().cpu()))
-                emit_progress(request_id, 0.05 + 0.9 * completed / total, "training", f"voice step {completed}/{total}")
+                emit_progress(request_id, 0.05 + 0.9 * completed / total, "training", f"voice step {completed}/{total}; loss {losses[-1]:.6f}")
         adapter_dir = Path(data.get("output_dir") or data.get("output_directory") or (manifest_path.parent / "voice-lora" if manifest_path else "voice-lora"))
         adapter_dir.mkdir(parents=True, exist_ok=True)
         talker.save_pretrained(str(adapter_dir), safe_serialization=True)

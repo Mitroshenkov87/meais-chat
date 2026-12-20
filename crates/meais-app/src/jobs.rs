@@ -1,0 +1,447 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use meais_books::audiobook::voice_training::{voice_id, VoiceTrainingConfig};
+use meais_chat_engine::CancellationToken as DubbingCancellationToken;
+use meais_core::mdl::{DownloadJob, DownloadQueue};
+use meais_images::canvas::CanvasJobSpec;
+use meais_images::forge::TrainingJob;
+use meais_images::CancellationToken as ImagesCancellationToken;
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::ui::{JobProgress, TrainingTelemetry};
+
+#[derive(Default)]
+pub struct CanvasJobState {
+    pub progress: Option<JobProgress>,
+    pub cancellation: Option<ImagesCancellationToken>,
+    pub(crate) pending: Option<CanvasJobSpec>,
+}
+
+#[derive(Default)]
+pub struct LoraJobState {
+    pub progress: Option<JobProgress>,
+    pub telemetry: TrainingTelemetry,
+    pub cancellation: Option<ImagesCancellationToken>,
+    pub(crate) pending: Option<TrainingJob>,
+}
+
+pub struct VoiceJobRequest {
+    pub config: VoiceTrainingConfig,
+    pub output_dir: PathBuf,
+    pub cancellation: DubbingCancellationToken,
+}
+
+#[derive(Default)]
+pub struct VoiceJobState {
+    pub progress: Option<JobProgress>,
+    pub telemetry: TrainingTelemetry,
+    pub cancellation: Option<DubbingCancellationToken>,
+    pub(crate) pending: Option<VoiceJobRequest>,
+}
+
+#[derive(Default)]
+pub struct DubbingRuntimeState {
+    pub progress: Option<JobProgress>,
+    pub cancellation: Option<DubbingCancellationToken>,
+    pub(crate) pending_checkpoint: Option<PathBuf>,
+}
+
+pub struct DownloadViewState {
+    pub job: DownloadJob,
+    pub progress: JobProgress,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub cancel_requested: bool,
+    pub(crate) cancel_sent: bool,
+}
+
+#[derive(Default)]
+pub struct DownloadFormState {
+    pub model_id: String,
+    pub url: String,
+    pub destination: String,
+    pub sha256: String,
+    pub expected_size: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobSnapshot {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub fraction: Option<f32>,
+    pub step: String,
+    pub elapsed_seconds: f64,
+    pub eta_seconds: Option<f64>,
+}
+
+impl JobSnapshot {
+    fn new(kind: &str, progress: &JobProgress, now: Instant) -> Self {
+        Self {
+            id: progress.id.clone(),
+            kind: kind.into(),
+            title: progress.title.clone(),
+            status: format!("{:?}", progress.status).to_ascii_lowercase(),
+            fraction: progress.fraction,
+            step: progress.step.clone(),
+            elapsed_seconds: progress.elapsed_at(now).as_secs_f64(),
+            eta_seconds: progress.eta_at(now).map(|eta| eta.as_secs_f64()),
+        }
+    }
+}
+
+pub struct JobsState {
+    pub canvas: CanvasJobState,
+    pub lora: LoraJobState,
+    pub voice: VoiceJobState,
+    pub dubbing: DubbingRuntimeState,
+    pub downloads: BTreeMap<Uuid, DownloadViewState>,
+    pub download_form: DownloadFormState,
+    pub(crate) download_queue: DownloadQueue,
+    pub(crate) pending_downloads: Vec<DownloadJob>,
+}
+
+impl Default for JobsState {
+    fn default() -> Self {
+        Self {
+            canvas: CanvasJobState::default(),
+            lora: LoraJobState::default(),
+            voice: VoiceJobState::default(),
+            dubbing: DubbingRuntimeState::default(),
+            downloads: BTreeMap::new(),
+            download_form: DownloadFormState::default(),
+            download_queue: DownloadQueue::new(),
+            pending_downloads: Vec::new(),
+        }
+    }
+}
+
+impl JobsState {
+    pub fn start_canvas(&mut self, job: CanvasJobSpec) {
+        if self
+            .canvas
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return;
+        }
+        let cancellation = ImagesCancellationToken::new();
+        self.canvas.cancellation = Some(cancellation);
+        self.canvas.progress = Some(JobProgress::start_with_id(
+            job.id.to_string(),
+            "Image generation",
+            "Waiting for the Canvas worker",
+            Instant::now(),
+        ));
+        self.canvas.pending = Some(job);
+    }
+
+    pub fn cancel_canvas(&mut self) {
+        if let Some(cancellation) = &self.canvas.cancellation {
+            cancellation.cancel();
+        }
+    }
+
+    pub fn start_lora(&mut self, job: TrainingJob) {
+        if self
+            .lora
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return;
+        }
+        self.lora.telemetry.begin(Some(job.config.steps), "queued");
+        let cancellation = ImagesCancellationToken::new();
+        self.lora.cancellation = Some(cancellation);
+        self.lora.progress = Some(JobProgress::start_with_id(
+            job.id.to_string(),
+            "LoRA training",
+            "Running training preflight",
+            Instant::now(),
+        ));
+        self.lora.pending = Some(job);
+    }
+
+    pub fn cancel_lora(&mut self) {
+        if let Some(cancellation) = &self.lora.cancellation {
+            cancellation.cancel();
+        }
+    }
+
+    pub fn start_voice(
+        &mut self,
+        config: VoiceTrainingConfig,
+        output_root: PathBuf,
+    ) -> Result<(), String> {
+        if self
+            .voice
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return Ok(());
+        }
+        config.validate().map_err(|error| error.to_string())?;
+        let id = voice_id(&config.voice_name);
+        if id.is_empty() {
+            return Err("Voice name must contain a letter or number".into());
+        }
+        self.voice.telemetry.begin(None, "queued");
+        let cancellation = DubbingCancellationToken::new();
+        self.voice.cancellation = Some(cancellation.clone());
+        self.voice.progress = Some(JobProgress::start(
+            "Voice training",
+            "Waiting for the voice training worker",
+            Instant::now(),
+        ));
+        self.voice.pending = Some(VoiceJobRequest {
+            config,
+            output_dir: output_root.join(id),
+            cancellation,
+        });
+        Ok(())
+    }
+
+    pub fn cancel_voice(&mut self) {
+        if let Some(cancellation) = &self.voice.cancellation {
+            cancellation.cancel();
+        }
+    }
+
+    pub fn start_dubbing(&mut self, checkpoint: PathBuf, job_id: Uuid) {
+        if self
+            .dubbing
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return;
+        }
+        let cancellation = DubbingCancellationToken::new();
+        self.dubbing.cancellation = Some(cancellation);
+        self.dubbing.progress = Some(JobProgress::start_with_id(
+            job_id.to_string(),
+            "Dubbing pipeline",
+            "Loading the checkpoint",
+            Instant::now(),
+        ));
+        self.dubbing.pending_checkpoint = Some(checkpoint);
+    }
+
+    pub fn cancel_dubbing(&mut self) {
+        if let Some(cancellation) = &self.dubbing.cancellation {
+            cancellation.cancel();
+        }
+    }
+
+    pub fn start_download(&mut self) -> Result<Uuid, String> {
+        let expected_size = if self.download_form.expected_size.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.download_form
+                    .expected_size
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|error| format!("Invalid expected size: {error}"))?,
+            )
+        };
+        let job = DownloadJob::new(
+            self.download_form.model_id.trim(),
+            self.download_form.url.trim(),
+            self.download_form.destination.trim(),
+            self.download_form.sha256.trim(),
+            expected_size,
+        );
+        if job.model_id.is_empty() || job.url.is_empty() || job.destination.as_os_str().is_empty() {
+            return Err("Model ID, download URL, and destination are required".into());
+        }
+        let id = job.id;
+        let total_bytes = job.expected_size;
+        self.downloads.insert(
+            id,
+            DownloadViewState {
+                progress: JobProgress::start_with_id(
+                    id.to_string(),
+                    format!("Downloading {}", job.model_id),
+                    "Waiting for the download queue",
+                    Instant::now(),
+                ),
+                job,
+                downloaded_bytes: 0,
+                total_bytes,
+                cancel_requested: false,
+                cancel_sent: false,
+            },
+        );
+        self.pending_downloads.push(self.downloads[&id].job.clone());
+        Ok(id)
+    }
+
+    pub fn cancel_download(&mut self, id: Uuid) {
+        if let Some(download) = self.downloads.get_mut(&id) {
+            download.cancel_requested = true;
+            download.progress.set_step("Cancellation requested");
+        }
+    }
+
+    pub fn snapshots(&self) -> Vec<JobSnapshot> {
+        let now = Instant::now();
+        let mut snapshots = Vec::new();
+        for (kind, progress) in [
+            ("canvas", self.canvas.progress.as_ref()),
+            ("lora", self.lora.progress.as_ref()),
+            ("voice", self.voice.progress.as_ref()),
+            ("dubbing", self.dubbing.progress.as_ref()),
+        ] {
+            if let Some(progress) = progress {
+                snapshots.push(JobSnapshot::new(kind, progress, now));
+            }
+        }
+        snapshots.extend(
+            self.downloads
+                .values()
+                .map(|download| JobSnapshot::new("download", &download.progress, now)),
+        );
+        snapshots
+    }
+
+    pub fn snapshot(&self, id: &str) -> Option<JobSnapshot> {
+        self.snapshots().into_iter().find(|job| job.id == id)
+    }
+
+    pub fn cancel_by_id(&mut self, id: &str) -> bool {
+        let Some(job) = self.snapshot(id) else {
+            return false;
+        };
+        if !matches!(job.status.as_str(), "queued" | "running") {
+            return false;
+        }
+        match job.kind.as_str() {
+            "canvas" => self.cancel_canvas(),
+            "lora" => self.cancel_lora(),
+            "voice" => self.cancel_voice(),
+            "dubbing" => self.cancel_dubbing(),
+            "download" => {
+                if let Ok(id) = Uuid::parse_str(id) {
+                    self.cancel_download(id);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn has_running_jobs(&self) -> bool {
+        self.canvas
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+            || self
+                .lora
+                .progress
+                .as_ref()
+                .is_some_and(JobProgress::is_running)
+            || self
+                .voice
+                .progress
+                .as_ref()
+                .is_some_and(JobProgress::is_running)
+            || self
+                .dubbing
+                .progress
+                .as_ref()
+                .is_some_and(JobProgress::is_running)
+            || self
+                .downloads
+                .values()
+                .any(|download| download.progress.is_running())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_jobs_track_start_state_and_existing_cancellation_tokens() {
+        let mut jobs = JobsState::default();
+        jobs.start_canvas(CanvasJobSpec::default());
+        assert!(jobs
+            .canvas
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running));
+        assert!(jobs.canvas.pending.is_some());
+        jobs.cancel_canvas();
+        assert!(jobs
+            .canvas
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled()));
+
+        let training = TrainingJob::new(Default::default());
+        let total_steps = training.config.steps;
+        jobs.start_lora(training);
+        assert!(jobs
+            .lora
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running));
+        assert_eq!(
+            jobs.lora.progress.as_ref().map(|progress| progress.status),
+            Some(crate::ui::JobStatus::Queued)
+        );
+        assert_eq!(jobs.lora.telemetry.total_steps, Some(total_steps));
+        assert!(jobs.lora.telemetry.previews.is_empty());
+        jobs.cancel_lora();
+        assert!(jobs
+            .lora
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled()));
+    }
+
+    #[test]
+    fn download_form_preserves_unknown_totals_and_cancel_request() {
+        let mut jobs = JobsState::default();
+        jobs.download_form.model_id = "example-model".into();
+        jobs.download_form.url = "https://huggingface.co/example/model.bin".into();
+        jobs.download_form.destination = "models/example/model.bin".into();
+        jobs.download_form.sha256 = "ab".repeat(32);
+        let id = jobs.start_download().expect("download request");
+        let download = &jobs.downloads[&id];
+        assert_eq!(download.total_bytes, None);
+        assert_eq!(download.progress.fraction, None);
+        assert_eq!(jobs.pending_downloads.len(), 1);
+        jobs.cancel_download(id);
+        assert!(jobs.downloads[&id].cancel_requested);
+        assert!(!jobs.downloads[&id].cancel_sent);
+    }
+
+    #[test]
+    fn voice_start_uses_the_validated_configuration_and_worker_cancellation() {
+        let mut jobs = JobsState::default();
+        let config = VoiceTrainingConfig {
+            voice_name: "Narrator".into(),
+            dataset_dir: "dataset".into(),
+            ..VoiceTrainingConfig::default()
+        };
+        jobs.start_voice(config, PathBuf::from("state/voices"))
+            .expect("voice request");
+        let request = jobs.voice.pending.as_ref().expect("pending request");
+        assert_eq!(request.output_dir, PathBuf::from("state/voices/narrator"));
+        jobs.cancel_voice();
+        assert!(jobs
+            .voice
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled()));
+    }
+}

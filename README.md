@@ -21,7 +21,7 @@ MEAIS Chat merges five integrated workflows into one desktop application, one sh
 - **Desktop shell** built with `eframe` / `egui` (`crates/meais-app`) plus a unified `clap` CLI (`crates/meais-cli`) with `--json` output mode.
 - **100% local & permissive**: licensed under Apache-2.0 with the NO CLAUDE exclusion (LicenseRef-Apache-2.0-NO-CLAUDE), permissive dependencies only, zero cloud telemetry, and zero third-party cloud LLM SDKs.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the workspace crate map and protocol contracts, and [`ATTRIBUTION.md`](ATTRIBUTION.md) for architectural credits and license hygiene.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the workspace crate map and protocol contracts, [`docs/CLI.md`](docs/CLI.md) for terminal control of workflows and the running GUI, and [`ATTRIBUTION.md`](ATTRIBUTION.md) for architectural credits and license hygiene.
 
 ## License
 

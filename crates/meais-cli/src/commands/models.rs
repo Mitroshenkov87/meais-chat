@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
+use meais_core::automode::HardwareCapacity;
+use meais_core::hardware::HardwareProfile;
 use meais_core::license_gate::LicenseGate;
 use meais_core::mdl::{verify_file_sha256, ModelStore};
 use meais_core::MeaisPaths;
@@ -26,6 +28,12 @@ pub async fn run(args: ModelsArgs, paths: &MeaisPaths, json_output: bool) -> Res
             let installed = ModelStore::new(paths.models())
                 .list_installed()
                 .context("listing installed MDL models")?;
+            let vram_gib = HardwareProfile::probe()
+                .ok()
+                .as_ref()
+                .map(HardwareCapacity::from_profile)
+                .map(|capacity| capacity.total_vram_gib)
+                .unwrap_or(0.0);
             let human = if installed.is_empty() {
                 "No installed MDL models".to_owned()
             } else {
@@ -33,12 +41,13 @@ pub async fn run(args: ModelsArgs, paths: &MeaisPaths, json_output: bool) -> Res
                     .iter()
                     .map(|model| {
                         format!(
-                            "{}\t{}\t{:?}\t{}\t{}",
+                            "{}\t{}\t{:?}\t{}\t{}\t{}",
                             model.descriptor.id,
                             model.descriptor.name,
                             model.descriptor.kind,
                             model.descriptor.version,
-                            model.root.display()
+                            model.root.display(),
+                            model.descriptor.fit(vram_gib).label()
                         )
                     })
                     .collect::<Vec<_>>()
@@ -51,6 +60,8 @@ pub async fn run(args: ModelsArgs, paths: &MeaisPaths, json_output: bool) -> Res
                         "root": model.root,
                         "descriptor": model.descriptor,
                         "views": model.views,
+                        "vram_fit": model.descriptor.fit(vram_gib).label(),
+                        "vram_gib": vram_gib,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -63,9 +74,13 @@ pub async fn run(args: ModelsArgs, paths: &MeaisPaths, json_output: bool) -> Res
 
 async fn verify(paths: &MeaisPaths, model_id: String, json_output: bool) -> Result<()> {
     let store = ModelStore::new(paths.models());
-    let descriptor = store.read_model(&model_id).context("reading MDL descriptor")?;
+    let descriptor = store
+        .read_model(&model_id)
+        .context("reading MDL descriptor")?;
     descriptor.validate().context("validating MDL descriptor")?;
-    let root = store.resolve_model_path(&model_id).context("resolving MDL root")?;
+    let root = store
+        .resolve_model_path(&model_id)
+        .context("resolving MDL root")?;
     let mut files = Vec::new();
     for file in descriptor.required_files() {
         let path = root.join(&file.path);
@@ -126,4 +141,3 @@ pub fn paths_value(paths: &MeaisPaths) -> serde_json::Value {
         "gpu_lock": paths.gpu_lock_file(),
     })
 }
-

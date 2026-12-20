@@ -1,0 +1,806 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use meais_core::gpu_lock::GpuLock;
+use meais_core::mdl::{DownloadJob, DownloadProgress};
+use meais_core::worker::{
+    WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerMessage, WorkerRequest, WorkerSpec,
+    WorkerSupervisor,
+};
+use meais_dubbing::{
+    DubbingJobState, DubbingPipeline, DubbingProgressEvent, DubbingTranslator, DubbingWorkerBridge,
+    StageStatus,
+};
+use meais_images::canvas::{CanvasJobResult, CanvasProgressEvent, CanvasWorkerBridge};
+use meais_images::forge::{ForgeTrainingBridge, TrainingProgress, TrainingResult};
+use meais_images::policy::FailClosedAgeEstimator;
+use serde_json::Value;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+#[derive(Default)]
+pub struct JobRuntime {
+    canvas: Option<ActiveJob<CanvasEvent>>,
+    lora: Option<ActiveJob<LoraEvent>>,
+    voice: Option<ActiveJob<VoiceEvent>>,
+    dubbing: Option<ActiveJob<DubbingEvent>>,
+    downloads: BTreeMap<Uuid, ActiveJob<DownloadEvent>>,
+}
+
+struct ActiveJob<T> {
+    receiver: mpsc::UnboundedReceiver<T>,
+}
+
+enum CanvasEvent {
+    Progress(CanvasProgressEvent),
+    Finished(Result<CanvasJobResult, String>),
+}
+
+enum LoraEvent {
+    Progress(TrainingProgress),
+    Finished(Result<TrainingResult, String>),
+}
+
+enum VoiceEvent {
+    Progress(meais_core::worker::WorkerProgress),
+    Finished(Result<VoiceResult, String>),
+}
+
+pub struct VoiceResult {
+    pub output: Value,
+    pub artifacts: Vec<PathBuf>,
+}
+
+enum DubbingEvent {
+    Progress(DubbingProgressEvent),
+    Finished(Box<Result<DubbingJobState, String>>),
+}
+
+enum DownloadEvent {
+    Progress(DownloadProgress),
+    Finished(Box<DownloadFinished>),
+}
+
+struct DownloadFinished {
+    job: Option<DownloadJob>,
+    result: Result<DownloadJob, String>,
+}
+
+impl JobRuntime {
+    pub fn poll(&mut self, state: &mut AppState, runtime: &Runtime) {
+        self.start_canvas(state, runtime);
+        self.start_lora(state, runtime);
+        self.start_voice(state, runtime);
+        self.start_dubbing(state, runtime);
+        self.start_downloads(state, runtime);
+        self.poll_canvas(state);
+        self.poll_lora(state);
+        self.poll_voice(state);
+        self.poll_dubbing(state);
+        self.poll_downloads(state, runtime);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.canvas.is_some()
+            || self.lora.is_some()
+            || self.voice.is_some()
+            || self.dubbing.is_some()
+            || !self.downloads.is_empty()
+    }
+
+    fn start_canvas(&mut self, state: &mut AppState, runtime: &Runtime) {
+        if self.canvas.is_some() {
+            return;
+        }
+        let Some(job) = state.jobs.canvas.pending.take() else {
+            return;
+        };
+        let Some(cancellation) = state.jobs.canvas.cancellation.clone() else {
+            return;
+        };
+        let bridge = CanvasWorkerBridge::new(
+            python_worker_spec("images_worker.py"),
+            job.base_model_id.clone(),
+            GpuLock::from_paths(&state.paths),
+            Arc::new(FailClosedAgeEstimator),
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (progress, mut worker_events) = mpsc::unbounded_channel();
+        let event_sender = sender.clone();
+        runtime.spawn(async move {
+            while let Some(event) = worker_events.recv().await {
+                if event_sender.send(CanvasEvent::Progress(event)).is_err() {
+                    break;
+                }
+            }
+        });
+        runtime.spawn(async move {
+            let result = bridge
+                .run_job(&job, Some(progress), cancellation)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send(CanvasEvent::Finished(result));
+        });
+        self.canvas = Some(ActiveJob { receiver });
+    }
+
+    fn poll_canvas(&mut self, state: &mut AppState) {
+        let mut disconnected = false;
+        let mut finished = false;
+        if let Some(active) = &mut self.canvas {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(CanvasEvent::Progress(event)) => {
+                        if let Some(progress) = &mut state.jobs.canvas.progress {
+                            progress.set_fraction(event.fraction);
+                            progress.set_step(
+                                event
+                                    .message
+                                    .unwrap_or_else(|| humanize_stage(&event.stage)),
+                            );
+                        }
+                    }
+                    Ok(CanvasEvent::Finished(result)) => {
+                        finished = true;
+                        match result {
+                            Ok(result) => {
+                                state.images.gallery.extend(result.artifacts);
+                                state.images.notice = Some("Image generation completed".into());
+                                if let Some(progress) = &mut state.jobs.canvas.progress {
+                                    progress.set_step("Image saved");
+                                    progress.complete(Instant::now());
+                                }
+                                state.success_toast("Image generation completed");
+                            }
+                            Err(error) => {
+                                finish_image_error(
+                                    &mut state.jobs.canvas.progress,
+                                    &error,
+                                    &mut state.images.notice,
+                                );
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected && !finished {
+            finish_image_error(
+                &mut state.jobs.canvas.progress,
+                "The Canvas worker disconnected",
+                &mut state.images.notice,
+            );
+        }
+        if finished || disconnected {
+            self.canvas = None;
+            state.jobs.canvas.cancellation = None;
+        }
+    }
+
+    fn start_lora(&mut self, state: &mut AppState, runtime: &Runtime) {
+        if self.lora.is_some() {
+            return;
+        }
+        let Some(mut job) = state.jobs.lora.pending.take() else {
+            return;
+        };
+        let Some(cancellation) = state.jobs.lora.cancellation.clone() else {
+            return;
+        };
+        let bridge = ForgeTrainingBridge::new(
+            python_worker_spec("images_worker.py"),
+            job.config.base_model.model_id(),
+            GpuLock::from_paths(&state.paths),
+            Arc::new(FailClosedAgeEstimator),
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (progress, mut worker_events) = mpsc::unbounded_channel();
+        let event_sender = sender.clone();
+        runtime.spawn(async move {
+            while let Some(event) = worker_events.recv().await {
+                if event_sender.send(LoraEvent::Progress(event)).is_err() {
+                    break;
+                }
+            }
+        });
+        runtime.spawn(async move {
+            let result = bridge
+                .run_job(&mut job, Some(progress), cancellation)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send(LoraEvent::Finished(result));
+        });
+        self.lora = Some(ActiveJob { receiver });
+    }
+
+    fn poll_lora(&mut self, state: &mut AppState) {
+        let mut disconnected = false;
+        let mut finished = false;
+        if let Some(active) = &mut self.lora {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(LoraEvent::Progress(event)) => {
+                        state.jobs.lora.telemetry.record_progress(
+                            &event.stage,
+                            event.message.as_deref(),
+                            (event.stage == "training").then_some(event.step),
+                            Some(event.total_steps),
+                        );
+                        if let Some(progress) = &mut state.jobs.lora.progress {
+                            progress.set_fraction(event.fraction);
+                            progress.set_step(event.message.unwrap_or_else(|| {
+                                format!(
+                                    "{} · step {}/{}",
+                                    humanize_stage(&event.stage),
+                                    event.step,
+                                    event.total_steps
+                                )
+                            }));
+                        }
+                    }
+                    Ok(LoraEvent::Finished(result)) => {
+                        finished = true;
+                        match result {
+                            Ok(result) => {
+                                state.jobs.lora.telemetry.record_lora_result(
+                                    result.checkpoints.clone(),
+                                    result.previews.clone(),
+                                    &result.output,
+                                );
+                                state.images.lora_file_path = result
+                                    .checkpoints
+                                    .first()
+                                    .map(|path| path.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                state.images.notice = Some(format!(
+                                    "LoRA training completed · {} checkpoint(s)",
+                                    result.checkpoints.len()
+                                ));
+                                if let Some(progress) = &mut state.jobs.lora.progress {
+                                    progress.set_step("Checkpoint saved");
+                                    progress.complete(Instant::now());
+                                }
+                                state.success_toast("LoRA training completed");
+                            }
+                            Err(error) => {
+                                finish_image_error(
+                                    &mut state.jobs.lora.progress,
+                                    &error,
+                                    &mut state.images.notice,
+                                );
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected && !finished {
+            finish_image_error(
+                &mut state.jobs.lora.progress,
+                "The LoRA training worker disconnected",
+                &mut state.images.notice,
+            );
+        }
+        if finished || disconnected {
+            self.lora = None;
+            state.jobs.lora.cancellation = None;
+        }
+    }
+
+    fn start_voice(&mut self, state: &mut AppState, runtime: &Runtime) {
+        if self.voice.is_some() {
+            return;
+        }
+        let Some(request) = state.jobs.voice.pending.take() else {
+            return;
+        };
+        let mut spec = python_worker_spec("books_worker.py");
+        spec.tab = "images/forge/voices".into();
+        spec.model_id = Some(request.config.base_model_id.clone());
+        spec.requires_gpu = true;
+        spec.vram_mb = 12_288;
+        let supervisor =
+            WorkerSupervisor::new(spec).with_gpu_lock(GpuLock::from_paths(&state.paths));
+        let worker_request = WorkerRequest {
+            operation: "books.voice_train".into(),
+            model_id: Some(request.config.base_model_id.clone()),
+            input: serde_json::json!({
+                "dataset": request.config.dataset_dir,
+                "output_dir": request.output_dir,
+                "voice_id": request.config.voice_name,
+                "base_model_id": request.config.base_model_id,
+                "rank": request.config.rank,
+                "alpha": request.config.alpha,
+                "lr": request.config.lr,
+                "epochs": request.config.epochs,
+                "batch_size": request.config.batch_size,
+                "grad_accum": request.config.grad_accum,
+                "adapter_scale": request.config.adapter_scale,
+            }),
+            parameters: Default::default(),
+        };
+        let cancellation = request.cancellation;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        runtime.spawn(async move {
+            let result =
+                run_voice_worker(supervisor, worker_request, cancellation, sender.clone()).await;
+            let _ = sender.send(VoiceEvent::Finished(result));
+        });
+        self.voice = Some(ActiveJob { receiver });
+    }
+
+    fn poll_voice(&mut self, state: &mut AppState) {
+        let mut disconnected = false;
+        let mut finished = false;
+        if let Some(active) = &mut self.voice {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(VoiceEvent::Progress(event)) => {
+                        let stage = event.stage.as_deref().unwrap_or("training");
+                        state.jobs.voice.telemetry.record_progress(
+                            stage,
+                            event.message.as_deref(),
+                            None,
+                            None,
+                        );
+                        if let Some(progress) = &mut state.jobs.voice.progress {
+                            progress.set_fraction(event.fraction);
+                            progress.set_step(event.message.unwrap_or_else(|| {
+                                humanize_stage(event.stage.as_deref().unwrap_or("training"))
+                            }));
+                        }
+                    }
+                    Ok(VoiceEvent::Finished(result)) => {
+                        finished = true;
+                        match result {
+                            Ok(result) => {
+                                state
+                                    .jobs
+                                    .voice
+                                    .telemetry
+                                    .record_voice_result(&result.output);
+                                state.voices.manifest_path = result
+                                    .output
+                                    .get("manifest_path")
+                                    .and_then(Value::as_str)
+                                    .map(PathBuf::from)
+                                    .or_else(|| result.artifacts.last().cloned());
+                                state.voices.notice = Some(
+                                    if result.output.get("dry_run").and_then(Value::as_bool)
+                                        == Some(true)
+                                    {
+                                        "Voice worker completed in CPU baseline mode".into()
+                                    } else {
+                                        "Voice training completed".into()
+                                    },
+                                );
+                                if let Some(progress) = &mut state.jobs.voice.progress {
+                                    progress.set_step("Voice adapter artifacts saved");
+                                    progress.complete(Instant::now());
+                                }
+                                state.success_toast("Voice training completed");
+                            }
+                            Err(error) => {
+                                finish_voice_error(state, &error);
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected && !finished {
+            finish_voice_error(state, "The voice training worker disconnected");
+        }
+        if finished || disconnected {
+            self.voice = None;
+            state.jobs.voice.cancellation = None;
+        }
+    }
+
+    fn start_dubbing(&mut self, state: &mut AppState, runtime: &Runtime) {
+        if self.dubbing.is_some() {
+            return;
+        }
+        let Some(checkpoint) = state.jobs.dubbing.pending_checkpoint.take() else {
+            return;
+        };
+        let Some(cancellation) = state.jobs.dubbing.cancellation.clone() else {
+            return;
+        };
+        let worker = DubbingWorkerBridge::new(
+            python_worker_spec("dubbing_worker.py"),
+            GpuLock::from_paths(&state.paths),
+        );
+        let translator = DubbingTranslator::local(format!(
+            "http://{}:{}",
+            state.chat.sidecar_config.host, state.chat.sidecar_config.port
+        ));
+        let pipeline = match translator.with_options(state.dubbing.translation_options) {
+            Ok(translator) => DubbingPipeline::new(translator, worker),
+            Err(error) => {
+                state.dubbing.notice = Some(error.to_string());
+                if let Some(progress) = &mut state.jobs.dubbing.progress {
+                    progress.fail(error.to_string(), Instant::now());
+                }
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let progress = sender.clone();
+        runtime.spawn(async move {
+            let result = pipeline
+                .resume_with_progress(checkpoint, cancellation, move |event| {
+                    let _ = progress.send(DubbingEvent::Progress(event));
+                })
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send(DubbingEvent::Finished(Box::new(result)));
+        });
+        self.dubbing = Some(ActiveJob { receiver });
+    }
+
+    fn poll_dubbing(&mut self, state: &mut AppState) {
+        let mut disconnected = false;
+        let mut finished = false;
+        if let Some(active) = &mut self.dubbing {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(DubbingEvent::Progress(event)) => {
+                        if let Some(progress) = &mut state.jobs.dubbing.progress {
+                            progress.set_fraction(event.fraction);
+                            progress.set_step(event.message.clone().unwrap_or_else(|| {
+                                format!(
+                                    "{} · {:.1}%",
+                                    humanize_stage(&format!("{:?}", event.stage)),
+                                    event.percentage
+                                )
+                            }));
+                        }
+                        if event.status != StageStatus::Running {
+                            if let Ok(job) =
+                                DubbingJobState::load(state.dubbing.checkpoint_path.trim())
+                            {
+                                state.dubbing.state = Some(job);
+                            }
+                        } else if let Some(job) = &mut state.dubbing.state {
+                            job.current_stage = event.stage;
+                            let completed = job
+                                .stages
+                                .iter()
+                                .filter(|record| record.status == StageStatus::Completed)
+                                .count() as f32;
+                            let stage_fraction = (event.fraction
+                                * meais_dubbing::PIPELINE_STAGES.len() as f32
+                                - completed)
+                                .clamp(0.0, 1.0);
+                            if let Some(record) = job
+                                .stages
+                                .iter_mut()
+                                .find(|record| record.stage == event.stage)
+                            {
+                                record.status = event.status;
+                                record.fraction = stage_fraction;
+                                record.message = event.message;
+                            }
+                        }
+                    }
+                    Ok(DubbingEvent::Finished(result)) => {
+                        finished = true;
+                        match *result {
+                            Ok(job) => {
+                                state.dubbing.state = Some(job);
+                                state.dubbing.notice = Some("Dubbing pipeline completed".into());
+                                if let Some(progress) = &mut state.jobs.dubbing.progress {
+                                    progress.set_step("Dubbed video saved");
+                                    progress.complete(Instant::now());
+                                }
+                                state.success_toast("Dubbing pipeline completed");
+                            }
+                            Err(error) => {
+                                if let Ok(job) =
+                                    DubbingJobState::load(state.dubbing.checkpoint_path.trim())
+                                {
+                                    state.dubbing.state = Some(job);
+                                }
+                                state.dubbing.notice = Some(error.clone());
+                                if let Some(progress) = &mut state.jobs.dubbing.progress {
+                                    if error.to_ascii_lowercase().contains("cancel") {
+                                        progress.cancel(Instant::now());
+                                    } else {
+                                        progress.fail(error, Instant::now());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected && !finished {
+            state.dubbing.notice = Some("The dubbing worker disconnected".into());
+            if let Some(progress) = &mut state.jobs.dubbing.progress {
+                progress.fail("The dubbing worker disconnected", Instant::now());
+            }
+        }
+        if finished || disconnected {
+            self.dubbing = None;
+            state.jobs.dubbing.cancellation = None;
+        }
+    }
+
+    fn start_downloads(&mut self, state: &mut AppState, runtime: &Runtime) {
+        for job in std::mem::take(&mut state.jobs.pending_downloads) {
+            let id = job.id;
+            let queue = state.jobs.download_queue.clone();
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let (progress_sender, mut progress_receiver) = mpsc::channel(16);
+            let event_sender = sender.clone();
+            runtime.spawn(async move {
+                while let Some(progress) = progress_receiver.recv().await {
+                    if event_sender
+                        .send(DownloadEvent::Progress(progress))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            runtime.spawn(async move {
+                queue.enqueue(job).await;
+                let result = queue
+                    .run(id, Some(progress_sender))
+                    .await
+                    .map_err(|error| error.to_string());
+                let job = queue.job(id).await;
+                let _ = sender.send(DownloadEvent::Finished(Box::new(DownloadFinished {
+                    job,
+                    result,
+                })));
+            });
+            self.downloads.insert(id, ActiveJob { receiver });
+        }
+    }
+
+    fn poll_downloads(&mut self, state: &mut AppState, runtime: &Runtime) {
+        let cancelled = state
+            .jobs
+            .downloads
+            .values_mut()
+            .filter(|download| {
+                download.cancel_requested && !download.cancel_sent && download.progress.is_running()
+            })
+            .map(|download| {
+                download.cancel_sent = true;
+                download.job.id
+            })
+            .collect::<Vec<_>>();
+        for id in cancelled {
+            let queue = state.jobs.download_queue.clone();
+            runtime.spawn(async move {
+                let _ = queue.cancel(id).await;
+            });
+        }
+
+        let mut completed = Vec::new();
+        for (id, active) in &mut self.downloads {
+            let mut disconnected = false;
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(DownloadEvent::Progress(event)) => {
+                        if let Some(download) = state.jobs.downloads.get_mut(id) {
+                            download.downloaded_bytes = event.downloaded_bytes;
+                            download.total_bytes = event.total_bytes;
+                            if let Some(total) = event.total_bytes.filter(|total| *total > 0) {
+                                download
+                                    .progress
+                                    .set_fraction(event.downloaded_bytes as f32 / total as f32);
+                                download.progress.set_step(format!(
+                                    "{} of {}",
+                                    format_bytes(event.downloaded_bytes),
+                                    format_bytes(total)
+                                ));
+                            } else {
+                                download.progress.set_indeterminate();
+                                download.progress.set_step(format!(
+                                    "{} downloaded · total unknown",
+                                    format_bytes(event.downloaded_bytes)
+                                ));
+                            }
+                        }
+                    }
+                    Ok(DownloadEvent::Finished(finished)) => {
+                        let DownloadFinished { job, result } = *finished;
+                        if let Some(download) = state.jobs.downloads.get_mut(id) {
+                            if let Some(job) = job {
+                                download.downloaded_bytes = job.downloaded_bytes;
+                                download.total_bytes = job.expected_size;
+                                download.job = job;
+                            }
+                            match result {
+                                Ok(_) => {
+                                    download.progress.set_step("Download verified");
+                                    download.progress.complete(Instant::now());
+                                    state.models.notice = Some(format!(
+                                        "Downloaded and verified {}",
+                                        download.job.destination.display()
+                                    ));
+                                }
+                                Err(error) => {
+                                    if download.cancel_requested
+                                        || error.to_ascii_lowercase().contains("cancel")
+                                    {
+                                        download.progress.cancel(Instant::now());
+                                    } else {
+                                        download.progress.fail(error.clone(), Instant::now());
+                                    }
+                                    state.models.notice = Some(error);
+                                }
+                            }
+                        }
+                        completed.push(*id);
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                if let Some(download) = state.jobs.downloads.get_mut(id) {
+                    download
+                        .progress
+                        .fail("The download worker disconnected", Instant::now());
+                }
+                completed.push(*id);
+            }
+        }
+        for id in completed {
+            self.downloads.remove(&id);
+        }
+    }
+}
+
+fn finish_image_error(
+    progress: &mut Option<crate::ui::JobProgress>,
+    error: &str,
+    notice: &mut Option<String>,
+) {
+    *notice = Some(error.to_owned());
+    if let Some(progress) = progress {
+        if error.to_ascii_lowercase().contains("cancel") {
+            progress.cancel(Instant::now());
+        } else {
+            progress.fail(error, Instant::now());
+        }
+    }
+}
+
+fn finish_voice_error(state: &mut AppState, error: &str) {
+    state.voices.error = Some(error.to_owned());
+    if let Some(progress) = &mut state.jobs.voice.progress {
+        if error.to_ascii_lowercase().contains("cancel") {
+            progress.cancel(Instant::now());
+        } else {
+            progress.fail(error, Instant::now());
+        }
+    }
+}
+
+async fn run_voice_worker(
+    supervisor: WorkerSupervisor,
+    request: WorkerRequest,
+    cancellation: meais_chat_engine::CancellationToken,
+    progress: mpsc::UnboundedSender<VoiceEvent>,
+) -> Result<VoiceResult, String> {
+    let envelope = WorkerEnvelope::request(request);
+    let mut handle = supervisor
+        .spawn(envelope)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut result = None;
+    loop {
+        let event = tokio::select! {
+            _ = cancellation.cancelled() => {
+                let _ = handle.cancel_and_wait().await;
+                return Err("The operation was cancelled".into());
+            }
+            event = handle.recv() => event,
+        };
+        match event {
+            Some(WorkerEvent::Message(envelope)) => match envelope.message {
+                WorkerMessage::Progress(event) => {
+                    let _ = progress.send(VoiceEvent::Progress(event));
+                }
+                WorkerMessage::Result(result_message) => {
+                    result = Some(VoiceResult {
+                        output: result_message.output,
+                        artifacts: result_message.artifacts,
+                    });
+                }
+                WorkerMessage::Error(error) => {
+                    return Err(format!("{}: {}", error.code, error.message));
+                }
+                WorkerMessage::Cancel(cancel) => {
+                    return Err(cancel
+                        .reason
+                        .unwrap_or_else(|| "The operation was cancelled".into()));
+                }
+                WorkerMessage::Request(_) => {
+                    return Err("The voice worker emitted an unexpected request".into());
+                }
+                WorkerMessage::Log(_) => {}
+            },
+            Some(WorkerEvent::Exited(WorkerExitCode::Ok)) => {
+                return result.ok_or_else(|| "The voice worker returned no result".into());
+            }
+            Some(WorkerEvent::Exited(WorkerExitCode::Cancelled)) => {
+                return Err("The operation was cancelled".into());
+            }
+            Some(WorkerEvent::Exited(code)) => {
+                return Err(format!("The voice worker exited with code {}", code.code()));
+            }
+            None => return Err("The voice worker event stream ended unexpectedly".into()),
+        }
+    }
+}
+
+fn python_worker_spec(script: &str) -> WorkerSpec {
+    let directory = std::env::var_os("MEAIS_WORKERS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("workers"));
+    let mut spec = WorkerSpec::new("python3");
+    spec.args
+        .push(directory.join(script).to_string_lossy().into_owned());
+    spec
+}
+
+fn humanize_stage(stage: &str) -> String {
+    let stage = stage.replace(['_', '-'], " ");
+    let mut characters = stage.chars();
+    characters
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + characters.as_str())
+        .unwrap_or_else(|| "Working".into())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}

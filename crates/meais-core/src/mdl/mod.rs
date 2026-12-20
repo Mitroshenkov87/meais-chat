@@ -32,15 +32,15 @@ pub use onnx_prebuilt::{
     OnnxRuntime,
 };
 pub use repair::{
-    cleanup_store, repair_store, verify_installed_files, CleanupEntry, CleanupKind,
-    CleanupOptions, CleanupReport, InstalledFileReport, InstalledFileState, RepairFile,
-    RepairOptions, RepairReport, RepairState,
+    cleanup_store, repair_store, verify_installed_files, CleanupEntry, CleanupKind, CleanupOptions,
+    CleanupReport, InstalledFileReport, InstalledFileState, RepairFile, RepairOptions,
+    RepairReport, RepairState,
 };
 pub use safety::{validate_download_url, SafetyPolicy, UrlGuard, DEFAULT_HOST_SUFFIXES};
 pub use store::{InstalledModel, ModelCatalog, ModelFolderView, ModelStore};
 pub use suite_index::{
-    ModelFit, SuiteCatalog, SuiteIndex, SuiteIndexEntry, SuiteMirror, SuiteMirrorKind, SuiteModel,
-    SuiteModelDescriptor, SuiteModelFile, SuiteTier,
+    model_fit, ModelFit, SuiteCatalog, SuiteIndex, SuiteIndexEntry, SuiteMirror, SuiteMirrorKind,
+    SuiteModel, SuiteModelDescriptor, SuiteModelFile, SuiteTier,
 };
 pub use types::{
     AppModelsManifest, LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelRequirement,

@@ -6,6 +6,7 @@ pub mod likeness;
 pub mod lora_record;
 pub mod safetensors;
 pub mod training;
+pub mod validation;
 
 pub use caption::{CaptionQueue, CaptionStatus, CaptionTask, CaptionWorkerBridge};
 pub use crops::{
@@ -24,3 +25,4 @@ pub use training::{
     AdultTestPrompts, BaseModelKind, ForgeTrainingBridge, LoraTrainingConfig, LoraTrainingMode,
     SourceLoraInfo, TrainingJob, TrainingJobState, TrainingProgress, TrainingResult,
 };
+pub use validation::{forge_validation_rows, ValidationRow, ValidationStatus};

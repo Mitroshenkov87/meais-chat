@@ -1,17 +1,20 @@
-use egui::{CollapsingHeader, Color32, Frame, Label, RichText, ScrollArea, Stroke, TextEdit};
+use egui::{CollapsingHeader, Frame, Label, RichText, ScrollArea, TextEdit};
 use meais_core::automode::HardwareCapacity;
-use meais_core::mdl::{InstalledModel, ModelFit, SuiteModelDescriptor};
+use meais_core::mdl::InstalledModel;
 use tokio::runtime::Runtime;
 
-use crate::icons::{icon_button, OrbIcon};
+use crate::icons::{icon_button_with_shortcut, OrbIcon};
+use crate::jobs::JobsState;
+use crate::shortcuts::ShortcutId;
 use crate::state::{
     HardwareSnapshot, ImagesViewState, ModelForgeTab, RightPanelViewState, StudioTab,
     VoiceTrainingState,
 };
 use crate::theme::{
-    pill, section_header, show_card, BORDER, ELEVATED, ERROR, HONEY_HOVER, RADIUS_SMALL, SPACE_1,
-    SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    pill, section_header, show_card, ELEVATED, ERROR, HONEY_HOVER, RADIUS_SMALL, SPACE_1, SPACE_2,
+    SPACE_3, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui::{model_card, ModelCardAction, ModelCardData};
 
 #[allow(clippy::too_many_arguments)]
 pub fn show(
@@ -23,18 +26,23 @@ pub fn show(
     images: &ImagesViewState,
     voices: &VoiceTrainingState,
     installed: &[InstalledModel],
+    jobs: &mut JobsState,
+    reduced_motion: bool,
     runtime: &Runtime,
 ) {
     state.poll_hf(runtime, hf_pipeline_tag(active_tab, forge_tab));
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Setup guide")
-                .size(18.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
+        section_header(ui, "Setup guide", None);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, OrbIcon::Collapse, "Collapse setup guide", false).clicked() {
+            if icon_button_with_shortcut(
+                ui,
+                OrbIcon::Collapse,
+                "Collapse setup guide",
+                false,
+                ShortcutId::ToggleSetupGuide,
+            )
+            .clicked()
+            {
                 state.collapsed = true;
             }
         });
@@ -51,7 +59,16 @@ pub fn show(
                 automatic_summary(ui, state, active_tab, forge_tab, images, voices);
             }
             ui.add_space(SPACE_3);
-            model_sources(ui, state, hardware, installed, active_tab, forge_tab);
+            model_sources(
+                ui,
+                state,
+                hardware,
+                installed,
+                jobs,
+                reduced_motion,
+                active_tab,
+                forge_tab,
+            );
         });
 }
 
@@ -200,11 +217,14 @@ fn automatic_summary(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_sources(
     ui: &mut egui::Ui,
     state: &mut RightPanelViewState,
     hardware: &HardwareSnapshot,
     installed: &[InstalledModel],
+    jobs: &mut JobsState,
+    reduced_motion: bool,
     active_tab: StudioTab,
     forge_tab: ModelForgeTab,
 ) {
@@ -263,7 +283,29 @@ fn model_sources(
                                     || model.descriptor.id.to_ascii_lowercase().contains(&query)
                                     || model.descriptor.task.to_ascii_lowercase().contains(&query)
                             }) {
-                                suite_model_row(ui, &model.descriptor, vram_gib, installed);
+                                let download = jobs
+                                    .downloads
+                                    .values()
+                                    .find(|download| download.job.model_id == model.descriptor.id);
+                                let action = model_card(
+                                    ui,
+                                    ModelCardData {
+                                        name: &model.descriptor.display_name,
+                                        id: &model.descriptor.id,
+                                        detail: &model.descriptor.task,
+                                        size_bytes: model.descriptor.size_bytes(),
+                                        fit: model.descriptor.fit(vram_gib),
+                                        installed: installed.iter().any(|installed| {
+                                            installed.descriptor.id == model.descriptor.id
+                                        }),
+                                        selected: false,
+                                        reduced_motion,
+                                        download,
+                                    },
+                                );
+                                if let Some(ModelCardAction::CancelDownload(id)) = action {
+                                    jobs.cancel_download(id);
+                                }
                                 ui.add_space(SPACE_2);
                             }
                         });
@@ -341,82 +383,6 @@ fn model_sources(
                 });
         }
     });
-}
-
-fn suite_model_row(
-    ui: &mut egui::Ui,
-    descriptor: &SuiteModelDescriptor,
-    vram_gib: f64,
-    installed: &[InstalledModel],
-) {
-    Frame::new()
-        .fill(ELEVATED)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(RADIUS_SMALL)
-        .inner_margin(SPACE_2)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    Label::new(
-                        RichText::new(&descriptor.display_name)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    )
-                    .wrap(),
-                );
-                fit_badge(ui, descriptor.fit(vram_gib));
-            });
-            ui.add(
-                Label::new(
-                    RichText::new(&descriptor.id)
-                        .monospace()
-                        .small()
-                        .color(TEXT_SECONDARY),
-                )
-                .wrap(),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "{} · min {:.1} GiB · recommended {:.1} GiB",
-                    descriptor.task,
-                    descriptor.tier.min_vram_gib,
-                    descriptor.tier.recommended_vram_gib
-                ))
-                .small(),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&descriptor.license)
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-                for mirror in &descriptor.mirrors {
-                    pill(ui, mirror.kind.label());
-                }
-                if installed
-                    .iter()
-                    .any(|model| model.descriptor.id == descriptor.id)
-                {
-                    pill(ui, "installed");
-                }
-            });
-        });
-}
-
-fn fit_badge(ui: &mut egui::Ui, fit: ModelFit) {
-    let color: Color32 = match fit {
-        ModelFit::Fits => SUCCESS,
-        ModelFit::Tight => WARNING,
-        ModelFit::TooLarge => ERROR,
-    };
-    Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0_f32, color))
-        .corner_radius(RADIUS_SMALL)
-        .inner_margin(egui::Margin::symmetric(SPACE_1 as i8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(fit.label()).small().color(color));
-        });
 }
 
 fn hf_pipeline_tag(active_tab: StudioTab, forge_tab: ModelForgeTab) -> Option<&'static str> {
