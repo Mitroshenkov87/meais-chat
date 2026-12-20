@@ -49,6 +49,29 @@ enum ChatEvent {
     Finished(Result<String, String>),
 }
 
+fn ellipsize_to_width(ui: &egui::Ui, text: &str, max_width: f32, font_id: egui::FontId) -> String {
+    let width = |value: &str| {
+        ui.painter()
+            .layout_no_wrap(value.to_owned(), font_id.clone(), TEXT_PRIMARY)
+            .size()
+            .x
+    };
+    if width(text) <= max_width {
+        return text.to_owned();
+    }
+    if width("…") > max_width {
+        return String::new();
+    }
+    for length in (0..text.chars().count()).rev() {
+        let prefix = text.chars().take(length).collect::<String>();
+        let candidate = format!("{}…", prefix.trim_end());
+        if width(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_owned()
+}
+
 impl MeaisApp {
     pub fn new(
         creation: &eframe::CreationContext<'_>,
@@ -379,29 +402,50 @@ impl MeaisApp {
                     .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_2 as i8)),
             )
             .show(ui, |ui| {
+                ui.set_clip_rect(ui.max_rect());
                 ui.horizontal_top(|ui| {
+                    let row_width = ui.available_width();
+                    let title_width = (row_width - 280.0)
+                        .clamp(120.0, 320.0)
+                        .min((row_width - 80.0).max(0.0));
                     let (title_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(320.0, 40.0), egui::Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(title_width, 40.0), egui::Sense::hover());
+                    let title = self.state.active_tab.title(language);
+                    let title_font = egui::FontId::proportional(TypeRole::PageTitle.size());
+                    let title = ellipsize_to_width(ui, title, title_width, title_font.clone());
                     ui.painter().text(
                         title_rect.left_top(),
                         egui::Align2::LEFT_TOP,
-                        self.state.active_tab.title(language),
-                        egui::FontId::proportional(TypeRole::PageTitle.size()),
+                        title,
+                        title_font,
                         TEXT_PRIMARY,
+                    );
+                    let subtitle = self.state.active_tab.subtitle(language);
+                    let subtitle = ellipsize_to_width(
+                        ui,
+                        subtitle,
+                        title_width,
+                        egui::FontId::proportional(12.0),
                     );
                     ui.painter().text(
                         title_rect.left_top() + Vec2::new(0.0, 24.0),
                         egui::Align2::LEFT_TOP,
-                        self.state.active_tab.subtitle(language),
+                        subtitle,
                         egui::FontId::proportional(12.0),
                         TEXT_SECONDARY,
                     );
-                    ui.separator();
-                    let command = crate::icons::icon_text_button(
-                        ui,
-                        OrbIcon::Search,
-                        t(language, "Quick command"),
-                    );
+                    if row_width >= 560.0 {
+                        ui.separator();
+                    }
+                    let command = if row_width >= 1000.0 {
+                        crate::icons::icon_text_button(
+                            ui,
+                            OrbIcon::Search,
+                            t(language, "Quick command"),
+                        )
+                    } else {
+                        icon_button(ui, OrbIcon::Search, t(language, "Quick command"), false)
+                    };
                     if shortcut_tooltip(
                         command,
                         t(language, "Search studios, settings, and actions"),
@@ -428,24 +472,35 @@ impl MeaisApp {
                         {
                             self.state.set_right_panel_collapsed(open);
                         }
-                        pill(
-                            ui,
-                            format!(
-                                "{} · {}",
-                                DEFAULT_MODEL_ID,
+                        if row_width >= 760.0 {
+                            pill(
+                                ui,
                                 message(
                                     language,
-                                    &format!("Sidecar {:?}", self.state.chat.sidecar_status)
-                                )
-                            ),
-                        );
-                        pill(
-                            ui,
+                                    &format!("{} handoffs", self.state.cross_tab.dispatched.len()),
+                                ),
+                            );
+                        }
+                        let status = format!(
+                            "{} · {}",
+                            DEFAULT_MODEL_ID,
                             message(
                                 language,
-                                &format!("{} handoffs", self.state.cross_tab.dispatched.len()),
-                            ),
+                                &format!("Sidecar {:?}", self.state.chat.sidecar_status)
+                            )
                         );
+                        let available_width = ui.available_width();
+                        if available_width >= SPACE_4 {
+                            let text_width = (available_width - 2.0 * SPACE_2 - 2.0).max(0.0);
+                            let font_id = egui::FontId::proportional(11.0);
+                            let text = ellipsize_to_width(ui, &status, text_width, font_id.clone());
+                            let text = if text == status {
+                                text
+                            } else {
+                                ellipsize_to_width(ui, DEFAULT_MODEL_ID, text_width, font_id)
+                            };
+                            pill(ui, text).on_hover_text(status);
+                        }
                     });
                 });
             });
