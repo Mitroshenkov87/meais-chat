@@ -199,7 +199,7 @@ fn is_supported_image(path: &Path) -> bool {
     )
 }
 
-fn technical_issues(image: &DynamicImage) -> Vec<TechnicalIssue> {
+pub(crate) fn technical_issues(image: &DynamicImage) -> Vec<TechnicalIssue> {
     let mut issues = Vec::new();
     let (width, height) = image.dimensions();
     if width.min(height) < MIN_IMAGE_SIDE {

@@ -12,6 +12,7 @@ use crate::{ImagesError, Result};
 
 pub const DEFAULT_BASE_MODEL_ID: &str = "z-image-turbo-fp8";
 pub const ENLARGE_CLI_PROGRAM: &str = "meais-enlarge-cli";
+pub const MAX_OUTPAINT_SIDE: u32 = 16_384;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +22,8 @@ pub enum GenerationMode {
     Img2Img,
     Inpaint,
     RegionRefine,
+    Restyle,
+    Outpaint,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +156,18 @@ impl LoraStackEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImageSize {
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegionRefineSpec {
     pub x: u32,
@@ -214,8 +229,11 @@ pub struct CanvasJobSpec {
     pub sampler: SamplerConfig,
     pub loras: Vec<LoraStackEntry>,
     pub source_image: Option<PathBuf>,
+    pub source_dimensions: Option<ImageSize>,
     pub mask_image: Option<PathBuf>,
     pub region_refine: Option<RegionRefineSpec>,
+    pub restyle_strength_percent: Option<u8>,
+    pub outpaint_target_size: Option<ImageSize>,
     pub output_format: OutputFormat,
     pub metadata: bool,
     pub adult_context: AdultContext,
@@ -236,8 +254,11 @@ impl Default for CanvasJobSpec {
             sampler: SamplerConfig::default(),
             loras: Vec::new(),
             source_image: None,
+            source_dimensions: None,
             mask_image: None,
             region_refine: None,
+            restyle_strength_percent: None,
+            outpaint_target_size: None,
             output_format: OutputFormat::Webp,
             metadata: false,
             adult_context: AdultContext::General,
@@ -264,6 +285,36 @@ impl CanvasJobSpec {
         }
     }
 
+    pub fn for_restyle(
+        prompt: impl Into<String>,
+        source_image: impl Into<PathBuf>,
+        strength_percent: u8,
+    ) -> Self {
+        Self {
+            mode: GenerationMode::Restyle,
+            prompt: prompt.into(),
+            source_image: Some(source_image.into()),
+            restyle_strength_percent: Some(strength_percent),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_outpaint(
+        prompt: impl Into<String>,
+        source_image: impl Into<PathBuf>,
+        target_size: ImageSize,
+    ) -> Self {
+        Self {
+            mode: GenerationMode::Outpaint,
+            prompt: prompt.into(),
+            source_image: Some(source_image.into()),
+            outpaint_target_size: Some(target_size),
+            width: target_size.width,
+            height: target_size.height,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.prompt.trim().is_empty() {
             return Err(ImagesError::invalid_input(
@@ -284,7 +335,11 @@ impl CanvasJobSpec {
         }
         if matches!(
             self.mode,
-            GenerationMode::Img2Img | GenerationMode::Inpaint | GenerationMode::RegionRefine
+            GenerationMode::Img2Img
+                | GenerationMode::Inpaint
+                | GenerationMode::RegionRefine
+                | GenerationMode::Restyle
+                | GenerationMode::Outpaint
         ) && self.source_image.is_none()
         {
             return Err(ImagesError::invalid_input(
@@ -311,6 +366,53 @@ impl CanvasJobSpec {
                     "Canvas job",
                     "region refinement must preserve the original image seed",
                 ));
+            }
+        }
+        if self.mode == GenerationMode::Restyle {
+            let strength = self.restyle_strength_percent.ok_or_else(|| {
+                ImagesError::invalid_input(
+                    "Canvas restyle",
+                    "restyle strength is required",
+                )
+            })?;
+            if !(1..=100).contains(&strength) {
+                return Err(ImagesError::invalid_input(
+                    "Canvas restyle",
+                    "restyle strength must be between 1 and 100 percent",
+                ));
+            }
+        }
+        if self.mode == GenerationMode::Outpaint {
+            let target = self.outpaint_target_size.ok_or_else(|| {
+                ImagesError::invalid_input(
+                    "Canvas outpaint",
+                    "an outpaint target size is required",
+                )
+            })?;
+            if target.width == 0
+                || target.height == 0
+                || target.width > MAX_OUTPAINT_SIDE
+                || target.height > MAX_OUTPAINT_SIDE
+            {
+                return Err(ImagesError::invalid_input(
+                    "Canvas outpaint",
+                    format!("target dimensions must be between 1 and {MAX_OUTPAINT_SIDE} pixels"),
+                ));
+            }
+            let source = self.source_dimensions.or_else(|| {
+                self.source_image
+                    .as_ref()
+                    .filter(|path| path.is_file())
+                    .and_then(|path| image::image_dimensions(path).ok())
+                    .map(|(width, height)| ImageSize::new(width, height))
+            });
+            if let Some(source) = source {
+                if target.width < source.width || target.height < source.height {
+                    return Err(ImagesError::invalid_input(
+                        "Canvas outpaint",
+                        "target dimensions must not be smaller than the source image",
+                    ));
+                }
             }
         }
         Ok(())
@@ -411,8 +513,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        CanvasJobSpec, EnlargeUpscaleRequest, GenerationMode, OutputFormat, RegionRefineSpec,
-        DEFAULT_BASE_MODEL_ID,
+        CanvasJobSpec, EnlargeUpscaleRequest, GenerationMode, ImageSize, OutputFormat,
+        RegionRefineSpec, DEFAULT_BASE_MODEL_ID, MAX_OUTPAINT_SIDE,
     };
 
     #[test]
@@ -447,6 +549,34 @@ mod tests {
         assert!(job.validate().is_err());
         job.mask_image = Some(PathBuf::from("mask.webp"));
         job.validate().expect("valid inpaint job");
+    }
+
+    #[test]
+    fn restyle_requires_a_source_and_bounded_strength() {
+        let mut job = CanvasJobSpec::for_restyle("watercolour", "source.webp", 55);
+        job.validate().expect("valid restyle job");
+        job.restyle_strength_percent = Some(0);
+        assert!(job.validate().is_err());
+        job.restyle_strength_percent = None;
+        assert!(job.validate().is_err());
+        job.restyle_strength_percent = Some(55);
+        job.source_image = None;
+        assert!(job.validate().is_err());
+    }
+
+    #[test]
+    fn outpaint_validates_target_against_known_source_dimensions() {
+        let mut job = CanvasJobSpec::for_outpaint(
+            "extend the landscape",
+            "source.webp",
+            ImageSize::new(1280, 768),
+        );
+        job.source_dimensions = Some(ImageSize::new(1024, 512));
+        job.validate().expect("valid outpaint job");
+        job.outpaint_target_size = Some(ImageSize::new(1000, 768));
+        assert!(job.validate().is_err());
+        job.outpaint_target_size = Some(ImageSize::new(MAX_OUTPAINT_SIDE + 1, 768));
+        assert!(job.validate().is_err());
     }
 
     #[test]

@@ -1,11 +1,20 @@
 pub mod caption;
+pub mod crops;
 pub mod dataset;
+pub mod export;
 pub mod likeness;
 pub mod lora_record;
+pub mod safetensors;
 pub mod training;
 
 pub use caption::{CaptionQueue, CaptionStatus, CaptionTask, CaptionWorkerBridge};
+pub use crops::{
+    image_id, import_photo, prepare_dataset, prepare_dataset_with_hints, prepared_path, probe_webp,
+    CropKind, FaceHint, ImportedPhoto, PhotoSource, PrepareReport, PreparedCrop, PreparedFormat,
+    PreparedPhoto, SkippedPhoto, WebPInfo,
+};
 pub use dataset::{scan_dataset, DatasetEntry, DatasetManifest, DatasetMode, TechnicalIssue};
+pub use export::{export_lora, LoraExport, LoraExportManifest, LoraExportProject};
 pub use likeness::{
     evaluate_checkpoints, CheckpointEvaluation, CheckpointQualityReport, EvaluationVariant,
     LikenessSample, PersonLikenessPreset, QualityGateConfig, QualityGateReport,

@@ -5,6 +5,7 @@ pub mod license_gate;
 pub mod mdl;
 pub mod paths;
 pub mod provenance;
+pub mod thermal;
 pub mod theme;
 pub mod worker;
 

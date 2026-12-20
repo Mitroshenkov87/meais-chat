@@ -247,7 +247,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{CanvasProgressEvent, CanvasWorkerBridge, CANVAS_OPERATION};
-    use crate::canvas::spec::CanvasJobSpec;
+    use crate::canvas::spec::{CanvasJobSpec, ImageSize};
     use crate::policy::{AdultContext, AgeEstimator, ImageAgeAssessment};
     use crate::Result;
 
@@ -275,6 +275,28 @@ mod tests {
         assert_eq!(request.operation, CANVAS_OPERATION);
         assert_eq!(request.model_id.as_deref(), Some("z-image-turbo-fp8"));
         assert_eq!(request.input["seed"].as_u64(), Some(job.seed));
+    }
+
+    #[test]
+    fn restyle_and_outpaint_parameters_reach_the_worker_json() {
+        let restyle = CanvasJobSpec::for_restyle("pencil drawing", "source.webp", 65);
+        let request = bridge(30.0)
+            .worker_request(&restyle)
+            .expect("restyle request");
+        assert_eq!(request.input["mode"].as_str(), Some("restyle"));
+        assert_eq!(request.input["restyle_strength_percent"].as_u64(), Some(65));
+
+        let outpaint = CanvasJobSpec::for_outpaint(
+            "extend the scene",
+            "source.webp",
+            ImageSize::new(1536, 1024),
+        );
+        let request = bridge(30.0)
+            .worker_request(&outpaint)
+            .expect("outpaint request");
+        assert_eq!(request.input["mode"].as_str(), Some("outpaint"));
+        assert_eq!(request.input["outpaint_target_size"]["width"].as_u64(), Some(1536));
+        assert_eq!(request.input["outpaint_target_size"]["height"].as_u64(), Some(1024));
     }
 
     #[test]

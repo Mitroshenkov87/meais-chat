@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use directories::UserDirs;
@@ -9,7 +9,8 @@ use image::{DynamicImage, ExtendedColorType, ImageEncoder};
 use meais_core::provenance::ProvenanceRecord;
 use serde::{Deserialize, Serialize};
 
-use crate::canvas::spec::OutputFormat;
+use crate::canvas::metadata::{embed_canvas_metadata, CanvasPictureMetadata};
+use crate::canvas::spec::{CanvasJobSpec, OutputFormat};
 use crate::policy::AdultContext;
 use crate::{ImagesError, Result};
 
@@ -18,6 +19,7 @@ pub struct CanvasOutputOptions {
     pub format: OutputFormat,
     pub jpeg_quality: u8,
     pub provenance: Option<ProvenanceRecord>,
+    pub metadata: Option<CanvasPictureMetadata>,
 }
 
 impl Default for CanvasOutputOptions {
@@ -26,6 +28,19 @@ impl Default for CanvasOutputOptions {
             format: OutputFormat::Webp,
             jpeg_quality: 90,
             provenance: None,
+            metadata: None,
+        }
+    }
+}
+
+impl CanvasOutputOptions {
+    pub fn for_job(job: &CanvasJobSpec) -> Self {
+        Self {
+            format: job.output_format,
+            metadata: job
+                .metadata
+                .then(|| CanvasPictureMetadata::from_job(job)),
+            ..Self::default()
         }
     }
 }
@@ -60,32 +75,12 @@ pub fn save_canvas_image(
         fs::create_dir_all(parent)
             .map_err(|error| ImagesError::io(format!("creating {}", parent.display()), error))?;
     }
-    let file = File::create(path)
-        .map_err(|error| ImagesError::io(format!("creating {}", path.display()), error))?;
-    let mut writer = BufWriter::new(file);
-    match options.format {
-        OutputFormat::Webp => {
-            let pixels = image.to_rgba8();
-            WebPEncoder::new_lossless(&mut writer).write_image(
-                pixels.as_raw(),
-                pixels.width(),
-                pixels.height(),
-                ExtendedColorType::Rgba8,
-            )?;
-        }
-        OutputFormat::Jpeg => {
-            let pixels = image.to_rgb8();
-            JpegEncoder::new_with_quality(&mut writer, options.jpeg_quality).write_image(
-                pixels.as_raw(),
-                pixels.width(),
-                pixels.height(),
-                ExtendedColorType::Rgb8,
-            )?;
-        }
-    }
-    writer
-        .flush()
-        .map_err(|error| ImagesError::io(format!("flushing {}", path.display()), error))?;
+    let encoded = encode_canvas_image(image, options.format, options.jpeg_quality)?;
+    let encoded = match options.metadata.as_ref() {
+        Some(metadata) => embed_canvas_metadata(&encoded, options.format, metadata)?,
+        None => encoded,
+    };
+    atomic_write(path, &encoded)?;
 
     let provenance_path = options
         .provenance
@@ -96,6 +91,57 @@ pub fn save_canvas_image(
         image_path: path.to_path_buf(),
         provenance_path,
     })
+}
+
+pub fn save_canvas_job_image(
+    image: &DynamicImage,
+    path: impl AsRef<Path>,
+    job: &CanvasJobSpec,
+    options: &CanvasOutputOptions,
+) -> Result<SavedCanvasOutput> {
+    job.validate()?;
+    let mut options = options.clone();
+    options.format = job.output_format;
+    if job.metadata && options.metadata.is_none() {
+        options.metadata = Some(CanvasPictureMetadata::from_job(job));
+    }
+    save_canvas_image(image, path, &options)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| "canvas-output".as_ref())
+        .to_string_lossy();
+    let temporary = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|error| {
+                ImagesError::io(format!("creating {}", temporary.display()), error)
+            })?;
+        file.write_all(bytes).map_err(|error| {
+            ImagesError::io(format!("writing {}", temporary.display()), error)
+        })?;
+        file.sync_all().map_err(|error| {
+            ImagesError::io(format!("syncing {}", temporary.display()), error)
+        })?;
+        drop(file);
+        fs::rename(&temporary, path).map_err(|error| {
+            ImagesError::io(
+                format!("replacing {} with {}", path.display(), temporary.display()),
+                error,
+            )
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 pub fn encode_canvas_image(
@@ -210,9 +256,11 @@ mod tests {
     use meais_core::provenance::{MediaKind, ProvenanceRecord};
 
     use super::{
-        encode_canvas_image, save_canvas_image, AdultOutputRouter, CanvasOutputOptions,
+        encode_canvas_image, save_canvas_image, save_canvas_job_image, AdultOutputRouter,
+        CanvasOutputOptions,
     };
-    use crate::canvas::spec::OutputFormat;
+    use crate::canvas::metadata::{parse_canvas_metadata, CanvasPictureMetadata};
+    use crate::canvas::spec::{CanvasJobSpec, OutputFormat};
     use crate::policy::AdultContext;
 
     fn sample_image() -> DynamicImage {
@@ -259,6 +307,27 @@ mod tests {
         let sidecar = saved.provenance_path.expect("provenance sidecar");
         assert!(sidecar.is_file());
         ProvenanceRecord::read_sidecar(&path).expect("readable provenance");
+    }
+
+    #[test]
+    fn job_metadata_flag_embeds_generation_parameters_atomically() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut job = CanvasJobSpec::new("a portrait");
+        job.metadata = true;
+        job.seed = 91;
+        let path = directory.path().join("result.webp");
+        save_canvas_job_image(
+            &sample_image(),
+            &path,
+            &job,
+            &CanvasOutputOptions::for_job(&job),
+        )
+        .expect("saved image");
+        let bytes = std::fs::read(path).expect("output bytes");
+        assert_eq!(
+            parse_canvas_metadata(&bytes),
+            Some(CanvasPictureMetadata::from_job(&job))
+        );
     }
 
     #[test]

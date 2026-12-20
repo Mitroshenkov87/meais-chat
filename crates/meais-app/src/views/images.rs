@@ -50,7 +50,7 @@ fn canvas(ui: &mut egui::Ui, state: &mut ImagesViewState, action: &mut Option<Ac
                 ui.label("Model");
                 ui.add(TextEdit::singleline(&mut state.job.base_model_id).desired_width(220.0));
                 ComboBox::from_id_salt("canvas-mode").selected_text(format!("{:?}", state.job.mode)).show_ui(ui, |ui| {
-                    for mode in [GenerationMode::TextToImage, GenerationMode::Img2Img, GenerationMode::Inpaint, GenerationMode::RegionRefine] {
+                    for mode in [GenerationMode::TextToImage, GenerationMode::Img2Img, GenerationMode::Inpaint, GenerationMode::RegionRefine, GenerationMode::Restyle, GenerationMode::Outpaint] {
                         ui.selectable_value(&mut state.job.mode, mode, format!("{mode:?}"));
                     }
                 });

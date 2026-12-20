@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use reqwest::header::RANGE;
-use reqwest::StatusCode;
+use reqwest::header::{LOCATION, RANGE};
+use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::{File, OpenOptions};
@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
+use crate::mdl::safety::SafetyPolicy;
 use crate::{MeaisError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,7 @@ pub struct DownloadProgress {
 #[derive(Clone)]
 pub struct DownloadQueue {
     client: reqwest::Client,
+    safety: SafetyPolicy,
     jobs: Arc<Mutex<BTreeMap<Uuid, DownloadJob>>>,
     cancellations: Arc<Mutex<BTreeSet<Uuid>>>,
 }
@@ -99,15 +101,36 @@ impl Default for DownloadQueue {
 
 impl DownloadQueue {
     pub fn new() -> Self {
-        Self::with_client(reqwest::Client::new())
+        Self::with_safety_policy(SafetyPolicy::default())
     }
 
     pub fn with_client(client: reqwest::Client) -> Self {
+        Self::with_client_and_safety_policy(client, SafetyPolicy::default())
+    }
+
+    pub fn with_safety_policy(safety: SafetyPolicy) -> Self {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("the default HTTP client configuration is valid");
+        Self::with_client_and_safety_policy(client, safety)
+    }
+
+    pub fn with_client_and_safety_policy(client: reqwest::Client, safety: SafetyPolicy) -> Self {
         Self {
             client,
+            safety,
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
             cancellations: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    pub fn allow_insecure_local_for_tests() -> Self {
+        Self::with_safety_policy(SafetyPolicy::loopback())
+    }
+
+    pub fn safety_policy(&self) -> &SafetyPolicy {
+        &self.safety
     }
 
     pub async fn enqueue(&self, mut job: DownloadJob) -> Uuid {
@@ -195,6 +218,7 @@ impl DownloadQueue {
         progress: Option<mpsc::Sender<DownloadProgress>>,
     ) -> Result<()> {
         validate_digest(&job.sha256)?;
+        let initial_url = self.safety.check(&job.url)?;
         let parent = job.destination.parent().ok_or_else(|| {
             MeaisError::Download("the destination must have a parent directory".into())
         })?;
@@ -230,11 +254,41 @@ impl DownloadQueue {
             )));
         }
         let mut hasher = hash_prefix(&partial).await?;
-        let mut request = self.client.get(&job.url);
-        if offset > 0 {
-            request = request.header(RANGE, format!("bytes={offset}-"));
-        }
-        let response = request.send().await?;
+        let mut url = initial_url;
+        let mut redirects = 0_u8;
+        let response = loop {
+            let mut request = self.client.get(url.clone());
+            if offset > 0 {
+                request = request.header(RANGE, format!("bytes={offset}-"));
+            }
+            let response = request.send().await?;
+            if matches!(
+                response.status(),
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                if redirects >= 10 {
+                    return Err(MeaisError::Download(format!(
+                        "too many redirects while downloading {url}"
+                    )));
+                }
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| {
+                        MeaisError::Download(format!("redirect from {url} has no location"))
+                    })?;
+                let target = redirect_url(&url, location)?;
+                url = self.safety.check(target.as_str())?;
+                redirects += 1;
+                continue;
+            }
+            break response;
+        };
         let append = match response.status() {
             StatusCode::PARTIAL_CONTENT if offset > 0 => true,
             StatusCode::OK => false,
@@ -314,6 +368,11 @@ impl DownloadQueue {
         job.expected_size = Some(offset);
         Ok(())
     }
+}
+
+fn redirect_url(base: &Url, location: &str) -> Result<Url> {
+    base.join(location)
+        .map_err(|error| MeaisError::UnsafeUrl(format!("invalid redirect target: {error}")))
 }
 
 pub async fn verify_file_sha256(path: impl AsRef<Path>, expected: &str) -> Result<bool> {
@@ -458,5 +517,79 @@ async fn send_progress(
                 total_bytes,
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{DownloadJob, DownloadQueue};
+
+    async fn redirect_server(payload: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("test server");
+        let address = listener.local_addr().expect("server address");
+        let task = tokio::spawn(async move {
+            for redirected in [false, true] {
+                let (mut stream, _) = listener.accept().await.expect("accepted request");
+                let mut request = vec![0_u8; 2048];
+                let _ = stream.read(&mut request).await.expect("request bytes");
+                if redirected {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.expect("headers");
+                    stream.write_all(payload).await.expect("payload");
+                } else {
+                    let location = format!("http://{address}/final.bin");
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.expect("redirect");
+                }
+            }
+        });
+        (format!("http://{address}/model.bin"), task)
+    }
+
+    #[tokio::test]
+    async fn guarded_redirects_are_followed_and_downloaded() {
+        let payload = b"guarded model bytes";
+        let (url, server) = redirect_server(payload).await;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let destination = directory.path().join("model.bin");
+        let queue = DownloadQueue::allow_insecure_local_for_tests();
+        let job = DownloadJob::new(
+            "model",
+            url,
+            &destination,
+            hex::encode(Sha256::digest(payload)),
+            Some(payload.len() as u64),
+        );
+        let id = queue.enqueue(job).await;
+        let completed = queue.run(id, None).await.expect("download");
+        assert_eq!(completed.downloaded_bytes, payload.len() as u64);
+        assert_eq!(tokio::fs::read(destination).await.expect("model"), payload);
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn strict_policy_refuses_loopback_before_requesting() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let destination = directory.path().join("model.bin");
+        let queue = DownloadQueue::new();
+        let job = DownloadJob::new(
+            "model",
+            "http://127.0.0.1:9/model.bin",
+            destination,
+            hex::encode(Sha256::digest(b"model")),
+            Some(5),
+        );
+        let id = queue.enqueue(job).await;
+        let error = queue.run(id, None).await.expect_err("unsafe URL");
+        assert!(error.to_string().contains("HTTPS"));
     }
 }

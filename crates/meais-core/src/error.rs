@@ -38,6 +38,10 @@ pub enum MeaisError {
     DownloadCancelled(String),
     #[error("download failed: {0}")]
     Download(String),
+    #[error("unsafe model download URL: {0}")]
+    UnsafeUrl(String),
+    #[error("invalid model selection: {0}")]
+    InvalidModelSelection(String),
     #[error("download server returned HTTP {status} for {url}")]
     DownloadStatus { url: String, status: u16 },
     #[error("GPU lock acquisition timed out after {0:?}")]
