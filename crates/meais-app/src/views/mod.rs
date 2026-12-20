@@ -5,16 +5,17 @@ pub mod images;
 pub mod models;
 pub mod settings;
 pub mod viewer;
+pub mod voices;
 
 use std::path::PathBuf;
 
 use egui::{RichText, Ui};
 
-use crate::theme::{ERROR, TEXT_SECONDARY};
+use crate::theme::{ERROR, SPACE_2, TEXT_SECONDARY};
 
 pub fn notice(ui: &mut Ui, notice: &Option<String>) {
     if let Some(notice) = notice {
-        ui.add_space(6.0);
+        ui.add_space(SPACE_2);
         ui.label(RichText::new(notice).color(TEXT_SECONDARY).italics());
     }
 }
@@ -27,7 +28,41 @@ pub fn error(ui: &mut Ui, error: &Option<String>) {
 
 pub fn path_editor(ui: &mut Ui, path: &mut PathBuf) -> egui::Response {
     let mut text = path.to_string_lossy().into_owned();
-    let response = ui.text_edit_singleline(&mut text);
+    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
+    if response.changed() {
+        *path = PathBuf::from(text);
+    }
+    response
+}
+
+pub fn text_edit_row(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    actions: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            actions(ui);
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width()),
+            )
+        })
+        .inner
+    })
+    .inner
+}
+
+pub fn path_edit_row(
+    ui: &mut Ui,
+    path: &mut PathBuf,
+    hint: &str,
+    actions: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let mut text = path.to_string_lossy().into_owned();
+    let response = text_edit_row(ui, &mut text, hint, actions);
     if response.changed() {
         *path = PathBuf::from(text);
     }

@@ -83,11 +83,11 @@ impl MeaisPaths {
 fn default_home() -> Result<PathBuf> {
     if let Some(value) = env::var_os("LOCALAPPDATA") {
         if !value.is_empty() {
-            return Ok(PathBuf::from(value).join("MEAIS Suite"));
+            return Ok(compatible_home(PathBuf::from(value), "MEAIS", "MEAIS Suite"));
         }
     }
     BaseDirs::new()
-        .map(|dirs| dirs.data_local_dir().join("MEAIS Suite"))
+        .map(|dirs| compatible_home(dirs.data_local_dir(), "MEAIS", "MEAIS Suite"))
         .ok_or_else(|| MeaisError::PathResolution("the local application data directory is unavailable".into()))
 }
 
@@ -95,10 +95,41 @@ fn default_home() -> Result<PathBuf> {
 fn default_home() -> Result<PathBuf> {
     if let Some(value) = env::var_os("XDG_DATA_HOME") {
         if !value.is_empty() {
-            return Ok(PathBuf::from(value).join("meais-suite"));
+            return Ok(compatible_home(PathBuf::from(value), "meais", "meais-suite"));
         }
     }
     BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".local/share/meais-suite"))
+        .map(|dirs| compatible_home(dirs.home_dir().join(".local/share"), "meais", "meais-suite"))
         .ok_or_else(|| MeaisError::PathResolution("the home directory is unavailable".into()))
+}
+
+fn compatible_home(base: impl Into<PathBuf>, current: &str, legacy: &str) -> PathBuf {
+    let base = base.into();
+    let current = base.join(current);
+    let legacy = base.join(legacy);
+    if !current.exists() && legacy.exists() {
+        legacy
+    } else {
+        current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compatible_home;
+
+    #[test]
+    fn legacy_home_is_only_a_compatibility_fallback() {
+        let base = tempfile::tempdir().unwrap();
+        let current = base.path().join("meais");
+        let legacy = base.path().join("meais-suite");
+
+        assert_eq!(compatible_home(base.path(), "meais", "meais-suite"), current);
+
+        std::fs::create_dir(&legacy).unwrap();
+        assert_eq!(compatible_home(base.path(), "meais", "meais-suite"), legacy);
+
+        std::fs::create_dir(&current).unwrap();
+        assert_eq!(compatible_home(base.path(), "meais", "meais-suite"), current);
+    }
 }

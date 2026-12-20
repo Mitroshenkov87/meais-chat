@@ -10,7 +10,11 @@ use tokio::runtime::Runtime;
 
 use crate::icons::{icon_button, paint_icon, OrbIcon};
 use crate::state::{AppState, ChatControl, ChatSendRequest, Overlay, StudioTab};
-use crate::theme::{apply_orb_core_theme, card_frame, cyan_pill, gold_badge, CANVAS, ERROR, GOLD, PANEL, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::theme::{
+    apply_theme, nested_panel_frame, pill, show_card, CANVAS, ELEVATED,
+    ERROR, PANEL, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_ROW_HEIGHT, SIDEBAR_WIDTH,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use crate::views;
 
 pub struct MeaisApp {
@@ -31,7 +35,7 @@ impl MeaisApp {
         creation: &eframe::CreationContext<'_>,
         paths: MeaisPaths,
     ) -> Result<Self, std::io::Error> {
-        apply_orb_core_theme(&creation.egui_ctx);
+        apply_theme(&creation.egui_ctx);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("meais-app")
@@ -53,7 +57,9 @@ impl MeaisApp {
                 2 => Key::Num2,
                 3 => Key::Num3,
                 4 => Key::Num4,
-                _ => Key::Num5,
+                5 => Key::Num5,
+                6 => Key::Num6,
+                _ => unreachable!("studio shortcuts are numbered 1 through 6"),
             };
             if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key)) {
                 self.state.active_tab = tab;
@@ -78,96 +84,108 @@ impl MeaisApp {
     }
 
     fn navigation(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("orb-navigation")
+        let collapsed = self.state.sidebar_collapsed;
+        let width = if collapsed { SIDEBAR_COLLAPSED_WIDTH } else { SIDEBAR_WIDTH };
+        egui::SidePanel::left("graphite-navigation")
             .resizable(false)
-            .exact_width(210.0)
-            .frame(egui::Frame::none().fill(CANVAS).inner_margin(12.0))
+            .exact_width(width)
+            .frame(egui::Frame::none().fill(CANVAS).inner_margin(SPACE_3))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), rect, OrbIcon::AppLogo, true);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("MEAIS Chat").size(19.0).strong().color(TEXT_PRIMARY));
-                        ui.label(RichText::new("ORB CORE").strong().size(9.0).color(GOLD));
+                if collapsed {
+                    ui.vertical_centered(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), rect, OrbIcon::AppLogo, true);
+                        ui.add_space(SPACE_2);
+                        if icon_button(ui, OrbIcon::Expand, "Expand sidebar", false).clicked() {
+                            self.state.sidebar_collapsed = false;
+                        }
                     });
-                });
-                ui.add_space(24.0);
+                } else {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), rect, OrbIcon::AppLogo, true);
+                        ui.label(RichText::new("MEAIS Chat").size(19.0).strong().color(TEXT_PRIMARY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(ui, OrbIcon::Collapse, "Collapse sidebar", false).clicked() {
+                                self.state.sidebar_collapsed = true;
+                            }
+                        });
+                    });
+                }
+                ui.add_space(SPACE_6);
                 for tab in StudioTab::ALL {
                     let active = self.state.active_tab == tab && self.state.overlay.is_none();
-                    let response = ui
-                        .allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 48.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
-                                paint_icon(ui.painter(), rect, tab_icon(tab), active);
-                                ui.selectable_label(active, RichText::new(tab.title()).size(14.0))
-                            },
-                        )
-                        .inner;
-                    if response.clicked() {
+                    let tooltip = format!("{} · Ctrl+{}", tab.title(), tab.shortcut_index());
+                    if navigation_item(ui, tab_icon(tab), tab.title(), &tooltip, active, collapsed) {
                         self.state.active_tab = tab;
                         self.state.overlay = None;
                     }
-                    if active {
-                        ui.label(RichText::new(format!("Ctrl+{}", tab.shortcut_index())).small().color(TEXT_SECONDARY));
-                    }
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_2);
                 }
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    card_frame().show(ui, |ui| {
+                let footer_height = if collapsed { 128.0 } else { 176.0 };
+                let footer_space = ctx.screen_rect().bottom() - SPACE_3 - ui.cursor().top() - footer_height;
+                ui.add_space(footer_space.max(0.0));
+                if navigation_item(ui, OrbIcon::Models, "Model Manager", "Model Manager · Ctrl+M", self.state.overlay == Some(Overlay::Models), collapsed) {
+                    self.state.overlay = match self.state.overlay {
+                        Some(Overlay::Models) => None,
+                        _ => Some(Overlay::Models),
+                    };
+                }
+                ui.add_space(SPACE_2);
+                if navigation_item(ui, OrbIcon::Settings, "Theme", "Theme & Settings · Ctrl+,", self.state.overlay == Some(Overlay::Settings), collapsed) {
+                    self.state.overlay = match self.state.overlay {
+                        Some(Overlay::Settings) => None,
+                        _ => Some(Overlay::Settings),
+                    };
+                }
+                ui.add_space(SPACE_2);
+                let gpu_tooltip = format!("{}\n{}", self.state.gpu_lock.label(), self.state.hardware.summary());
+                if collapsed {
+                    ui.vertical_centered(|ui| {
+                        icon_button(ui, OrbIcon::GpuLock, &gpu_tooltip, self.state.gpu_lock.state.is_some());
+                    });
+                } else {
+                    show_card(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+                            let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
                             paint_icon(ui.painter(), rect, OrbIcon::GpuLock, self.state.gpu_lock.state.is_some());
+                            response.on_hover_text(&gpu_tooltip);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(self.state.gpu_lock.label()).size(11.0));
                                 ui.label(RichText::new(self.state.hardware.summary()).small().color(TEXT_SECONDARY));
                             });
                         });
                     });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if icon_button(ui, OrbIcon::Settings, "Settings · Ctrl+,", self.state.overlay == Some(Overlay::Settings)).clicked() {
-                            self.state.overlay = match self.state.overlay {
-                                Some(Overlay::Settings) => None,
-                                _ => Some(Overlay::Settings),
-                            };
-                        }
-                        if ui.selectable_label(self.state.overlay == Some(Overlay::Settings), "Settings").clicked() {
-                            self.state.overlay = Some(Overlay::Settings);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if icon_button(ui, OrbIcon::Models, "Model Manager · Ctrl+M", self.state.overlay == Some(Overlay::Models)).clicked() {
-                            self.state.overlay = match self.state.overlay {
-                                Some(Overlay::Models) => None,
-                                _ => Some(Overlay::Models),
-                            };
-                        }
-                        if ui.selectable_label(self.state.overlay == Some(Overlay::Models), "Model Manager").clicked() {
-                            self.state.overlay = Some(Overlay::Models);
-                        }
-                    });
-                });
+                }
             });
     }
 
     fn context_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("orb-context")
-            .exact_height(54.0)
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(16.0, 8.0)))
+        egui::TopBottomPanel::top("graphite-context")
+            .exact_height(56.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(SPACE_4, SPACE_2)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(self.state.active_tab.title()).strong().size(16.0));
-                        ui.label(RichText::new(self.state.active_tab.subtitle()).small().color(TEXT_SECONDARY));
-                    });
+                ui.horizontal_top(|ui| {
+                    let (title_rect, _) = ui.allocate_exact_size(Vec2::new(320.0, 40.0), egui::Sense::hover());
+                    ui.painter().text(
+                        title_rect.left_top(),
+                        egui::Align2::LEFT_TOP,
+                        self.state.active_tab.title(),
+                        egui::FontId::proportional(16.0),
+                        TEXT_PRIMARY,
+                    );
+                    ui.painter().text(
+                        title_rect.left_top() + Vec2::new(0.0, 24.0),
+                        egui::Align2::LEFT_TOP,
+                        self.state.active_tab.subtitle(),
+                        egui::FontId::proportional(12.0),
+                        TEXT_SECONDARY,
+                    );
                     ui.separator();
-                    ui.label(RichText::new("Quick command  Ctrl+1…5").color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Quick command  Ctrl+1…6").color(TEXT_SECONDARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        cyan_pill(ui, format!("{} · {:?}", DEFAULT_MODEL_ID, self.state.chat.sidecar_status));
-                        gold_badge(ui, format!("{} handoffs", self.state.cross_tab.dispatched.len()));
+                        pill(ui, format!("{} · {:?}", DEFAULT_MODEL_ID, self.state.chat.sidecar_status));
+                        pill(ui, format!("{} handoffs", self.state.cross_tab.dispatched.len()));
                     });
                 });
                 let now = Instant::now();
@@ -180,7 +198,7 @@ impl MeaisApp {
 
     fn central(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(CANVAS).inner_margin(16.0))
+            .frame(egui::Frame::none().fill(CANVAS).inner_margin(SPACE_4))
             .show(ctx, |ui| match self.state.active_tab {
                 StudioTab::Chat => {
                     let commands = views::chat::show(ui, &mut self.state.chat, &self.state.chat_store);
@@ -189,9 +207,24 @@ impl MeaisApp {
                     }
                 }
                 StudioTab::Books => views::books::show(ui, &mut self.state.books),
-                StudioTab::Images => {
-                    if let Some(command) = views::images::show(ui, &mut self.state.images) {
+                StudioTab::CanvasStudio => {
+                    if let Some(command) = views::images::show_canvas(ui, &mut self.state.images) {
                         self.state.dispatch(command);
+                    }
+                }
+                StudioTab::ModelForge => {
+                    let output = views::images::show_forge(
+                        ui,
+                        &mut self.state.images,
+                        &mut self.state.voices,
+                        &self.state.paths,
+                    );
+                    if let Some(command) = output.command {
+                        self.state.dispatch(command);
+                    }
+                    if let Some(profile) = output.registered_voice {
+                        self.state.books.selected_voice = Some(profile.id);
+                        self.state.books.voices.push(profile);
                     }
                 }
                 StudioTab::Dubbing => views::dubbing::show(ui, &mut self.state.dubbing),
@@ -210,14 +243,23 @@ impl MeaisApp {
         let mut open = true;
         let title = match overlay {
             Overlay::Models => "Model Manager · MDL",
-            Overlay::Settings => "Settings · Orb Core",
+            Overlay::Settings => "Theme & Settings",
         };
+        let screen = ctx.screen_rect();
+        let max_size = (screen.size() - Vec2::splat(64.0)).max(Vec2::new(320.0, 240.0));
+        let default_size = (screen.size() * 0.8).min(max_size);
+        let min_size = Vec2::new(700.0, 480.0).min(max_size);
         egui::Window::new(title)
             .open(&mut open)
+            .frame(nested_panel_frame())
             .collapsible(false)
             .resizable(true)
-            .default_size([1080.0, 720.0])
-            .min_size([700.0, 480.0])
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .constrain(true)
+            .default_size(default_size)
+            .min_size(min_size)
+            .max_size(max_size)
+            .scroll([false, true])
             .show(ctx, |ui| match overlay {
                 Overlay::Models => {
                     views::models::show(ui, &mut self.state.models, &self.state.paths)
@@ -384,11 +426,47 @@ impl eframe::App for MeaisApp {
     }
 }
 
+fn navigation_item(
+    ui: &mut egui::Ui,
+    icon: OrbIcon,
+    label: &str,
+    tooltip: &str,
+    active: bool,
+    collapsed: bool,
+) -> bool {
+    if collapsed {
+        return ui
+            .vertical_centered(|ui| icon_button(ui, icon, tooltip, active).clicked())
+            .inner;
+    }
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), SIDEBAR_ROW_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            egui::Frame::none()
+                .fill(if active { ELEVATED } else { CANVAS })
+                .rounding(egui::Rounding::same(crate::theme::RADIUS))
+                .inner_margin(egui::Margin::symmetric(SPACE_1, 0.0))
+                .show(ui, |ui| {
+                    let mut clicked = icon_button(ui, icon, tooltip, active).clicked();
+                    clicked |= ui
+                        .selectable_label(active, RichText::new(label).size(14.0))
+                        .on_hover_text(tooltip)
+                        .clicked();
+                    clicked
+                })
+                .inner
+        },
+    )
+    .inner
+}
+
 fn tab_icon(tab: StudioTab) -> OrbIcon {
     match tab {
         StudioTab::Chat => OrbIcon::Chat,
         StudioTab::Books => OrbIcon::Books,
-        StudioTab::Images => OrbIcon::Images,
+        StudioTab::CanvasStudio => OrbIcon::Images,
+        StudioTab::ModelForge => OrbIcon::Forge,
         StudioTab::Dubbing => OrbIcon::Dubbing,
         StudioTab::Viewer => OrbIcon::Viewer,
     }

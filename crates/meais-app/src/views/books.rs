@@ -3,8 +3,9 @@ use meais_books::audiobook::model::ExportFormat;
 use meais_books::plotweaver::continuity::ContinuitySeverity;
 use meais_books::plotweaver::export::ManuscriptFormat;
 
+use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::state::{BooksMode, BooksViewState};
-use crate::theme::{card_frame, gold_badge, section_header, ERROR, SUCCESS, TEXT_SECONDARY, WARNING};
+use crate::theme::{pill, section_header, show_card, ERROR, HONEY, SPACE_2, SPACE_3, SUCCESS, TEXT_SECONDARY, WARNING};
 use crate::views::{format_duration, notice};
 
 pub fn show(ui: &mut egui::Ui, state: &mut BooksViewState) {
@@ -40,11 +41,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut BooksViewState) {
 }
 
 fn audiobook(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<Action>) {
-    card_frame().show(ui, |ui| {
+    show_card(ui, |ui| {
         section_header(ui, "Source document", Some("TXT, FB2, EPUB, or DOCX"));
-        ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut state.source_path).desired_width(520.0).hint_text("/path/to/book.epub"));
-            if ui.button("Ingest book").clicked() {
+        crate::views::text_edit_row(ui, &mut state.source_path, "/path/to/book.epub", |ui| {
+            if primary_icon_text_button(ui, OrbIcon::Folder, "Ingest book").clicked() {
                 *action = Some(Action::LoadBook);
             }
         });
@@ -58,19 +58,22 @@ fn audiobook(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<
                         ui.selectable_value(&mut state.selected_voice, Some(voice.id), &voice.name);
                     }
                 });
+            if state.voices.is_empty() {
+                ui.label(RichText::new("Train voices in Model Forge").color(HONEY));
+            }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(SPACE_3);
     if let Some(book) = &state.book {
         ui.horizontal(|ui| {
-            gold_badge(ui, &book.metadata.title);
+            pill(ui, &book.metadata.title);
             ui.label(format!("{} chapters · {} · {}", book.chapters.len(), book.metadata.language, book.metadata.authors.join(", ")));
         });
         let normalized_preview = state.normalized_preview();
         let queued_jobs = state.narration_queue.len();
         let selected_chapter = &mut state.selected_chapter;
         ui.columns(2, |columns| {
-            ScrollArea::vertical().show(&mut columns[0], |ui| {
+            ScrollArea::vertical().auto_shrink([false, false]).show(&mut columns[0], |ui| {
                 section_header(ui, "Chapters", None);
                 for (index, chapter) in book.chapters.iter().enumerate() {
                     if ui.selectable_label(*selected_chapter == index, format!("{:02}. {}", index + 1, chapter.title)).clicked() {
@@ -79,13 +82,13 @@ fn audiobook(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<
                     ui.label(RichText::new(format!("{} paragraphs · {:?}", chapter.paragraphs.len(), chapter.narration)).small().color(TEXT_SECONDARY));
                 }
             });
-            card_frame().show(&mut columns[1], |ui| {
+            show_card(&mut columns[1], |ui| {
                 section_header(ui, "Segment preview", Some("Normalization and stress are applied before synthesis"));
-                ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, false]).max_height((ui.available_height() - 64.0).max(160.0)).show(ui, |ui| {
                     ui.label(normalized_preview);
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Queue chapter narration").clicked() {
+                    if primary_icon_text_button(ui, OrbIcon::Play, "Queue chapter narration").clicked() {
                         *action = Some(Action::Queue);
                     }
                     ui.label(format!("{queued_jobs} queued jobs"));
@@ -93,19 +96,18 @@ fn audiobook(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<
             });
         });
 
-        ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut state.audiobook_output).hint_text("Audiobook output path"));
+        crate::views::text_edit_row(ui, &mut state.audiobook_output, "Audiobook output path", |ui| {
+            if icon_text_button(ui, OrbIcon::Play, "Play / pause").clicked() {
+                *action = Some(Action::Playback);
+            }
+            if icon_text_button(ui, OrbIcon::Check, "Plan assembly").clicked() {
+                *action = Some(Action::Assemble);
+            }
             ComboBox::from_id_salt("audiobook-format").selected_text(format!("{:?}", state.audiobook_format)).show_ui(ui, |ui| {
                 for format in [ExportFormat::Mp3, ExportFormat::Opus, ExportFormat::Flac, ExportFormat::M4b, ExportFormat::Wav] {
                     ui.selectable_value(&mut state.audiobook_format, format, format!("{format:?}"));
                 }
             });
-            if ui.button("Plan assembly").clicked() {
-                *action = Some(Action::Assemble);
-            }
-            if ui.button("Play / pause").clicked() {
-                *action = Some(Action::Playback);
-            }
         });
         if let Some(assembly) = &state.assembly {
             ui.label(format!("Assembly: {} items · {} · {} chapter markers", assembly.items.len(), format_duration(assembly.total_duration_ms), assembly.markers.len()));
@@ -114,56 +116,60 @@ fn audiobook(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<
             ui.label(format!("Playback: {:?} · {:.2}× · {}", playback.status, playback.speed, format_duration(playback.position.position_ms)));
         }
     } else {
-        ui.label(RichText::new("Ingest a book to inspect chapters and build a narration queue.").color(TEXT_SECONDARY));
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.available_height().max(160.0)),
+            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| {
+                ui.label(RichText::new("Ingest a book to inspect chapters and build a narration queue.").color(TEXT_SECONDARY));
+            },
+        );
     }
 }
 
 fn plotweaver(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option<Action>) {
-    card_frame().show(ui, |ui| {
+    show_card(ui, |ui| {
         section_header(ui, "Plotweaver project", Some("Story bible, drafting, continuity, and export"));
-        ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut state.plot_title).hint_text("Title"));
-            ui.add(TextEdit::singleline(&mut state.plot_genre).hint_text("Genre"));
-            if ui.button("New project").clicked() {
-                *action = Some(Action::CreatePlot);
-            }
+        ui.columns(2, |columns| {
+            columns[0].add(TextEdit::singleline(&mut state.plot_title).hint_text("Title").desired_width(f32::INFINITY));
+            columns[1].add(TextEdit::singleline(&mut state.plot_genre).hint_text("Genre").desired_width(f32::INFINITY));
         });
-        ui.add(TextEdit::multiline(&mut state.plot_premise).desired_rows(2).hint_text("Premise"));
-        ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut state.plot_path).desired_width(450.0).hint_text("Project JSON path"));
-            if ui.button("Load").clicked() {
-                *action = Some(Action::LoadPlot);
-            }
-            if ui.button("Save").clicked() {
+        if primary_icon_text_button(ui, OrbIcon::Add, "New project").clicked() {
+            *action = Some(Action::CreatePlot);
+        }
+        ui.add(TextEdit::multiline(&mut state.plot_premise).desired_rows(2).desired_width(f32::INFINITY).hint_text("Premise"));
+        crate::views::text_edit_row(ui, &mut state.plot_path, "Project JSON path", |ui| {
+            if icon_text_button(ui, OrbIcon::Save, "Save").clicked() {
                 *action = Some(Action::SavePlot);
+            }
+            if icon_text_button(ui, OrbIcon::Folder, "Load").clicked() {
+                *action = Some(Action::LoadPlot);
             }
         });
     });
     if let Some(plot) = &state.plot {
-        ui.add_space(8.0);
+        ui.add_space(SPACE_2);
         ui.horizontal_wrapped(|ui| {
-            gold_badge(ui, &plot.title);
+            pill(ui, &plot.title);
             ui.label(format!("{} characters", plot.bible.characters.len()));
             ui.label(format!("{} locations", plot.bible.world.len()));
             ui.label(format!("{} timeline events", plot.bible.timeline.len()));
             ui.label(format!("{} chapters", plot.drafts.len()));
         });
         ui.columns(2, |columns| {
-            card_frame().show(&mut columns[0], |ui| {
+            show_card(&mut columns[0], |ui| {
                 section_header(ui, "Story bible", Some("Characters, locations, and timeline"));
-                ui.horizontal(|ui| {
-                    ui.add(TextEdit::singleline(&mut state.entity_name).hint_text("Name"));
+                crate::views::text_edit_row(ui, &mut state.entity_name, "Name", |ui| {
                     ComboBox::from_id_salt("entity-kind").selected_text(&state.entity_role).show_ui(ui, |ui| {
                         for kind in ["Character", "Location", "Timeline event"] {
                             ui.selectable_value(&mut state.entity_role, kind.into(), kind);
                         }
                     });
                 });
-                ui.add(TextEdit::singleline(&mut state.entity_description).hint_text("Description"));
-                if ui.button("Add to story bible").clicked() {
+                ui.add(TextEdit::singleline(&mut state.entity_description).hint_text("Description").desired_width(f32::INFINITY));
+                if primary_icon_text_button(ui, OrbIcon::Add, "Add to story bible").clicked() {
                     *action = Some(Action::AddEntity);
                 }
-                ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, false]).max_height((ui.available_height() - 160.0).max(180.0)).show(ui, |ui| {
                     for character in &plot.bible.characters {
                         ui.label(RichText::new(format!("{} · {}", character.name, character.role)).strong());
                         ui.label(RichText::new(&character.description).small().color(TEXT_SECONDARY));
@@ -176,11 +182,11 @@ fn plotweaver(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option
                     }
                 });
             });
-            card_frame().show(&mut columns[1], |ui| {
+            show_card(&mut columns[1], |ui| {
                 section_header(ui, "Chapter drafting", Some("Add and revise manuscript chapters"));
-                ui.add(TextEdit::singleline(&mut state.draft_title).hint_text("Chapter title"));
-                ui.add(TextEdit::multiline(&mut state.draft_content).desired_rows(6).hint_text("Chapter draft"));
-                if ui.button("Add chapter").clicked() {
+                ui.add(TextEdit::singleline(&mut state.draft_title).hint_text("Chapter title").desired_width(f32::INFINITY));
+                ui.add(TextEdit::multiline(&mut state.draft_content).desired_rows(6).desired_width(f32::INFINITY).hint_text("Chapter draft"));
+                if primary_icon_text_button(ui, OrbIcon::Add, "Add chapter").clicked() {
                     *action = Some(Action::AddDraft);
                 }
                 ComboBox::from_id_salt("draft-list").selected_text("Existing chapters").show_ui(ui, |ui| {
@@ -191,7 +197,7 @@ fn plotweaver(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option
             });
         });
         ui.horizontal(|ui| {
-            if ui.button("Run continuity check").clicked() {
+            if icon_text_button(ui, OrbIcon::Check, "Run continuity check").clicked() {
                 *action = Some(Action::Check);
             }
             ComboBox::from_id_salt("manuscript-format").selected_text(format!("{:?}", state.manuscript_format)).show_ui(ui, |ui| {
@@ -201,8 +207,9 @@ fn plotweaver(ui: &mut egui::Ui, state: &mut BooksViewState, action: &mut Option
                     }
                 }
             });
-            ui.add(TextEdit::singleline(&mut state.manuscript_output).hint_text("Export path"));
-            if ui.button("Export manuscript").clicked() {
+        });
+        crate::views::text_edit_row(ui, &mut state.manuscript_output, "Export path", |ui| {
+            if primary_icon_text_button(ui, OrbIcon::Download, "Export manuscript").clicked() {
                 *action = Some(Action::Export);
             }
         });

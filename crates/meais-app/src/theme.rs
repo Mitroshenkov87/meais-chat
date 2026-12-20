@@ -1,19 +1,43 @@
-use egui::{Color32, Context, Rounding, FontId, Frame, Margin, RichText, Stroke, Ui, Visuals};
+use egui::{
+    Button, Color32, Context, FontId, Frame, Margin, Response, RichText, Rounding, Stroke, Ui,
+    Visuals,
+};
 use meais_core::theme::{ColorRgba, SpacingScale, ThemeMode, ThemeTokens, TypographyScale};
 
-pub const CANVAS: Color32 = Color32::from_rgb(11, 19, 38);
-pub const PANEL: Color32 = Color32::from_rgb(20, 35, 66);
-pub const ELEVATED: Color32 = Color32::from_rgb(28, 46, 82);
-pub const BORDER: Color32 = Color32::from_rgb(36, 58, 102);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 244, 255);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(159, 178, 212);
-pub const CYAN: Color32 = Color32::from_rgb(76, 201, 255);
-pub const GOLD: Color32 = Color32::from_rgb(235, 185, 98);
-pub const SUCCESS: Color32 = Color32::from_rgb(72, 199, 142);
-pub const WARNING: Color32 = Color32::from_rgb(240, 174, 78);
-pub const ERROR: Color32 = Color32::from_rgb(255, 111, 105);
+pub const CANVAS: Color32 = Color32::from_rgb(11, 11, 12);
+pub const PANEL: Color32 = Color32::from_rgb(20, 20, 22);
+pub const ELEVATED: Color32 = Color32::from_rgb(29, 29, 32);
+pub const BORDER: Color32 = Color32::from_rgb(44, 44, 48);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 235, 221);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(163, 156, 144);
+pub const HONEY: Color32 = Color32::from_rgb(255, 182, 39);
+pub const HONEY_HOVER: Color32 = Color32::from_rgb(255, 209, 102);
+pub const DEEP_HONEY: Color32 = Color32::from_rgb(201, 138, 18);
+pub const SUCCESS: Color32 = Color32::from_rgb(121, 201, 139);
+pub const WARNING: Color32 = Color32::from_rgb(240, 179, 91);
+pub const ERROR: Color32 = Color32::from_rgb(242, 139, 130);
 
-pub fn apply_orb_core_theme(ctx: &Context) {
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_6: f32 = 24.0;
+pub const SPACE_8: f32 = 32.0;
+pub const CONTROL_HEIGHT: f32 = 32.0;
+pub const SIDEBAR_ROW_HEIGHT: f32 = 44.0;
+pub const SIDEBAR_WIDTH: f32 = 232.0;
+pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
+pub const RADIUS_SMALL: f32 = 4.0;
+pub const RADIUS: f32 = 8.0;
+
+pub fn apply_theme(ctx: &Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let style = graphite_style();
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+}
+
+fn graphite_style() -> egui::Style {
     let mut visuals = Visuals::dark();
     visuals.dark_mode = true;
     visuals.override_text_color = Some(TEXT_PRIMARY);
@@ -21,63 +45,66 @@ pub fn apply_orb_core_theme(ctx: &Context) {
     visuals.window_fill = PANEL;
     visuals.extreme_bg_color = CANVAS;
     visuals.faint_bg_color = ELEVATED;
-    visuals.code_bg_color = Color32::from_rgb(9, 17, 34);
-    visuals.hyperlink_color = CYAN;
+    visuals.code_bg_color = CANVAS;
+    visuals.hyperlink_color = HONEY;
     visuals.warn_fg_color = WARNING;
     visuals.error_fg_color = ERROR;
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(76, 201, 255, 62);
-    visuals.selection.stroke = Stroke::new(1.0, CYAN);
-    visuals.window_stroke = Stroke::new(1.0, BORDER);
-    visuals.window_rounding = Rounding::same(12.0);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(201, 138, 18, 112);
+    visuals.selection.stroke = Stroke::new(1.0_f32, HONEY);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.window_rounding = Rounding::same(RADIUS);
 
     visuals.widgets.noninteractive.bg_fill = PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    visuals.widgets.noninteractive.rounding = Rounding::same(RADIUS);
 
-    visuals.widgets.inactive.bg_fill = PANEL;
-    visuals.widgets.inactive.weak_bg_fill = PANEL;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.rounding = Rounding::same(8.0);
+    visuals.widgets.inactive.bg_fill = ELEVATED;
+    visuals.widgets.inactive.weak_bg_fill = ELEVATED;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.rounding = Rounding::same(RADIUS);
 
     visuals.widgets.hovered.bg_fill = ELEVATED;
     visuals.widgets.hovered.weak_bg_fill = ELEVATED;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, CYAN);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, TEXT_PRIMARY);
-    visuals.widgets.hovered.rounding = Rounding::same(8.0);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, HONEY);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, HONEY_HOVER);
+    visuals.widgets.hovered.rounding = Rounding::same(RADIUS);
 
-    visuals.widgets.active.bg_fill = ELEVATED;
-    visuals.widgets.active.weak_bg_fill = ELEVATED;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, GOLD);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
-    visuals.widgets.active.rounding = Rounding::same(8.0);
+    visuals.widgets.active.bg_fill = DEEP_HONEY;
+    visuals.widgets.active.weak_bg_fill = DEEP_HONEY;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, HONEY_HOVER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, CANVAS);
+    visuals.widgets.active.rounding = Rounding::same(RADIUS);
 
     visuals.widgets.open.bg_fill = ELEVATED;
     visuals.widgets.open.weak_bg_fill = ELEVATED;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, CYAN);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.open.rounding = Rounding::same(8.0);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, HONEY);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.open.rounding = Rounding::same(RADIUS);
 
-    let mut style = (*ctx.style()).clone();
-    style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-    style.spacing.button_padding = egui::vec2(12.0, 8.0);
-    style.spacing.indent = 20.0;
-    style.spacing.scroll.bar_width = 9.0;
-    style.spacing.scroll.handle_min_length = 28.0;
-    style.spacing.menu_margin = Margin::same(8.0);
-    style.spacing.window_margin = Margin::same(16.0);
+    let mut style = egui::Style {
+        visuals,
+        ..egui::Style::default()
+    };
+    style.spacing.item_spacing = egui::vec2(SPACE_2, SPACE_2);
+    style.spacing.button_padding = egui::vec2(SPACE_3, SPACE_2);
+    style.spacing.interact_size = egui::vec2(40.0, CONTROL_HEIGHT);
+    style.spacing.indent = SPACE_4;
+    style.spacing.scroll.bar_width = SPACE_2;
+    style.spacing.scroll.handle_min_length = SPACE_8;
+    style.spacing.menu_margin = Margin::same(SPACE_2);
+    style.spacing.window_margin = Margin::same(SPACE_4);
     style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
     style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
     style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(23.0));
+    style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(24.0));
     style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
-    ctx.set_style(style);
+    style
 }
 
-pub fn orb_core_tokens() -> ThemeTokens {
+pub fn graphite_tokens() -> ThemeTokens {
     ThemeTokens {
         mode: ThemeMode::Dark,
         background: rgba(CANVAS),
@@ -85,13 +112,13 @@ pub fn orb_core_tokens() -> ThemeTokens {
         surface_raised: rgba(ELEVATED),
         text_primary: rgba(TEXT_PRIMARY),
         text_secondary: rgba(TEXT_SECONDARY),
-        accent: rgba(CYAN),
-        accent_hover: rgba(Color32::from_rgb(118, 216, 255)),
+        accent: rgba(HONEY),
+        accent_hover: rgba(HONEY_HOVER),
         border: rgba(BORDER),
         success: rgba(SUCCESS),
         warning: rgba(WARNING),
         error: rgba(ERROR),
-        selection: ColorRgba::new(76.0 / 255.0, 201.0 / 255.0, 1.0, 0.24),
+        selection: ColorRgba::new(201.0 / 255.0, 138.0 / 255.0, 18.0 / 255.0, 0.44),
         spacing: SpacingScale::default(),
         typography: TypographyScale::default(),
     }
@@ -109,46 +136,70 @@ fn rgba(color: Color32) -> ColorRgba {
 pub fn card_frame() -> Frame {
     Frame::none()
         .fill(PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(14.0))
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .rounding(Rounding::same(RADIUS))
+        .inner_margin(Margin::same(SPACE_4))
+}
+
+pub fn show_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        contents(ui);
+    });
+}
+
+pub fn nested_panel_frame() -> Frame {
+    Frame::none()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .inner_margin(Margin::same(SPACE_3))
 }
 
 pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(title).size(18.0).strong().color(TEXT_PRIMARY));
+        ui.label(RichText::new(title).size(20.0).strong().color(TEXT_PRIMARY));
         if let Some(subtitle) = subtitle {
             ui.label(RichText::new(subtitle).size(12.0).color(TEXT_SECONDARY));
         }
     });
 }
 
-pub fn gold_badge(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
-    badge(ui, text.into(), GOLD)
+pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.add(
+        Button::new(RichText::new(text.into()).color(CANVAS).strong())
+            .fill(HONEY)
+            .stroke(Stroke::new(1.0_f32, HONEY_HOVER))
+            .min_size(egui::vec2(40.0, CONTROL_HEIGHT)),
+    )
 }
 
-pub fn cyan_pill(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
-    badge(ui, text.into(), CYAN)
+pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.add(
+        Button::new(RichText::new(text.into()).color(TEXT_PRIMARY))
+            .fill(ELEVATED)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .min_size(egui::vec2(40.0, CONTROL_HEIGHT)),
+    )
 }
 
-fn badge(ui: &mut Ui, text: String, color: Color32) -> egui::Response {
+pub fn pill(ui: &mut Ui, text: impl Into<String>) -> Response {
     Frame::none()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.65)))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(8.0, 3.0))
-        .show(ui, |ui| ui.label(RichText::new(text).size(11.0).strong().color(color)))
+        .fill(DEEP_HONEY.gamma_multiply(0.20))
+        .stroke(Stroke::new(1.0_f32, DEEP_HONEY))
+        .rounding(Rounding::same(RADIUS))
+        .inner_margin(Margin::symmetric(SPACE_2, SPACE_1))
+        .show(ui, |ui| ui.label(RichText::new(text.into()).size(11.0).strong().color(HONEY_HOVER)))
         .inner
 }
 
 pub fn status_dot(ui: &mut Ui, color: Color32, label: &str) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-        ui.painter().circle_filled(rect.center(), 3.5, color);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(SPACE_2, SPACE_2), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.0, color);
         ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
     });
 }
 
 pub fn secondary(text: impl Into<String>) -> RichText {
-    RichText::new(text).color(TEXT_SECONDARY)
+    RichText::new(text.into()).color(TEXT_SECONDARY)
 }

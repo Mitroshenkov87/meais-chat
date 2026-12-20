@@ -1,29 +1,34 @@
-use egui::{Color32, ComboBox, RichText, ScrollArea, TextEdit};
+use egui::{ComboBox, RichText, ScrollArea, TextEdit};
 use meais_chat_engine::{
     ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter, CrossTabCommand, SamplingParams,
     SamplingPreset, SidecarStatus, DEFAULT_MODEL_ID,
 };
 
+use crate::icons::{icon_button, icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::state::{ChatControl, ChatViewState};
-use crate::theme::{card_frame, cyan_pill, gold_badge, section_header, status_dot, CYAN, ERROR, GOLD, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::theme::{
+    nested_panel_frame, pill, section_header, show_card, status_dot, CANVAS, ERROR, HONEY,
+    SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
 pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> Vec<CrossTabCommand> {
     let mut action = None;
     let mut commands = Vec::new();
     egui::SidePanel::left("chat-conversations")
         .resizable(true)
-        .default_width(235.0)
-        .min_width(190.0)
+        .default_width(260.0)
+        .min_width(200.0)
+        .max_width(400.0)
+        .frame(nested_panel_frame())
         .show_inside(ui, |ui| {
             section_header(ui, "Conversations", Some("Local sessions and branches"));
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut state.new_title).hint_text("New conversation"));
-                if ui.button("＋").on_hover_text("Create conversation").clicked() {
+            crate::views::text_edit_row(ui, &mut state.new_title, "New conversation", |ui| {
+                if icon_button(ui, OrbIcon::Add, "Create conversation", false).clicked() {
                     action = Some(Action::Create);
                 }
             });
             ui.separator();
-            ScrollArea::vertical().show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for session in &state.sessions {
                     let selected = state.selected_session.as_deref() == Some(&session.id);
                     let title = if session.title.trim().is_empty() { "Untitled" } else { &session.title };
@@ -31,29 +36,29 @@ pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> 
                         action = Some(Action::Select(session.id.clone()));
                     }
                     ui.label(RichText::new(session.updated_at.format("%Y-%m-%d %H:%M").to_string()).small().color(TEXT_SECONDARY));
-                    ui.add_space(5.0);
+                    ui.add_space(SPACE_2);
                 }
             });
         });
 
-    egui::CentralPanel::default().show_inside(ui, |ui| {
+    egui::CentralPanel::default().frame(nested_panel_frame().fill(CANVAS)).show_inside(ui, |ui| {
         ui.horizontal(|ui| {
             section_header(ui, "Atomic Chat", Some(DEFAULT_MODEL_ID));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let status_color = match state.sidecar_status {
                     SidecarStatus::Ready => SUCCESS,
                     SidecarStatus::Failed => ERROR,
-                    SidecarStatus::Starting => GOLD,
+                    SidecarStatus::Starting => HONEY,
                     SidecarStatus::Stopped => TEXT_SECONDARY,
                 };
                 status_dot(ui, status_color, &format!("Sidecar {:?}", state.sidecar_status));
             });
         });
-        ui.horizontal(|ui| {
-            if ui.button("Start local server").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if primary_icon_text_button(ui, OrbIcon::Play, "Start local server").clicked() {
                 state.pending_control = Some(ChatControl::StartSidecar);
             }
-            if ui.button("Stop").clicked() {
+            if icon_text_button(ui, OrbIcon::Stop, "Stop").clicked() {
                 state.pending_control = Some(ChatControl::StopSidecar);
             }
             ui.label(RichText::new(format!("{}:{}", state.sidecar_config.host, state.sidecar_config.port)).monospace().color(TEXT_SECONDARY));
@@ -71,13 +76,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> 
         let system_prompt = state.session.as_ref().and_then(|session| session.metadata.system_prompt.as_deref());
         if let Ok(prompt) = ContextBudgeter::new(state.sidecar_config.ctx_size).prepare(system_prompt, &request_messages, sampling.max_tokens) {
             let fraction = prompt.estimated_total_tokens as f32 / state.sidecar_config.ctx_size.max(1) as f32;
-            ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).text(format!(
+            ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).desired_width(f32::INFINITY).text(format!(
                 "Context: {} / {} tokens · {} omitted",
                 prompt.estimated_total_tokens, state.sidecar_config.ctx_size, prompt.truncated_messages
             )));
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Branch");
             let branches = state.branch_options();
             let active = state.session.as_ref().and_then(|session| session.metadata.active_leaf_id.clone());
@@ -90,21 +95,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> 
                         }
                     }
                 });
-            if ui.button("Rename").clicked() {
+            if icon_text_button(ui, OrbIcon::Rename, "Rename").clicked() {
                 action = Some(Action::Rename);
             }
-            if ui.button("Delete").on_hover_text("Delete the selected local conversation").clicked() {
+            if icon_text_button(ui, OrbIcon::Delete, "Delete").on_hover_text("Delete the selected local conversation").clicked() {
                 action = Some(Action::Delete);
             }
         });
-        ui.add(TextEdit::singleline(&mut state.rename_title).hint_text("Conversation title"));
+        ui.add(TextEdit::singleline(&mut state.rename_title).hint_text("Conversation title").desired_width(f32::INFINITY));
         ui.separator();
 
-        let available = ui.available_height() - 175.0;
+        let available = (ui.available_height() - 224.0).max(160.0);
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
-            .max_height(available.max(160.0))
+            .max_height(available)
             .show(ui, |ui| {
                 for message in &messages {
                     message_card(ui, message.role, &message.content, message.token_count);
@@ -112,12 +117,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> 
                 if state.generating {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Local model is generating…").color(CYAN));
+                        ui.label(RichText::new("Local model is generating…").color(HONEY));
                     });
                 }
                 if messages.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(40.0);
+                    ui.centered_and_justified(|ui| {
                         ui.label(RichText::new("Begin a private, local conversation").size(20.0).color(TEXT_SECONDARY));
                     });
                 }
@@ -132,44 +136,42 @@ pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> 
                         ui.selectable_value(&mut state.sampling_preset, preset, format!("{preset:?}"));
                     }
                 });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if state.generating {
-                    if ui.button("Cancel").clicked() {
-                        action = Some(Action::Cancel);
-                    }
-                } else if ui.button(RichText::new("Send  Ctrl+Enter").color(CYAN).strong()).clicked() {
-                    action = Some(Action::Send);
+            if state.generating {
+                if icon_text_button(ui, OrbIcon::Stop, "Cancel").clicked() {
+                    action = Some(Action::Cancel);
                 }
-            });
+            } else if primary_icon_text_button(ui, OrbIcon::Send, "Send  Ctrl+Enter").clicked() {
+                action = Some(Action::Send);
+            }
         });
-        ui.add(TextEdit::multiline(&mut state.composer).desired_rows(3).hint_text("Write a prompt for the local model…"));
+        ui.add(TextEdit::multiline(&mut state.composer).desired_rows(3).desired_width(f32::INFINITY).hint_text("Write a prompt for the local model…"));
         if ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.ctrl) {
             action = Some(Action::Send);
         }
 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Handoff").small().color(TEXT_SECONDARY));
-            if ui.button("Send to Books").clicked() {
+            if icon_text_button(ui, OrbIcon::Books, "Send to Books").clicked() {
                 if let Some(text) = handoff_text(state, &messages) {
                     commands.push(CrossTabCommand::SendToPlotweaverOutline { text });
                 }
             }
-            if ui.button("Send to Images").clicked() {
+            if icon_text_button(ui, OrbIcon::Images, "Send to Canvas").clicked() {
                 if let Some(prompt) = handoff_text(state, &messages) {
                     commands.push(CrossTabCommand::SendToCanvasPrompt { prompt, reference_asset: None });
                 }
             }
-            if ui.button("Send to Dubbing").clicked() {
+            if icon_text_button(ui, OrbIcon::Dubbing, "Send to Dubbing").clicked() {
                 if let Some(text) = handoff_text(state, &messages) {
                     commands.push(CrossTabCommand::SendToDubbingTranslate { text, source_language: None, target_language: "ru".into() });
                 }
             }
         });
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut state.viewer_asset_path).hint_text("Image path for ViewCraft"));
-            if ui.button("Open in Viewer").clicked() && !state.viewer_asset_path.trim().is_empty() {
+            if icon_text_button(ui, OrbIcon::Viewer, "Open in Viewer").clicked() && !state.viewer_asset_path.trim().is_empty() {
                 commands.push(CrossTabCommand::OpenInViewer { asset_path: state.viewer_asset_path.trim().into() });
             }
+            ui.add(TextEdit::singleline(&mut state.viewer_asset_path).hint_text("Image path for ViewCraft").desired_width(ui.available_width()));
         });
         crate::views::notice(ui, &state.notice);
     });
@@ -195,26 +197,22 @@ fn handoff_text(state: &ChatViewState, messages: &[meais_chat_engine::StoredMess
 }
 
 fn message_card(ui: &mut egui::Ui, role: ChatRole, content: &str, tokens: Option<u32>) {
-    let (name, color) = match role {
-        ChatRole::User => ("You", GOLD),
-        ChatRole::Assistant => ("MEAIS", CYAN),
-        ChatRole::System => ("System", TEXT_SECONDARY),
-        ChatRole::Tool => ("Tool", TEXT_SECONDARY),
+    let name = match role {
+        ChatRole::User => "You",
+        ChatRole::Assistant => "MEAIS",
+        ChatRole::System => "System",
+        ChatRole::Tool => "Tool",
     };
-    card_frame().show(ui, |ui| {
+    show_card(ui, |ui| {
         ui.horizontal(|ui| {
-            match role {
-                ChatRole::User => { gold_badge(ui, name); }
-                ChatRole::Assistant => { cyan_pill(ui, name); }
-                _ => { ui.label(RichText::new(name).strong().color(color)); }
-            }
+            pill(ui, name);
             if let Some(tokens) = tokens {
                 ui.label(RichText::new(format!("{tokens} tokens")).small().color(TEXT_SECONDARY));
             }
         });
         render_content(ui, content);
     });
-    ui.add_space(6.0);
+    ui.add_space(SPACE_2);
 }
 
 fn render_content(ui: &mut egui::Ui, content: &str) {
@@ -228,7 +226,7 @@ fn render_content(ui: &mut egui::Ui, content: &str) {
         if let Some(end) = after.find("```") {
             let block = &after[..end];
             let code = block.split_once('\n').map(|(_, code)| code).unwrap_or(block);
-            egui::Frame::none().fill(Color32::from_rgb(9, 17, 34)).inner_margin(10.0).show(ui, |ui| {
+            egui::Frame::none().fill(CANVAS).inner_margin(SPACE_3).show(ui, |ui| {
                 ui.add(TextEdit::multiline(&mut code.to_owned()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false));
             });
             rest = &after[end + 3..];

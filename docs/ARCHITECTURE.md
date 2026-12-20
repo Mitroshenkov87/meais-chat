@@ -21,14 +21,14 @@ meais-chat/
     ├── meais-images/          # ForgeCraft: Canvas generation/editing + Model Forge LoRA training
     ├── meais-dubbing/         # Movie Dubber: end-to-end local video dubbing pipeline
     ├── meais-viewer/          # ViewCraft: ImageGlass-style viewer, batch converter, Enlarge/Clarity hooks
-    ├── meais-app/             # Unified eframe/egui desktop shell (5 tabs + GPU/worker bar + MDL manager)
+    ├── meais-app/             # Unified eframe/egui desktop shell (6 tabs + GPU/worker bar + MDL manager)
     └── meais-cli/             # Unified clap CLI with --json output and selftest
 ```
 
 ## Core Contracts (`crates/meais-core`)
 
 1. **Paths (`paths.rs`)**:
-   - `MEAIS_HOME` overrides root data directory (Windows: `%LOCALAPPDATA%\MEAIS Suite`, Linux: `${XDG_DATA_HOME:-~/.local/share}/meais-suite`).
+   - `MEAIS_HOME` overrides root data directory (Windows: `%LOCALAPPDATA%\MEAIS`, Linux: `${XDG_DATA_HOME:-~/.local/share}/meais`). When the new directory is absent and the legacy `MEAIS Suite` / `meais-suite` directory exists, the existing legacy directory is reused without moving files.
    - `MEAIS_MODELS_DIR` overrides model store directory (default: `<MEAIS_HOME>/models`).
    - Subdirectories: `runtime/`, `cache/`, `state/`, `models/`.
 
@@ -57,5 +57,5 @@ meais-chat/
 
 ## Desktop Tab Layout (`crates/meais-app`)
 
-- **Top Tab Bar**: `Chat` | `Books` | `Images` | `Dubbing` | `Viewer` + quick buttons for **Model Manager** and **Settings**.
+- **Collapsible Sidebar**: `Chat` | `Books` | `Canvas Studio` | `Model Forge` | `Dubbing` | `Viewer` + quick buttons for **Model Manager** and **Theme & Settings**. Model Forge contains Image LoRA and Voices tabs; Books selects trained voices for narration.
 - **Bottom Status Bar**: Live GPU lock owner, active VRAM budget, and worker queue progress with one-click cancel.

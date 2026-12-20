@@ -2,15 +2,19 @@ use egui::{Color32, RichText};
 use meais_core::gpu_lock::GPU_LOCK_SCHEMA;
 use meais_core::MeaisPaths;
 
+use crate::icons::{icon_text_button, OrbIcon};
 use crate::state::AppState;
-use crate::theme::{section_header, BORDER, CANVAS, CYAN, ELEVATED, ERROR, GOLD, PANEL, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING};
+use crate::theme::{
+    pill, section_header, show_card, BORDER, CANVAS, DEEP_HONEY, ELEVATED, ERROR, HONEY,
+    PANEL, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+};
 use crate::views::notice;
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
-    section_header(ui, "Settings & diagnostics", Some("Shared paths, hardware, GPU arbitration, and Orb Core"));
-    ui.add_space(8.0);
+    section_header(ui, "Theme & diagnostics", Some("Shared paths, hardware and GPU arbitration"));
+    ui.add_space(SPACE_3);
     ui.columns(2, |columns| {
-        crate::theme::card_frame().show(&mut columns[0], |ui| {
+        show_card(&mut columns[0], |ui| {
             section_header(ui, "Paths & storage", None);
             paths(ui, &state.paths);
             ui.separator();
@@ -31,11 +35,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             if let Some(error) = &state.hardware.error {
                 ui.colored_label(ERROR, error);
             }
-            if ui.button("Refresh hardware + GPU lock").clicked() {
+            if icon_text_button(ui, OrbIcon::Refresh, "Refresh hardware + GPU lock").clicked() {
                 state.refresh_runtime_status();
             }
         });
-        crate::theme::card_frame().show(&mut columns[1], |ui| {
+        show_card(&mut columns[1], |ui| {
             section_header(ui, "GPU lock", Some(GPU_LOCK_SCHEMA));
             ui.label(RichText::new(state.paths.gpu_lock_file().display().to_string()).monospace());
             if let Some(lock) = &state.gpu_lock.state {
@@ -53,24 +57,26 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.colored_label(ERROR, error);
             }
             ui.separator();
-            section_header(ui, "Orb Core palette", Some("Midnight navy · luminous cyan · brushed gold"));
-            for (name, color) in [("Canvas", CANVAS), ("Panel", PANEL), ("Elevated", ELEVATED), ("Border", BORDER), ("Primary text", TEXT_PRIMARY), ("Secondary text", TEXT_SECONDARY), ("Cyan", CYAN), ("Gold", GOLD), ("Success", SUCCESS), ("Warning", WARNING), ("Error", ERROR)] {
+            section_header(ui, "Palette", Some("Maximally dark graphite · nuclear honey accents"));
+            for (name, color) in [("Canvas", CANVAS), ("Panel", PANEL), ("Elevated", ELEVATED), ("Border", BORDER), ("Primary text", TEXT_PRIMARY), ("Secondary text", TEXT_SECONDARY), ("Honey", HONEY), ("Deep honey", DEEP_HONEY), ("Success", SUCCESS), ("Warning", WARNING), ("Error", ERROR)] {
                 swatch(ui, name, color);
             }
         });
     });
-    ui.add_space(8.0);
-    crate::theme::card_frame().show(ui, |ui| {
+    ui.add_space(SPACE_3);
+    show_card(ui, |ui| {
         section_header(ui, "Keyboard shortcuts", None);
-        for (keys, action) in [("Ctrl+1 … Ctrl+5", "Switch studio"), ("Ctrl+M", "Toggle Model Manager"), ("Ctrl+,", "Toggle Settings"), ("Ctrl+Enter", "Send chat prompt"), ("Esc", "Close overlay")] {
+        for (keys, action) in [("Ctrl+1 … Ctrl+6", "Switch studio"), ("Ctrl+M", "Toggle Model Manager"), ("Ctrl+,", "Toggle Theme & Settings"), ("Ctrl+Enter", "Send chat prompt"), ("Esc", "Close overlay")] {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(keys).monospace().color(CYAN));
+                ui.label(RichText::new(keys).monospace().color(HONEY));
                 ui.label(action);
             });
         }
+        ui.add_space(SPACE_2);
+        pill(ui, "Graphite surfaces · honey actions · 4/8 px grid");
     });
-    let notice = state.settings.command_query.is_empty().then_some("Command search: use Ctrl+1…5 to jump directly to a studio.".to_owned());
-    notice_ui(ui, &notice);
+    let message = state.settings.command_query.is_empty().then_some("Command search: use Ctrl+1…6 to jump directly to a studio.".to_owned());
+    notice(ui, &message);
 }
 
 fn paths(ui: &mut egui::Ui, paths: &MeaisPaths) {
@@ -82,12 +88,8 @@ fn paths(ui: &mut egui::Ui, paths: &MeaisPaths) {
 
 fn swatch(ui: &mut egui::Ui, name: &str, color: Color32) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 18.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 20.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 4.0, color);
         ui.label(format!("{name} · #{:02X}{:02X}{:02X}", color.r(), color.g(), color.b()));
     });
-}
-
-fn notice_ui(ui: &mut egui::Ui, value: &Option<String>) {
-    notice(ui, value);
 }

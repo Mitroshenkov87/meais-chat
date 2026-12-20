@@ -9,6 +9,10 @@ use meais_books::audiobook::model::{BookProject, ExportFormat};
 use meais_books::audiobook::playback::{PlaybackState, PlaybackStatus};
 use meais_books::audiobook::russian::{normalize_explicit_stress, StressDictionary};
 use meais_books::audiobook::tts_worker::NarrationQueue;
+use meais_books::audiobook::voice_training::{
+    dry_run as dry_run_voice, scan_dataset as scan_voice_dataset, voice_id,
+    write_dry_run_manifest, TrainingClip, VoiceTrainingConfig, VoiceTrainingPlan,
+};
 use meais_books::audiobook::voices::{VoiceProfile, VoiceRegistry};
 use meais_books::plotweaver::bible::{
     CharacterSheet, PlotProject, TimelineEvent, WorldEntry,
@@ -57,16 +61,18 @@ use uuid::Uuid;
 pub enum StudioTab {
     Chat,
     Books,
-    Images,
+    CanvasStudio,
+    ModelForge,
     Dubbing,
     Viewer,
 }
 
 impl StudioTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Chat,
         Self::Books,
-        Self::Images,
+        Self::CanvasStudio,
+        Self::ModelForge,
         Self::Dubbing,
         Self::Viewer,
     ];
@@ -75,7 +81,8 @@ impl StudioTab {
         match self {
             Self::Chat => "Chat",
             Self::Books => "Books",
-            Self::Images => "Images & Forge",
+            Self::CanvasStudio => "Canvas Studio",
+            Self::ModelForge => "Model Forge",
             Self::Dubbing => "Dubbing",
             Self::Viewer => "Viewer",
         }
@@ -85,7 +92,8 @@ impl StudioTab {
         match self {
             Self::Chat => "Atomic Chat · local conversations",
             Self::Books => "BookCraft · narration and drafting",
-            Self::Images => "ForgeCraft · canvas and LoRA training",
+            Self::CanvasStudio => "ForgeCraft · image generation",
+            Self::ModelForge => "ForgeCraft · image LoRA and voice training",
             Self::Dubbing => "Movie Dubber · resumable local pipelines",
             Self::Viewer => "ViewCraft · inspection and restoration",
         }
@@ -95,9 +103,10 @@ impl StudioTab {
         match self {
             Self::Chat => 1,
             Self::Books => 2,
-            Self::Images => 3,
-            Self::Dubbing => 4,
-            Self::Viewer => 5,
+            Self::CanvasStudio => 3,
+            Self::ModelForge => 4,
+            Self::Dubbing => 5,
+            Self::Viewer => 6,
         }
     }
 }
@@ -210,6 +219,7 @@ impl CrossTabQueue {
 pub struct AppState {
     pub paths: MeaisPaths,
     pub active_tab: StudioTab,
+    pub sidebar_collapsed: bool,
     pub overlay: Option<Overlay>,
     pub hardware: HardwareSnapshot,
     pub gpu_lock: GpuLockSnapshot,
@@ -218,6 +228,7 @@ pub struct AppState {
     pub chat: ChatViewState,
     pub books: BooksViewState,
     pub images: ImagesViewState,
+    pub voices: VoiceTrainingState,
     pub dubbing: DubbingViewState,
     pub viewer: ViewerViewState,
     pub models: ModelsViewState,
@@ -236,6 +247,7 @@ impl AppState {
         Self {
             paths,
             active_tab: StudioTab::Chat,
+            sidebar_collapsed: false,
             overlay: None,
             hardware,
             gpu_lock,
@@ -244,6 +256,7 @@ impl AppState {
             chat,
             books,
             images: ImagesViewState::default(),
+            voices: VoiceTrainingState::default(),
             dubbing: DubbingViewState::default(),
             viewer: ViewerViewState::default(),
             models,
@@ -306,15 +319,14 @@ impl AppState {
                 prompt,
                 reference_asset,
             } => {
-                self.images.mode = ImagesMode::Canvas;
                 self.images.job.prompt = prompt;
                 self.images.job.source_image = reference_asset;
-                self.active_tab = StudioTab::Images;
+                self.active_tab = StudioTab::CanvasStudio;
             }
             CrossTabCommand::SendToForgeCaption { caption, asset_path } => {
-                self.images.mode = ImagesMode::Forge;
+                self.images.forge_tab = ModelForgeTab::ImageLora;
                 self.images.incoming_caption = Some((caption, asset_path));
-                self.active_tab = StudioTab::Images;
+                self.active_tab = StudioTab::ModelForge;
             }
             CrossTabCommand::SendToDubbingTranslate {
                 text,
@@ -348,10 +360,9 @@ impl AppState {
                 self.active_tab = StudioTab::Chat;
             }
             meais_viewer::ViewerHandoffTarget::CanvasImages => {
-                self.images.mode = ImagesMode::Canvas;
                 self.images.job.prompt = handoff.message.unwrap_or_default();
                 self.images.job.source_image = Some(handoff.asset_path);
-                self.active_tab = StudioTab::Images;
+                self.active_tab = StudioTab::CanvasStudio;
             }
             meais_viewer::ViewerHandoffTarget::Dubbing => {
                 self.dubbing.input_path = handoff.asset_path.to_string_lossy().into_owned();
@@ -945,13 +956,13 @@ impl BooksViewState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImagesMode {
-    Canvas,
-    Forge,
+pub enum ModelForgeTab {
+    ImageLora,
+    Voices,
 }
 
 pub struct ImagesViewState {
-    pub mode: ImagesMode,
+    pub forge_tab: ModelForgeTab,
     pub job: CanvasJobSpec,
     pub seed_input: String,
     pub last_canvas_plan: Option<CanvasJobSpec>,
@@ -975,7 +986,7 @@ impl Default for ImagesViewState {
         let job = CanvasJobSpec::default();
         let seed_input = job.seed_display();
         Self {
-            mode: ImagesMode::Canvas,
+            forge_tab: ModelForgeTab::ImageLora,
             job,
             seed_input,
             last_canvas_plan: None,
@@ -1106,6 +1117,98 @@ impl ImagesViewState {
                     "Restricted policy gate: {} is required and fails closed when unavailable",
                     estimator.descriptor().name
                 )
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct VoiceTrainingState {
+    pub config: VoiceTrainingConfig,
+    pub clips: Vec<TrainingClip>,
+    pub plan: Option<VoiceTrainingPlan>,
+    pub manifest_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl VoiceTrainingState {
+    pub fn scan(&mut self) {
+        self.error = None;
+        self.notice = None;
+        match scan_voice_dataset(&self.config.dataset_dir) {
+            Ok(clips) => {
+                self.notice = Some(format!("Scanned {} voice clips", clips.len()));
+                self.clips = clips;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn dry_run(&mut self) {
+        self.error = None;
+        self.notice = None;
+        match dry_run_voice(&self.config) {
+            Ok(plan) => {
+                self.clips = plan.clips.clone();
+                self.notice = Some(format!(
+                    "Dry run ready: {} optimizer steps · {:.1} GiB VRAM estimated",
+                    plan.optimizer_steps, plan.vram_estimate_gb
+                ));
+                self.plan = Some(plan);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn save_manifest(&mut self, paths: &MeaisPaths) {
+        self.error = None;
+        self.notice = None;
+        let id = voice_id(&self.config.voice_name);
+        if id.is_empty() {
+            self.error = Some("Voice name must contain a letter or number".into());
+            return;
+        }
+        let output = paths
+            .state()
+            .join("voice-training")
+            .join(format!("{id}-dry-run.json"));
+        match write_dry_run_manifest(&self.config, &output) {
+            Ok(plan) => {
+                self.clips = plan.clips.clone();
+                self.plan = Some(plan);
+                self.manifest_path = Some(output.clone());
+                self.notice = Some(format!("Saved dry-run manifest to {}", output.display()));
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn register_voice(&mut self, paths: &MeaisPaths) -> Option<VoiceProfile> {
+        self.error = None;
+        self.notice = None;
+        let id = voice_id(&self.config.voice_name);
+        if id.is_empty() {
+            self.error = Some("Voice name must contain a letter or number".into());
+            return None;
+        }
+        let result = (|| {
+            let mut registry = VoiceRegistry::load(paths).map_err(|error| error.to_string())?;
+            let mut profile = VoiceProfile::new(self.config.voice_name.trim(), "und");
+            profile.description = "Voice trained in Model Forge".into();
+            profile.engine_voice = Some(id);
+            registry.create(profile.clone()).map_err(|error| error.to_string())?;
+            registry.save().map_err(|error| error.to_string())?;
+            Ok(profile)
+        })();
+        match result {
+            Ok(profile) => {
+                self.notice = Some(format!("Registered {} for Books narration", profile.name));
+                Some(profile)
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
             }
         }
     }

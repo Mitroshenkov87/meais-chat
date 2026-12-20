@@ -1,6 +1,6 @@
 [package]
 name = "meais-app"
-description = "Unified Orb Core desktop shell for MEAIS Chat"
+description = "Unified graphite desktop shell for MEAIS Chat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
