@@ -3,8 +3,10 @@ pub mod client;
 pub mod config;
 pub mod dispatch;
 pub mod error;
+pub mod gguf_meta;
 pub mod sidecar;
 pub mod store;
+pub mod vram_plan;
 
 pub use budget::{BudgetedPrompt, ContextBudgeter};
 pub use client::{

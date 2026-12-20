@@ -5,6 +5,7 @@ use std::sync::{
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{mpsc, Notify};
 
 use crate::{
@@ -78,7 +79,9 @@ pub struct ChatCompletionResponse {
 
 impl ChatCompletionResponse {
     pub fn content(&self) -> Option<&str> {
-        self.choices.first().map(|choice| choice.message.content.as_str())
+        self.choices
+            .first()
+            .map(|choice| choice.message.content.as_str())
     }
 }
 
@@ -210,14 +213,38 @@ impl LocalChatClient {
         messages: Vec<ChatRequestMessage>,
         sampling: SamplingParams,
     ) -> Result<ChatCompletionResponse> {
-        let request = self.request(&messages, &sampling, false);
+        self.complete_chat_inner(messages, sampling, None).await
+    }
+
+    pub async fn complete_chat_with_format(
+        &self,
+        messages: Vec<ChatRequestMessage>,
+        sampling: SamplingParams,
+        response_format: Option<Value>,
+    ) -> Result<ChatCompletionResponse> {
+        self.complete_chat_inner(messages, sampling, response_format)
+            .await
+    }
+
+    async fn complete_chat_inner(
+        &self,
+        messages: Vec<ChatRequestMessage>,
+        sampling: SamplingParams,
+        response_format: Option<Value>,
+    ) -> Result<ChatCompletionResponse> {
+        let mut request = self.request(&messages, &sampling, false);
+        request.response_format = response_format;
         let response = self
             .http
             .post(self.endpoint())
             .json(&request)
             .send()
             .await?;
-        ensure_success(response).await?.json().await.map_err(Into::into)
+        ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(Into::into)
     }
 
     fn endpoint(&self) -> String {
@@ -242,6 +269,7 @@ impl LocalChatClient {
             stop: &sampling.stop_tokens,
             seed: sampling.seed,
             stream,
+            response_format: None,
         }
     }
 }
@@ -260,6 +288,8 @@ struct LocalChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u64>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<Value>,
 }
 
 async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
@@ -351,7 +381,10 @@ async fn process_event_line(
 
     for choice in event.choices {
         let chunk = StreamChunk {
-            delta: choice.delta.and_then(|delta| delta.content).unwrap_or_default(),
+            delta: choice
+                .delta
+                .and_then(|delta| delta.content)
+                .unwrap_or_default(),
             finish_reason: choice.finish_reason,
             usage: event.usage.clone(),
         };
