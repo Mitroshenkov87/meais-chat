@@ -28,6 +28,7 @@ meais-core.workspace = true
 meais-dubbing.workspace = true
 meais-images.workspace = true
 meais-viewer.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -1,0 +1,127 @@
+{
+  "schema": "meais-model/1",
+  "id": "florence2-large",
+  "display_name": "Florence-2-large",
+  "app_ids": [
+    "model-forge"
+  ],
+  "task": "image-text-to-text",
+  "license": "mit",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1560,
+      "sha256": "28aac17b0f70983ef58c18a7ee355503e454ce3178fce77a7b50503906df0635"
+    },
+    {
+      "path": "CODE_OF_CONDUCT.md",
+      "size": 444,
+      "sha256": "9daeae709a0bd71bcfd1c96dc5822ecec5210327eff929da64b0ae7f8faf1444"
+    },
+    {
+      "path": "LICENSE",
+      "size": 1141,
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+    },
+    {
+      "path": "README.md",
+      "size": 16315,
+      "sha256": "16212f1929e4992649d18b812e0ebf7ebbbaffd90a5ba23dfdc5c78df2f92ac2"
+    },
+    {
+      "path": "SECURITY.md",
+      "size": 2656,
+      "sha256": "7b6976eec43edfa68b79a459dd089c56b7a395916dbf1a01bd11e6d86e12128f"
+    },
+    {
+      "path": "SUPPORT.md",
+      "size": 1244,
+      "sha256": "149773411caf2c59cb1a6bfb2c6f070d1d054f1f018e7a80be319a8c384eeaf5"
+    },
+    {
+      "path": "config.json",
+      "size": 2445,
+      "sha256": "6f8a8f92a74ce18b5c1e5646b4a8222477dd1ac49f31b953e75d6fc3e0f8583a"
+    },
+    {
+      "path": "configuration_florence2.py",
+      "size": 15119,
+      "sha256": "de2e45a975b3582de05d2f4d963a3e9f9a3d20dccf78d28e0052932a0be93bdf"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 51,
+      "sha256": "30e9865458ecc8ee931eeeb43f44f1d169c5ab95be39e0072142a7a6b8f31990"
+    },
+    {
+      "path": "model.safetensors",
+      "size": 1553563458,
+      "sha256": "4f38ce741c6b71188fe2b3419a55e11917a8a7b321ae2e63c61da0191b0ebad7"
+    },
+    {
+      "path": "modeling_florence2.py",
+      "size": 127455,
+      "sha256": "5162bf465e61b6e29cc113a467630ec3cb56ed8e4d46eb6207157f10fb9b8a24"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "size": 806,
+      "sha256": "2f5921bbc53c7cc04251e1027b45b1cec726276be6db23d1bb40641bfbe2cf29"
+    },
+    {
+      "path": "processing_florence2.py",
+      "size": 48674,
+      "sha256": "c655782a9e4347965c735ea54cbc4e98fdbc02155ffd1ce2ecd61f42c45eda28"
+    },
+    {
+      "path": "pytorch_model.bin",
+      "size": 1555689792,
+      "sha256": "8b7d99c2ca930af3bcc4625df55c82b6bb372456280310b5189c519d6083a270"
+    },
+    {
+      "path": "sample_inference.ipynb",
+      "size": 5709916,
+      "sha256": "1dabc0f882f7f14752dec6c74404e516d99faf4db3e8bb93cd44a453d0981365"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 1355863,
+      "sha256": "847bbeab6174d66a88898f729d52fa8d355fafe1bea101cf960dd404581df70e"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 34,
+      "sha256": "79ffcf43af8ebda99d165f61d243180da2e2639952e41e71e11611c18770489c"
+    },
+    {
+      "path": "vocab.json",
+      "size": 1099884,
+      "sha256": "394fdc63c71aabe0a9b97117f5d62fb5fcc4d59b2b3ea929a3929e6a53217b3c"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "microsoft/Florence-2-large",
+      "revision": "21a599d414c4d928c9032694c424fb94458e3594"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 2.0,
+    "recommended_vram_gib": 4.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "microsoft/Florence-2-large",
+  "card_url": "https://huggingface.co/microsoft/Florence-2-large",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-17"
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "schema": "meais-model/1",
+  "id": "t-lite-it-2.1",
+  "display_name": "MEAIS T-lite-it-2.1 (GGUF)",
+  "app_ids": [
+    "plotweaver"
+  ],
+  "task": "text-generation",
+  "license": "apache-2.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1664,
+      "sha256": "4712c0f2d2af9172c21a65685f039edde9b91713d432cf126821eb401deccbc2"
+    },
+    {
+      "path": "IQ4_XS.gguf",
+      "size": 4561837632,
+      "sha256": "0f0d10020cd7186c5fa46eed0feb5007f5af7fdef01dcd90883e8fe5ee758df0"
+    },
+    {
+      "path": "IQ4_XS.gguf.sha256",
+      "size": 78,
+      "sha256": "df513160232face2c625dcb3e354ed66b638126b199fbfec2c9da753e3cba6c2"
+    },
+    {
+      "path": "Q5_K_M.gguf",
+      "size": 5850952896,
+      "sha256": "3a418e95f953f8d52c8f4047f8731bde37bc1874013bf22e2ea49216fa586b5d"
+    },
+    {
+      "path": "Q5_K_M.gguf.sha256",
+      "size": 78,
+      "sha256": "efd29643931b70134fe263367ef504e9ab9fee31c11a0b198f7437a2b0108848"
+    },
+    {
+      "path": "README.md",
+      "size": 3525,
+      "sha256": "2477fda76ea26bc8ada97c3be91911b193c7bc93e6366df31a6add07b7497c28"
+    },
+    {
+      "path": "README.md.sha256",
+      "size": 76,
+      "sha256": "a910377c9698ebe3b7d6c95b6ffa46f1d888e93da777741977b2b41a4aabd840"
+    },
+    {
+      "path": "imatrix.gguf",
+      "size": 10702016,
+      "sha256": "8497a2d85eeebf6958a3253cfccd4ab1ad5d406aa2c3076bce8533a2338445d5"
+    },
+    {
+      "path": "imatrix.gguf.sha256",
+      "size": 79,
+      "sha256": "f89f014576fafff8cc8edfe126f7bf06895aacee4723a3383eb8997e4992d829"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-t-lite-it-2.1",
+      "revision": "d06307f15311bc5d385c213ef82f52d6dc20ced3"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 7.5,
+    "recommended_vram_gib": 15.5,
+    "gpu_min_cc": 6.0
+  },
+  "runtime": {
+    "engine": "llama.cpp",
+    "version_req": "b11476"
+  },
+  "base_model": "t-tech/T-lite-it-2.1",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-t-lite-it-2.1",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-11"
+  }
+}

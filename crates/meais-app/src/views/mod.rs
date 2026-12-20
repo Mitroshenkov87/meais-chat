@@ -3,6 +3,7 @@ pub mod chat;
 pub mod dubbing;
 pub mod images;
 pub mod models;
+pub mod right_panel;
 pub mod settings;
 pub mod viewer;
 pub mod voices;

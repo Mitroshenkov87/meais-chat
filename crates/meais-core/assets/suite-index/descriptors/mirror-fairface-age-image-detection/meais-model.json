@@ -1,0 +1,123 @@
+{
+  "schema": "meais-model/1",
+  "id": "mirror-fairface-age-image-detection",
+  "display_name": "MEAIS FairFace age image detection",
+  "app_ids": [
+    "canvas"
+  ],
+  "task": "image-classification",
+  "license": "apache-2.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1519,
+      "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+          "revision": "321f7b4a5388a9dbb571096e6d98e9de410d2e41"
+        },
+        {
+          "kind": "hf",
+          "ref": "dima806/fairface_age_image_detection",
+          "revision": "4e02ab8057ea7fd74b1670940995c5dfda3e6ec0"
+        }
+      ]
+    },
+    {
+      "path": "README.md",
+      "size": 2465,
+      "sha256": "75a79b79e31024e7690ece7e3b0746b907cda29fa3f3f8b25f1b36ad31ac4581",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+          "revision": "321f7b4a5388a9dbb571096e6d98e9de410d2e41"
+        }
+      ]
+    },
+    {
+      "path": "config.json",
+      "size": 967,
+      "sha256": "1ce878a77395b4a6a4da291a09b2b627d7d9b31bbe3be1fb1a37ad4d63f1a7e2",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+          "revision": "321f7b4a5388a9dbb571096e6d98e9de410d2e41"
+        },
+        {
+          "kind": "hf",
+          "ref": "dima806/fairface_age_image_detection",
+          "revision": "4e02ab8057ea7fd74b1670940995c5dfda3e6ec0"
+        }
+      ]
+    },
+    {
+      "path": "model.safetensors",
+      "size": 343245508,
+      "sha256": "1265d8e5a8a363a615898be873c224aebc6f310654bf23b1745da0975a7b7555",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+          "revision": "321f7b4a5388a9dbb571096e6d98e9de410d2e41"
+        },
+        {
+          "kind": "hf",
+          "ref": "dima806/fairface_age_image_detection",
+          "revision": "4e02ab8057ea7fd74b1670940995c5dfda3e6ec0"
+        }
+      ]
+    },
+    {
+      "path": "preprocessor_config.json",
+      "size": 351,
+      "sha256": "445c77049d082004aa07593344d5e1f521f1198228bf586196f70ce7ae021414",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+          "revision": "321f7b4a5388a9dbb571096e6d98e9de410d2e41"
+        },
+        {
+          "kind": "hf",
+          "ref": "dima806/fairface_age_image_detection",
+          "revision": "4e02ab8057ea7fd74b1670940995c5dfda3e6ec0"
+        }
+      ]
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+      "revision": "321f7b4a5388a9dbb571096e6d98e9de410d2e41"
+    },
+    {
+      "kind": "hf",
+      "ref": "dima806/fairface_age_image_detection",
+      "revision": "4e02ab8057ea7fd74b1670940995c5dfda3e6ec0"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 0.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.41.0"
+  },
+  "base_model": "dima806/fairface_age_image_detection",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-18"
+  },
+  "mirror_policy": "strict-priority"
+}

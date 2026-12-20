@@ -1,0 +1,97 @@
+{
+  "schema": "meais-model/1",
+  "id": "mirror-sage-fredt5-distilled-95m",
+  "display_name": "MEAIS SAGE FRED-T5 distilled 95M (ru spelling)",
+  "app_ids": [
+    "audiobook-builder"
+  ],
+  "task": "text2text-generation",
+  "license": "mit",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1519,
+      "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+    },
+    {
+      "path": ".gitignore",
+      "size": 10,
+      "sha256": "cf237c7aff44efbe6e502e645c3e06da03a69d7bdeb43392108ef3348143417e"
+    },
+    {
+      "path": "README.md",
+      "size": 8475,
+      "sha256": "23ea25878a65ff1b7c9173109fe372244ee431c5a5decb940c64919b7a1fcc94"
+    },
+    {
+      "path": "added_tokens.json",
+      "size": 2718,
+      "sha256": "72eb0881ed66d14bf9bdef9a7d2e349feac12192b637cea434eb8d613363d096"
+    },
+    {
+      "path": "config.json",
+      "size": 789,
+      "sha256": "72b90b12d36ff093addc0a9ebb5a787d66f9d63179c26eaba0403e18af04495d"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 184,
+      "sha256": "5acde765853e2cb8bcbd8cb58b2ee4576a68169db358ec3ece84034d13f753cb"
+    },
+    {
+      "path": "images/sage_banner.jpg",
+      "size": 44852,
+      "sha256": "041a946c6a1e3f0bea74bec36fd8b4345166ae47fa86235be950888eb3af8af8"
+    },
+    {
+      "path": "merges.txt",
+      "size": 1270925,
+      "sha256": "bd05ba8658a199897510cd84cd98ec1424c812259db6e03319c33a5bfcac2b90"
+    },
+    {
+      "path": "model.safetensors",
+      "size": 382561704,
+      "sha256": "e005b48ae460cbf5f82f0f3da8b13d5df7c2c98eb1e02ed8a7d525d3de7a9bfe"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "size": 689,
+      "sha256": "b0f214e9f7abc4670a0a45ebd82a0695eb9555848fe719dc52dc66b83604d827"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 20309,
+      "sha256": "f3cdf7bc5498f4698b6822de7c9c5bef60e76cd9aec7db8d0d3f26c09945d713"
+    },
+    {
+      "path": "vocab.json",
+      "size": 1813640,
+      "sha256": "a1bbb734326805d8ef4c6ff183cc6b7bbaa382e666f5eaa2c9b2381c4ea89378"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-mirror-sage-fredt5-distilled-95m",
+      "revision": "0293029610771bb7310ce5b4b210f40ac8c024f7"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 2.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "ai-forever/sage-fredt5-distilled-95m",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-mirror-sage-fredt5-distilled-95m",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-11"
+  }
+}

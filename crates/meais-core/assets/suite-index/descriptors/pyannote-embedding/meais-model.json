@@ -1,0 +1,102 @@
+{
+  "schema": "meais-model/1",
+  "id": "pyannote-embedding",
+  "display_name": "MEAIS pyannote embedding",
+  "app_ids": [
+    "movie-dubber"
+  ],
+  "task": "speaker-embedding",
+  "license": "mit",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1519,
+      "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+    },
+    {
+      "path": "LICENSE",
+      "size": 1061,
+      "sha256": "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba"
+    },
+    {
+      "path": "NOTICE.md",
+      "size": 709,
+      "sha256": "fa8ee01e1b44f28dbc5e9a9be7d8c2c75fba8c3f62315ecbc67a6f037f36fea9"
+    },
+    {
+      "path": "README.md",
+      "size": 913,
+      "sha256": "829486d82d5bff4b3b3f081a5c757ee9e58c49902f3f9199cb40e9bed7586250"
+    },
+    {
+      "path": "SHA256SUMS",
+      "size": 865,
+      "sha256": "9b59bb115892d79f5cb15b80f177cf3ea8c97796b8cdca2d1b0dcc289058032d"
+    },
+    {
+      "path": "UPSTREAM_README.md",
+      "size": 4549,
+      "sha256": "3c4381d88b2dcef82832879046d766f10b8a12a637d9a4dd90eee63e6514de18"
+    },
+    {
+      "path": "config.yaml",
+      "size": 1996,
+      "sha256": "ca62ad63622a8e983ad5254a32a354b9dc69673485424d67f979c75bfffae38a"
+    },
+    {
+      "path": "hparams.yaml",
+      "size": 93,
+      "sha256": "7bee3c87bc68277d92b9fd01c36429ce94b649d0ebd1df3f72403a994a59db96"
+    },
+    {
+      "path": "hydra.yaml",
+      "size": 5291,
+      "sha256": "28aad8d4d6328da803a94be9b847db9e95dfa71617888397a054ef2507a174b4"
+    },
+    {
+      "path": "overrides.yaml",
+      "size": 315,
+      "sha256": "4fe1f3c11ab3fde30cbdeed9947a8966144d6983d6e60e82a9415f944ec5014b"
+    },
+    {
+      "path": "pytorch_model.bin",
+      "size": 96383626,
+      "sha256": "4bcec986de13da7af7ac88736572692359950df63669989c4f78b294934c9089"
+    },
+    {
+      "path": "tfevents.bin",
+      "size": 5669685,
+      "sha256": "3319218e36d416c5400ffbc592acc2e1ab520a187d586be86db7eef30fb65616"
+    },
+    {
+      "path": "train.log",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-pyannote-embedding",
+      "revision": "4655ca656e1d7b1d8fe8100b39b4fdbf3015c7b8"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 2.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "pyannote/embedding",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-pyannote-embedding",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-11"
+  }
+}

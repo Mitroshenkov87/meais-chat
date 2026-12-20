@@ -1,0 +1,211 @@
+{
+  "head": "15edeab0f7a874c27d2b38ef6ecb69106ff94df8",
+  "serial": 16,
+  "generated_at": "2026-12-16T16:37:16Z",
+  "models": [
+    {
+      "id": "dinov2-base",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "462636604827512584f3249f6f377ef5d548c22008ae53d516bf07432d609940"
+    },
+    {
+      "id": "florence2-large",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "4bf0a3136ce079e5e720bf55a57ac5292a63d463812502920c54f1e2ed19d7c0"
+    },
+    {
+      "id": "gemma4-31b",
+      "repo": "Mitroshenkov87/meais-gemma4-31b",
+      "revision": "2097ed6bcc06f2b3d57f7d42026052825bee1ed4",
+      "sha256": "0fed2c5a722376d9c231cc564a0a9091b9a53b9072027cebf7bb2c91a3f73b58"
+    },
+    {
+      "id": "huihui-qwen36-27b",
+      "repo": "Mitroshenkov87/meais-huihui-qwen36-27b",
+      "revision": "f12c6d216601236c2499780a442ba92802dcc378",
+      "sha256": "928381aa337bc83e6acd2f04b64c8178818b6064f032d94dc0dcb442c713799a"
+    },
+    {
+      "id": "mirror-fairface-age-image-detection",
+      "repo": "Mitroshenkov87/meais-mirror-fairface-age-image-detection",
+      "revision": "3ef3216ea662d3cac3d267350fc9fcd758872cd5",
+      "sha256": "8342b9ca6e583440e870549153513dc89412f034abedc454f92cbf59dcf062e1"
+    },
+    {
+      "id": "mirror-nsfw-image-detection",
+      "repo": "Mitroshenkov87/meais-mirror-nsfw-image-detection",
+      "revision": "eef743a25b383d9bac5e5692fd67a88cee7cc051",
+      "sha256": "0be18d3c5de6793393b2f8b77c727f39039e878c7f96f107ee283b40021132d0"
+    },
+    {
+      "id": "mirror-opus-mt-de-en",
+      "repo": "Mitroshenkov87/meais-mirror-opus-mt-de-en",
+      "revision": "b359b32b3abe4b6a461530e08d52e3ab08cdaede",
+      "sha256": "0c007f3a2dca204e6f20960e167987ccede0f709cc60014137c43b0845c2f3a9"
+    },
+    {
+      "id": "mirror-opus-mt-en-de",
+      "repo": "Mitroshenkov87/meais-mirror-opus-mt-en-de",
+      "revision": "7e7f5f8cd296cc8b6da76933650e6b07ac52d1c3",
+      "sha256": "a07942835808110a9dc47873bca854d87d91edf8a103bef518eb22428bff1300"
+    },
+    {
+      "id": "mirror-opus-mt-en-ru",
+      "repo": "Mitroshenkov87/meais-mirror-opus-mt-en-ru",
+      "revision": "acc351e9ae9038a63a36997f56481ca2e7214ba3",
+      "sha256": "95e0ceaccc49859d4e07bc559f9403a021cdca8e35eed1f3fe12041c6a7b3fbd"
+    },
+    {
+      "id": "mirror-opus-mt-ru-en",
+      "repo": "Mitroshenkov87/meais-mirror-opus-mt-ru-en",
+      "revision": "829485599a3629bbfe406713c8841aced65372e3",
+      "sha256": "cf4fe0fa02f4c45dc8366770fa2d3b72a18133441d22feebfd4219d70577ec2c"
+    },
+    {
+      "id": "mirror-qwen3-asr-0.6b",
+      "repo": "Mitroshenkov87/meais-mirror-qwen3-asr-0.6b",
+      "revision": "80534e9598e524897a78c0187fcbbe30fd030904",
+      "sha256": "436281e26b74f53ba9b875d40086ebaad8ea005f2ecaf5bef3ebbde76e01a4f2"
+    },
+    {
+      "id": "mirror-qwen3-forcedaligner-0.6b",
+      "repo": "Mitroshenkov87/meais-mirror-qwen3-forcedaligner-0.6b",
+      "revision": "eb628baeb8548b6d9b22f851bce32f56a49d65b6",
+      "sha256": "02335938ea02105ea6c85c0d5d254ca9f7a381f42afeab6d72ff44207c840d40"
+    },
+    {
+      "id": "mirror-qwen3-tts-12hz-0.6b-base",
+      "repo": "Mitroshenkov87/meais-mirror-qwen3-tts-12hz-0.6b-base",
+      "revision": "277396fd4aac0e3660b5ceb8df629451618b7102",
+      "sha256": "aee2e4bdaa0daf070a6641985cc28cc75ca566f959f5646d3c1a0d2c976a09fb"
+    },
+    {
+      "id": "mirror-qwen3-tts-12hz-1.7b-base",
+      "repo": "Mitroshenkov87/meais-mirror-qwen3-tts-12hz-1.7b-base",
+      "revision": "d9a5005967c49a9776c5c569055987d97cc40543",
+      "sha256": "81dbc1535f9bef9855ba9a1697ad1ac0627f1c8b51f7871721a3015e68ec3e51"
+    },
+    {
+      "id": "mirror-qwen3guard-gen-0.6b",
+      "repo": "Mitroshenkov87/meais-mirror-qwen3guard-gen-0.6b",
+      "revision": "f34331c42dbd3dcbaaef7727f8728331ec12d887",
+      "sha256": "77bad5770f6ba0b63a1ea868b04d3001a4ff0fac2a158607a86a63aadab0015b"
+    },
+    {
+      "id": "mirror-sage-fredt5-distilled-95m",
+      "repo": "Mitroshenkov87/meais-mirror-sage-fredt5-distilled-95m",
+      "revision": "3b20d506ec7833814783f070e86cf23e72015556",
+      "sha256": "c2ac0325b1743cdce627ec43a9c48a9809546cad64e8975d57df41b0debc0b89"
+    },
+    {
+      "id": "mirror-siglip2-so400m-patch14-384",
+      "repo": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+      "revision": "a7fa37f07243d976de0d8f9078c02fe9adb9367f",
+      "sha256": "134d89983e501c926168f78c65def8ac23f13dee711aba93a256738c24bb1b68"
+    },
+    {
+      "id": "mirror-z-image-turbo-controlnet-union-2.1",
+      "repo": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+      "revision": "d4a72ba6eaeb809348612b6a731e5e75a1d9be80",
+      "sha256": "747eb1edbda4a18b7de6c069e0f47bf6b19ce170d788ba41fa550842efe0dcbf"
+    },
+    {
+      "id": "mivolo-v2",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "00e96e11a6d4472dc753e186d9892b29d9372a2d1eec01e2a14b3c40b35c0b9d"
+    },
+    {
+      "id": "pyannote-embedding",
+      "repo": "Mitroshenkov87/meais-pyannote-embedding",
+      "revision": "8400a24819ca2d410c498e665e8d6a33b8ffc80e",
+      "sha256": "2e62bd38d992b8e9201af3cdd0090f38f7b0b5bd0def2a9230c628bf377ab623"
+    },
+    {
+      "id": "pyannote-speaker-diarization-community-1",
+      "repo": "Mitroshenkov87/meais-pyannote-speaker-diarization-community-1",
+      "revision": "d61a60735e79c513ab216c6cc69bb74d66b81d4f",
+      "sha256": "1c66925c220a1116d09d4efca7f145363753fd842514395e9ee1f3f7534db5be"
+    },
+    {
+      "id": "qwen3-4b-writer",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "ea062e4166b0db04e02226c9f00544c802814bb6d47e28e3225df2b641fc4363",
+      "size": 9468,
+      "license": "Apache-2.0",
+      "default": false,
+      "optional": false,
+      "note": "Required Photoshoot/Canvas prompt writer LLM (huihui-ai/Huihui-Qwen3-4B-Instruct-2507-abliterated@c9bd464550d4078c72af0dd22aa18d0437868ce3, Apache-2.0). Descriptor is hosted in this index dataset. Author weights are on Mitroshenkov87/meais-huihui-qwen3-4b-instruct-2507-abliterated @6e368340799452e5cba7a1e423120c7b0bc0473d. sha256 and size are of the descriptor. Not the index default; z-image-turbo remains the default generation model. The Z-Image encoder stays stock."
+    },
+    {
+      "id": "qwen3-vl-4b-instruct",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "9753576fe71f6618ccbaf48a7c47edfe7e859410cc671730221a5f1a2178dd08"
+    },
+    {
+      "id": "t-lite-it-2.1",
+      "repo": "Mitroshenkov87/meais-t-lite-it-2.1",
+      "revision": "9be7bfc791c4d924511d87e4171c57f82a47827a",
+      "sha256": "c0dc9f2461235a4b77de0f63cfbad671f76311d726a4313fde5766fc0f6f4abb"
+    },
+    {
+      "id": "voices-ru",
+      "repo": "Mitroshenkov87/meais-voices-ru",
+      "revision": "b87000253763c9e5c58a1d0c30d523df0f0794b3",
+      "sha256": "57923a02f3530a4787b37acf620175ac722a8289b2cb834821ee1b3c10594885"
+    },
+    {
+      "id": "yunet-2023mar",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "3accab2269ca6275577642b7f1ccf06cf20a62a4b4c6e4213dae0059cb26f93c"
+    },
+    {
+      "id": "z-image",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "f781a3294310e8d7f21d63f8f59ecb0d2f0da071d4f425c11b0675847fb2fe17",
+      "size": 4275,
+      "default": false,
+      "optional": true,
+      "note": "Optional download, not the default model. Full Z-Image (Tongyi-MAI/Z-Image), the LoRA training base."
+    },
+    {
+      "id": "z-image-turbo",
+      "repo": "Mitroshenkov87/meais-mirror-z-image-turbo",
+      "revision": "e26f7f01a88a2cdb903d1f8934b33b409cfcb20e",
+      "sha256": "a22ad80dbda3b2f5d8b99ea39e26768cd214d6ba2bdbb610b93765c2d3954591",
+      "size": 11047,
+      "license": "Apache-2.0",
+      "default": true,
+      "optional": false,
+      "note": "Default generation model: Z-Image-Turbo (Tongyi-MAI/Z-Image-Turbo@f332072aa78be7aecdf3ee76d5c247082da564a6, Apache-2.0). Descriptor is meais-model.json on Mitroshenkov87/meais-mirror-z-image-turbo @e26f7f01a88a2cdb903d1f8934b33b409cfcb20e; author weights are already on that mirror. sha256 and size are of the descriptor."
+    },
+    {
+      "id": "z-image-turbo-bf16",
+      "repo": "Mitroshenkov87/meais-z-image-turbo-bf16",
+      "revision": "cb91c3065b63097063b49647548b22928c2a1f4e",
+      "sha256": "d12ab8a7a6259dd2c65ed83551210bbf9ff4629ce796bc6f7043e74a34aa46c8",
+      "size": 2067,
+      "license": "Apache-2.0",
+      "default": false,
+      "optional": true,
+      "note": "Optional 24 GB pack: BF16 transformer shards already on Mitroshenkov87/meais-z-image-turbo-bf16@b6a12e018b150c9790626286daeaa1149d1ae598 (converted from Tongyi-MAI/Z-Image-Turbo@f332072aa78be7aecdf3ee76d5c247082da564a6). Uses that repo's existing meais-model.json. Not the index default."
+    },
+    {
+      "id": "z-image-turbo-bf16-16gb",
+      "repo": "datasets/Mitroshenkov87/meais-model-index",
+      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "sha256": "f897c7c687480978af1f8eae4528a75c9e68994795eb2744ce22ec6c5c33f9d0",
+      "size": 5807,
+      "license": "Apache-2.0",
+      "default": false,
+      "optional": false,
+      "note": "Required 16 GB pack: FP8 transformer and text encoder shards from Mitroshenkov87/meais-mirror-z-image-turbo@111b2548fc0ef370976c9b43d1aed976cb7a2cf2 (folder fp8/), transformer/config.json unchanged; min and recommended VRAM 15.5 GiB. Descriptor is hosted in this index dataset. Not the index default; z-image-turbo remains the FP32 default generation model."
+    }
+  ]
+}

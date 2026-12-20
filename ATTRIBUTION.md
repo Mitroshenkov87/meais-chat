@@ -4,7 +4,7 @@ MEAIS Chat is an original, clean-room Rust implementation licensed under the **A
 
 ## Architectural Inspiration
 
-- **Atomic Chat** (`https://github.com/atomicbot-ai/atomic-chat`) — Credited for architectural inspiration around a unified local-first AI desktop workspace, tabbed multi-capability layout, and external sidecar engine abstractions. MEAIS Chat is **not** a fork of Atomic Chat and contains **zero** vendored or copied code from Atomic Chat or any AGPL-3.0 / GPL-licensed package.
+- **Atomic Chat** (`https://github.com/atomicbot-ai/atomic-chat`) — Credited for architectural inspiration around a unified local-first AI desktop workspace, tabbed multi-capability layout, and external sidecar engine abstractions. The model hub ideas—a curated catalog with a bundled snapshot, hardware-tier recommendations, fit badges, and optional Hugging Face search—were also inspired by Atomic Chat, with no code copied. MEAIS Chat is **not** a fork of Atomic Chat and contains **zero** vendored or copied code from Atomic Chat or any AGPL-3.0 / GPL-licensed package.
 - **ArtCraft (`storytold/craft-libs`)** — Credited for Rust/egui desktop craft patterns, modular workspace conventions, and prior Apache-2.0 library inspiration across the MEAIS toolchain.
 
 ## Clean-Room & License Hygiene Policy

@@ -27,6 +27,10 @@ pub const CONTROL_HEIGHT: f32 = 32.0;
 pub const SIDEBAR_ROW_HEIGHT: f32 = 44.0;
 pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
+pub const RIGHT_PANEL_WIDTH: f32 = 344.0;
+pub const RIGHT_PANEL_MIN_WIDTH: f32 = 280.0;
+pub const RIGHT_PANEL_MAX_WIDTH: f32 = 440.0;
+pub const RIGHT_PANEL_COLLAPSED_WIDTH: f32 = 56.0;
 pub const RADIUS_SMALL: f32 = 4.0;
 pub const RADIUS: f32 = 8.0;
 

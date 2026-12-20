@@ -1,0 +1,87 @@
+{
+  "schema": "meais-model/1",
+  "id": "mirror-qwen3-forcedaligner-0.6b",
+  "display_name": "MEAIS Qwen3-ForcedAligner 0.6B",
+  "app_ids": [
+    "audiobook-builder"
+  ],
+  "task": "forced-alignment",
+  "license": "apache-2.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1519,
+      "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+    },
+    {
+      "path": "README.md",
+      "size": 58396,
+      "sha256": "96adf0bd2f155165f545871771856d1f96467dd06e01af0bf596e3c1ec104642"
+    },
+    {
+      "path": "chat_template.json",
+      "size": 1161,
+      "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"
+    },
+    {
+      "path": "config.json",
+      "size": 5982,
+      "sha256": "d616c65d46c4b90bdc651b0a0963ea932732241140f337f9bb6b0335a9c8ef09"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 115,
+      "sha256": "948d089b23bca1d214e768d59c4438365665f52ec6d33678f4062206b3fbbb8c"
+    },
+    {
+      "path": "merges.txt",
+      "size": 1671853,
+      "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+    },
+    {
+      "path": "model.safetensors",
+      "size": 1835544544,
+      "sha256": "47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "size": 330,
+      "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 12666,
+      "sha256": "3ab80063f8511deb9566e6ad438d17b7a6277fcffd52d92854112f19d36bd81c"
+    },
+    {
+      "path": "vocab.json",
+      "size": 2776833,
+      "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-mirror-qwen3-forcedaligner-0.6b",
+      "revision": "8188c9f7e56cd8627aadc58f0eacb7a7d6f4f927"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 3.5,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "Qwen/Qwen3-ForcedAligner-0.6B",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-mirror-qwen3-forcedaligner-0.6b",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-11"
+  }
+}

@@ -12,8 +12,9 @@ use crate::icons::{icon_button, paint_icon, OrbIcon};
 use crate::state::{AppState, ChatControl, ChatSendRequest, Overlay, StudioTab};
 use crate::theme::{
     apply_theme, nested_panel_frame, pill, show_card, CANVAS, ELEVATED,
-    ERROR, PANEL, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_ROW_HEIGHT, SIDEBAR_WIDTH,
-    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
+    ERROR, PANEL, RIGHT_PANEL_COLLAPSED_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH,
+    RIGHT_PANEL_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_ROW_HEIGHT, SIDEBAR_WIDTH, SPACE_1,
+    SPACE_2, SPACE_3, SPACE_4, SPACE_6, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::views;
 
@@ -160,6 +161,51 @@ impl MeaisApp {
             });
     }
 
+    fn right_panel(&mut self, ctx: &egui::Context) {
+        if self.state.right_panel.collapsed {
+            egui::SidePanel::right("graphite-setup-guide")
+                .resizable(false)
+                .exact_width(RIGHT_PANEL_COLLAPSED_WIDTH)
+                .frame(egui::Frame::none().fill(PANEL).inner_margin(SPACE_2))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if icon_button(ui, OrbIcon::Expand, "Open setup guide", false).clicked() {
+                            self.state.right_panel.collapsed = false;
+                        }
+                        ui.add_space(SPACE_2);
+                        if icon_button(ui, OrbIcon::Models, "Open model sources", true).clicked() {
+                            self.state.right_panel.collapsed = false;
+                        }
+                    });
+                });
+            return;
+        }
+        let max_width = RIGHT_PANEL_MAX_WIDTH
+            .min((ctx.screen_rect().width() - 360.0).max(RIGHT_PANEL_MIN_WIDTH));
+        egui::SidePanel::right("graphite-setup-guide")
+            .resizable(true)
+            .default_width(RIGHT_PANEL_WIDTH)
+            .min_width(RIGHT_PANEL_MIN_WIDTH)
+            .max_width(max_width)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(SPACE_3))
+            .show(ctx, |ui| {
+                views::right_panel::show(
+                    ui,
+                    &mut self.state.right_panel,
+                    &self.state.hardware,
+                    self.state.active_tab,
+                    self.state.images.forge_tab,
+                    &self.state.images,
+                    &self.state.voices,
+                    &self.state.models.installed,
+                    &self.runtime,
+                );
+            });
+        if self.state.right_panel.hf_needs_repaint() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
     fn context_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("graphite-context")
             .exact_height(56.0)
@@ -184,6 +230,17 @@ impl MeaisApp {
                     ui.separator();
                     ui.label(RichText::new("Quick command  Ctrl+1…6").color(TEXT_SECONDARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let open = !self.state.right_panel.collapsed;
+                        if icon_button(
+                            ui,
+                            OrbIcon::PanelRight,
+                            if open { "Collapse setup guide" } else { "Open setup guide" },
+                            open,
+                        )
+                        .clicked()
+                        {
+                            self.state.right_panel.collapsed = open;
+                        }
                         pill(ui, format!("{} · {:?}", DEFAULT_MODEL_ID, self.state.chat.sidecar_status));
                         pill(ui, format!("{} handoffs", self.state.cross_tab.dispatched.len()));
                     });
@@ -208,7 +265,11 @@ impl MeaisApp {
                 }
                 StudioTab::Books => views::books::show(ui, &mut self.state.books),
                 StudioTab::CanvasStudio => {
-                    if let Some(command) = views::images::show_canvas(ui, &mut self.state.images) {
+                    if let Some(command) = views::images::show_canvas(
+                        ui,
+                        &mut self.state.images,
+                        self.state.right_panel.manual_settings,
+                    ) {
                         self.state.dispatch(command);
                     }
                 }
@@ -218,6 +279,7 @@ impl MeaisApp {
                         &mut self.state.images,
                         &mut self.state.voices,
                         &self.state.paths,
+                        self.state.right_panel.manual_settings,
                     );
                     if let Some(command) = output.command {
                         self.state.dispatch(command);
@@ -410,11 +472,13 @@ impl eframe::App for MeaisApp {
         self.state.poll_cross_tab();
         self.process_chat();
         self.process_model_verification();
+        self.state.apply_automatic_mode();
         if self.last_status_refresh.elapsed() >= Duration::from_secs(2) {
             self.state.gpu_lock = crate::state::GpuLockSnapshot::read(&self.state.paths);
             self.last_status_refresh = Instant::now();
         }
         self.navigation(ctx);
+        self.right_panel(ctx);
         self.context_bar(ctx);
         self.central(ctx);
         self.overlays(ctx);

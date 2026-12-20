@@ -19,6 +19,7 @@ pub enum OrbIcon {
     Dubbing,
     Viewer,
     Models,
+    PanelRight,
     Settings,
     GpuLock,
     Add,
@@ -128,6 +129,14 @@ pub fn paint_icon_tinted(
                 painter.add(Shape::closed_line(vec![point(0.0, y - 0.34), point(0.88, y), point(0.0, y + 0.34), point(-0.88, y)], line_stroke));
             }
             painter.line_segment([point(0.0, -0.86), point(0.0, 0.86)], accent_stroke);
+        }
+        OrbIcon::PanelRight => {
+            let frame = Rect::from_center_size(center, Vec2::new(radius * 1.75, radius * 1.65));
+            painter.rect_stroke(frame, RADIUS / 2.0, stroke);
+            painter.line_segment([point(0.30, -0.80), point(0.30, 0.80)], accent_stroke);
+            painter.line_segment([point(0.48, -0.35), point(0.72, -0.35)], accent_stroke);
+            painter.line_segment([point(0.48, 0.0), point(0.72, 0.0)], accent_stroke);
+            painter.line_segment([point(0.48, 0.35), point(0.72, 0.35)], accent_stroke);
         }
         OrbIcon::Settings => {
             painter.circle_stroke(center, radius * 0.58, stroke);

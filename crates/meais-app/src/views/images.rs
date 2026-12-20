@@ -1,8 +1,8 @@
-use egui::{ComboBox, DragValue, Grid, RichText, ScrollArea, TextEdit};
+use egui::{CollapsingHeader, ComboBox, DragValue, Grid, RichText, ScrollArea, TextEdit};
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_chat_engine::CrossTabCommand;
 use meais_core::MeaisPaths;
-use meais_images::canvas::{GenerationMode, OutputFormat, DEFAULT_BASE_MODEL_ID};
+use meais_images::canvas::{GenerationMode, OutputFormat};
 use meais_images::forge::DatasetMode;
 use meais_images::policy::AdultContext;
 
@@ -17,12 +17,16 @@ pub struct ForgeOutput {
     pub registered_voice: Option<VoiceProfile>,
 }
 
-pub fn show_canvas(ui: &mut egui::Ui, state: &mut ImagesViewState) -> Option<CrossTabCommand> {
+pub fn show_canvas(
+    ui: &mut egui::Ui,
+    state: &mut ImagesViewState,
+    manual_settings: bool,
+) -> Option<CrossTabCommand> {
     let mut open_in_viewer = None;
     let mut action = None;
     section_header(ui, "Canvas Studio", Some("ForgeCraft · image generation"));
     ui.add_space(SPACE_3);
-    canvas(ui, state, &mut action, &mut open_in_viewer);
+    canvas(ui, state, manual_settings, &mut action, &mut open_in_viewer);
     notice(ui, &state.notice);
     if let Some(action) = action {
         match action {
@@ -38,6 +42,7 @@ pub fn show_forge(
     state: &mut ImagesViewState,
     voices: &mut VoiceTrainingState,
     paths: &MeaisPaths,
+    manual_settings: bool,
 ) -> ForgeOutput {
     let mut output = ForgeOutput::default();
     section_header(ui, "Model Forge", Some("ForgeCraft · image LoRA and voice training"));
@@ -50,7 +55,7 @@ pub fn show_forge(
     match state.forge_tab {
         ModelForgeTab::ImageLora => {
             let mut action = None;
-            forge(ui, state, &mut action);
+            forge(ui, state, manual_settings, &mut action);
             notice(ui, &state.notice);
             if let Some(action) = action {
                 match action {
@@ -63,7 +68,7 @@ pub fn show_forge(
             }
         }
         ModelForgeTab::Voices => {
-            output.registered_voice = crate::views::voices::show(ui, voices, paths);
+            output.registered_voice = crate::views::voices::show(ui, voices, paths, manual_settings);
         }
     }
     output
@@ -72,12 +77,13 @@ pub fn show_forge(
 fn canvas(
     ui: &mut egui::Ui,
     state: &mut ImagesViewState,
+    manual_settings: bool,
     action: &mut Option<CanvasAction>,
     open: &mut Option<std::path::PathBuf>,
 ) {
     ui.columns(2, |columns| {
         show_card(&mut columns[0], |ui| {
-            section_header(ui, "Canvas job", Some(DEFAULT_BASE_MODEL_ID));
+            section_header(ui, "Canvas job", Some(state.job.base_model_id.as_str()));
             ui.label("Prompt");
             ui.add(TextEdit::multiline(&mut state.job.prompt).desired_rows(4).desired_width(f32::INFINITY));
             ui.label("Negative prompt");
@@ -86,9 +92,6 @@ fn canvas(
                 .num_columns(2)
                 .spacing([SPACE_3, SPACE_2])
                 .show(ui, |ui| {
-                    ui.label("Base model");
-                    ui.add(TextEdit::singleline(&mut state.job.base_model_id).desired_width(f32::INFINITY));
-                    ui.end_row();
                     ui.label("Generation mode");
                     ComboBox::from_id_salt("canvas-mode").selected_text(format!("{:?}", state.job.mode)).show_ui(ui, |ui| {
                         for mode in [GenerationMode::TextToImage, GenerationMode::Img2Img, GenerationMode::Inpaint, GenerationMode::RegionRefine, GenerationMode::Restyle, GenerationMode::Outpaint] {
@@ -112,15 +115,23 @@ fn canvas(
                 ui.add(DragValue::new(&mut state.job.width).prefix("W ").range(1..=8192).fixed_decimals(0));
                 ui.add(DragValue::new(&mut state.job.height).prefix("H ").range(1..=8192).fixed_decimals(0));
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.add(DragValue::new(&mut state.job.sampler.steps).prefix("Steps ").range(1..=500));
-                ui.add(DragValue::new(&mut state.job.sampler.guidance_scale).prefix("CFG ").range(0.0..=50.0).fixed_decimals(1));
-                ui.add(TextEdit::singleline(&mut state.seed_input).hint_text("Seed").desired_width(144.0));
-            });
-            ui.columns(2, |columns| {
-                columns[0].add(TextEdit::singleline(&mut state.job.sampler.sampler_name).hint_text("Sampler").desired_width(f32::INFINITY));
-                columns[1].add(TextEdit::singleline(&mut state.job.sampler.scheduler).hint_text("Scheduler").desired_width(f32::INFINITY));
-            });
+            if manual_settings {
+                CollapsingHeader::new("Advanced")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label("Base model");
+                        ui.add(TextEdit::singleline(&mut state.job.base_model_id).desired_width(f32::INFINITY));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(DragValue::new(&mut state.job.sampler.steps).prefix("Steps ").range(1..=500));
+                            ui.add(DragValue::new(&mut state.job.sampler.guidance_scale).prefix("CFG ").range(0.0..=50.0).fixed_decimals(1));
+                            ui.add(TextEdit::singleline(&mut state.seed_input).hint_text("Seed").desired_width(144.0));
+                        });
+                        ui.columns(2, |columns| {
+                            columns[0].add(TextEdit::singleline(&mut state.job.sampler.sampler_name).hint_text("Sampler").desired_width(f32::INFINITY));
+                            columns[1].add(TextEdit::singleline(&mut state.job.sampler.scheduler).hint_text("Scheduler").desired_width(f32::INFINITY));
+                        });
+                    });
+            }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut state.job.metadata, "Signed provenance metadata");
                 ComboBox::from_id_salt("canvas-policy").selected_text(format!("{:?}", state.job.adult_context)).show_ui(ui, |ui| {
@@ -163,7 +174,12 @@ fn canvas(
     });
 }
 
-fn forge(ui: &mut egui::Ui, state: &mut ImagesViewState, action: &mut Option<ForgeAction>) {
+fn forge(
+    ui: &mut egui::Ui,
+    state: &mut ImagesViewState,
+    manual_settings: bool,
+    action: &mut Option<ForgeAction>,
+) {
     show_card(ui, |ui| {
         section_header(ui, "Image LoRA v2 training", Some("Dataset checks, captions, likeness gates, and signatures"));
         Grid::new("forge-path-fields")
@@ -181,20 +197,27 @@ fn forge(ui: &mut egui::Ui, state: &mut ImagesViewState, action: &mut Option<For
                 ui.label("Output");
                 path_editor(ui, &mut state.training.output_directory);
                 ui.end_row();
-                ui.label("Base model");
-                ui.label(RichText::new(state.training.base_model.model_id()).monospace());
-                ui.end_row();
             });
         if icon_text_button(ui, OrbIcon::Scan, "Scan + caption plan").clicked() {
             *action = Some(ForgeAction::Scan);
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.add(DragValue::new(&mut state.training.rank).prefix("Rank ").range(1..=1024));
-            ui.add(DragValue::new(&mut state.training.steps).prefix("Steps ").range(1..=1_000_000));
-            ui.add(DragValue::new(&mut state.training.grad_accum).prefix("Grad accum ").range(1..=1024));
-            ui.add(DragValue::new(&mut state.training.learning_rate).prefix("LR ").speed(0.00001).fixed_decimals(5));
-            ui.add(DragValue::new(&mut state.training.training_seed).prefix("Seed "));
-        });
+        if manual_settings {
+            CollapsingHeader::new("Advanced")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Base model");
+                        ui.label(RichText::new(state.training.base_model.model_id()).monospace());
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(DragValue::new(&mut state.training.rank).prefix("Rank ").range(1..=1024));
+                        ui.add(DragValue::new(&mut state.training.steps).prefix("Steps ").range(1..=1_000_000));
+                        ui.add(DragValue::new(&mut state.training.grad_accum).prefix("Grad accum ").range(1..=1024));
+                        ui.add(DragValue::new(&mut state.training.learning_rate).prefix("LR ").speed(0.00001).fixed_decimals(5));
+                        ui.add(DragValue::new(&mut state.training.training_seed).prefix("Seed "));
+                    });
+                });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut state.training.face_training_enabled, "Face training");
             ui.checkbox(&mut state.training.full_figure_enabled, "Full-figure training");

@@ -1,0 +1,48 @@
+{
+  "schema": "meais-model/1",
+  "id": "yunet-2023mar",
+  "display_name": "YuNet face detector (2023mar)",
+  "app_ids": [
+    "model-forge",
+    "canvas"
+  ],
+  "task": "face-detection",
+  "license": "mit",
+  "files": [
+    {
+      "path": "LICENSE",
+      "size": 1085,
+      "sha256": "c83b8120c50ccbd4c4f96edf53141bdd566ebb8f8e9227e415326aa1b1aba958"
+    },
+    {
+      "path": "face_detection_yunet_2023mar.onnx",
+      "size": 232589,
+      "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "url",
+      "ref": "https://github.com/opencv/opencv_zoo/raw/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet/",
+      "revision": "47534e27c9851bb1128ccc0102f1145e27f23f98"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 0.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "opencv/opencv_zoo",
+  "card_url": "https://github.com/opencv/opencv_zoo/tree/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-17"
+  }
+}

@@ -43,7 +43,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ChatViewState, store: &ChatStore) -> 
 
     egui::CentralPanel::default().frame(nested_panel_frame().fill(CANVAS)).show_inside(ui, |ui| {
         ui.horizontal(|ui| {
-            section_header(ui, "Atomic Chat", Some(DEFAULT_MODEL_ID));
+            section_header(ui, "MEAIS Chat", Some(DEFAULT_MODEL_ID));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let status_color = match state.sidecar_status {
                     SidecarStatus::Ready => SUCCESS,

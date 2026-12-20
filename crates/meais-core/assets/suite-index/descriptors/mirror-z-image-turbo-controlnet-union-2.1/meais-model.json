@@ -1,0 +1,341 @@
+{
+  "schema": "meais-model/1",
+  "id": "mirror-z-image-turbo-controlnet-union-2.1",
+  "display_name": "MEAIS Z-Image-Turbo ControlNet Union 2.1",
+  "app_ids": [
+    "canvas"
+  ],
+  "task": "image-to-image",
+  "license": "apache-2.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1572,
+      "sha256": "a6617579f8b68782d6135ecb0baf87acc6ac1b306126087823b07c9bab77398d",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "ACCEPTABLE_USE.md",
+      "size": 949,
+      "sha256": "6d23bcc2538e7d3e1bea144308a40d9a68a45932c520e8818844407ac5d7dfc0",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "MODELS.md",
+      "size": 1939,
+      "sha256": "acbfdcbda084fef4df17d3ff469c6added4cf23eebb68efeec2b4eccc1abebdc",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "MODELS.md.sha256",
+      "size": 76,
+      "sha256": "55505904f197e61bcfc81031c8d50dba121a3e559b0cd51544f0f046c14a6fbf",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "NOTICE",
+      "size": 51,
+      "sha256": "3e2792654db13a60e844664714340c2fb91aeae13add80154dec2cee9d24053f",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "NOTICE.sha256",
+      "size": 73,
+      "sha256": "65a683850d4db36641e3cee1d5d2728aa4ecc7a239305b2421522ace3abd3f80",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "README.md",
+      "size": 3255,
+      "sha256": "7746808ac4e3ab920d4a7be55aee2593d10dba933ba25470fe65dc56916700bc",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "README.md.sha256",
+      "size": 76,
+      "sha256": "4ce2bd81ee017901c1609fb62b975cc1cb75ecaa338e87bf9bb5b2cd5ec8f4d4",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "Z-Image-Turbo-Fun-Controlnet-Union-2.1-2602-8steps.safetensors",
+      "size": 6712485600,
+      "sha256": "d1251cc7bc3486bc61d25c3be498ef394c31c85ddf4ee9137d2e933411f4a689",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        },
+        {
+          "kind": "hf",
+          "ref": "alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union-2.1",
+          "revision": "5155fc56d17821007d6f62ac192c09e0f0e72016"
+        }
+      ]
+    },
+    {
+      "path": "Z-Image-Turbo-Fun-Controlnet-Union-2.1-2602-8steps.safetensors.sha256",
+      "size": 129,
+      "sha256": "6c23a34b7536060f193a8858ab74b2b5e31e6903d9d162edd585911dff8a881e",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2602-8steps.safetensors",
+      "size": 2016627488,
+      "sha256": "3ea098db9bd145be525c7e2366920b6d76c5ffd46b3d7aa8169bbc943fdaee35",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        },
+        {
+          "kind": "hf",
+          "ref": "alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union-2.1",
+          "revision": "5155fc56d17821007d6f62ac192c09e0f0e72016"
+        }
+      ]
+    },
+    {
+      "path": "Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2602-8steps.safetensors.sha256",
+      "size": 134,
+      "sha256": "67d76a699b8a9db4441c42e1e56aad4fe5e2bf524780f57c5d39083bd98fb078",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "checks/grid-inpaint.avif",
+      "size": 9527,
+      "sha256": "463001ebd50c591917c680eb039dd27be145d1bc9f69ad68a863a5be352b4307",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "checks/grid-inpaint.avif.sha256",
+      "size": 84,
+      "sha256": "f3bb4a01f89b0037b9b40091330ddce216f013f7eaf38b0a4fa189b8c4501b12",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "checks/grid.avif",
+      "size": 769289,
+      "sha256": "9c901b30913ae0579822848886e001f1e967aea9d10d94f34f2531b9083dcc14",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "checks/grid.avif.sha256",
+      "size": 76,
+      "sha256": "27a55a35f61a8849b5c171c493a948f8164d0365a255fff95b7d5d72426691fd",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "checks/i2i-fp8-vs-bf16.json",
+      "size": 681,
+      "sha256": "d26249a1b3f8547ace737e4ba428c4bcb6160b1bf64830591a77acd346f2c327",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "checks/i2i-fp8-vs-bf16.json.sha256",
+      "size": 87,
+      "sha256": "710df81ff2590515b184515272c1f91acbcfed0b2504cb58365ce00f7adea88b",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "upstream-sha256.json",
+      "size": 14614,
+      "sha256": "47fbd39d0ff1bbb582a26cd8c529b3e61c7fb680623de13501e5f6e09d8e435c",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "upstream-sha256.json.sha256",
+      "size": 87,
+      "sha256": "27b2d06e6a7b75e31021efebcd9c4518f5bf75b791e88fb1b7903f15771928a4",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "zimage-turbo-controlnet-union-2.1-bf16.safetensors",
+      "size": 6712485600,
+      "sha256": "d1251cc7bc3486bc61d25c3be498ef394c31c85ddf4ee9137d2e933411f4a689",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "zimage-turbo-controlnet-union-2.1-bf16.safetensors.sha256",
+      "size": 117,
+      "sha256": "a69f278002f1b0350ae8720ac5f53a44b0653256072e4a1ebd942436de62e00c",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "zimage-turbo-controlnet-union-2.1-lite-fp8.safetensors",
+      "size": 1028677380,
+      "sha256": "771bff3bd1fa6ae219fc3c69d87bc511c8ea2a1fa2ef8ebc0129dfde811d8f60",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    },
+    {
+      "path": "zimage-turbo-controlnet-union-2.1-lite-fp8.safetensors.sha256",
+      "size": 121,
+      "sha256": "3dbe5af485b1bab5c3996bb97e14b0bbc516d9518868d9684044f76e3770aad8",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+          "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+        }
+      ]
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+      "revision": "34c99d2bcaa323341a4c0df5f867d049f420333a"
+    },
+    {
+      "kind": "hf",
+      "ref": "alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union-2.1",
+      "revision": "5155fc56d17821007d6f62ac192c09e0f0e72016"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 15.5,
+    "recommended_vram_gib": 23.5,
+    "gpu_min_cc": 8.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.41.0"
+  },
+  "base_model": "alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union-2.1",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-mirror-z-image-turbo-controlnet-union-2.1",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-18"
+  },
+  "mirror_policy": "strict-priority"
+}

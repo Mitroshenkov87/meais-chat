@@ -1,0 +1,107 @@
+{
+  "schema": "meais-model/1",
+  "id": "pyannote-speaker-diarization-community-1",
+  "display_name": "MEAIS pyannote speaker-diarization community-1",
+  "app_ids": [
+    "movie-dubber"
+  ],
+  "task": "speaker-diarization",
+  "license": "cc-by-4.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1571,
+      "sha256": "5ca5d721264b62c84e55b912e7cdb019439cad30d41df8aeea3a23f9b1f86ef3"
+    },
+    {
+      "path": "LICENSE",
+      "size": 18657,
+      "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
+    },
+    {
+      "path": "NOTICE.md",
+      "size": 1468,
+      "sha256": "027fb31bbf083782513359f0ebb9409a8e1f08ce68a77ca7eea4141a2c53a747"
+    },
+    {
+      "path": "README.md",
+      "size": 1360,
+      "sha256": "0a677e005e96009ee20253135e9a6368ac4ba87bc919ed9b728296ffc508b44a"
+    },
+    {
+      "path": "SHA256SUMS",
+      "size": 1080,
+      "sha256": "595eb9c877f7e8a86c54c9ff038e4488c33a703fef9298eaf6a693c0a193bb96"
+    },
+    {
+      "path": "UPSTREAM_README.md",
+      "size": 9978,
+      "sha256": "2db91f9265bd81f1653ff088b5bff22bf6aebebea03328513af65501643f8a31"
+    },
+    {
+      "path": "config.yaml",
+      "size": 444,
+      "sha256": "5ce2bfa9a938dc132cec1172592d65173cbb8f444ea1e4133f10f9391de155be"
+    },
+    {
+      "path": "diarization.gif",
+      "size": 861445,
+      "sha256": "0d925ad38995d89009260e493b0ae2e684c3e1397f495265ed841c45c4f73a35"
+    },
+    {
+      "path": "embedding/README.md",
+      "size": 938,
+      "sha256": "fa9e5105ae95edb231d841476cdb91eef4be0621c372ed4f7d3421294b5f8ad7"
+    },
+    {
+      "path": "embedding/pytorch_model.bin",
+      "size": 26646242,
+      "sha256": "6f10ff60898a1d185fa22e1d11e0bfa8a92efec811f11bca48cb8cafebefd929"
+    },
+    {
+      "path": "plda/README.md",
+      "size": 220,
+      "sha256": "e1316dbbeb3261431478d48ceebbd4bba395c3587e7b80c254dbab00f1209d0a"
+    },
+    {
+      "path": "plda/plda.npz",
+      "size": 133852,
+      "sha256": "9b77bcd840692710dd3496f62ecfeed8d8e5f002fd991b785079b244eab7d255"
+    },
+    {
+      "path": "plda/xvec_transform.npz",
+      "size": 134376,
+      "sha256": "325f1ce8e48f7e55e9c8aa47e05d2766b7c48c4b25b8de8dd751e7a4cc5fbe8f"
+    },
+    {
+      "path": "segmentation/pytorch_model.bin",
+      "size": 5906507,
+      "sha256": "7ad24338d844fb95985486eb1a464e32d229f6d7a03c9abe60f978bacf3f816e"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-pyannote-speaker-diarization-community-1",
+      "revision": "9c851af727f1085a361777d13e32734f7f5ebb30"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 2.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "pyannote/speaker-diarization-community-1",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-pyannote-speaker-diarization-community-1",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-11"
+  }
+}

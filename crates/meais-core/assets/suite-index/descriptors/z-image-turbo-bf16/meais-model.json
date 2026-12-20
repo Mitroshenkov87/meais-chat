@@ -1,0 +1,71 @@
+{
+  "schema": "meais-model/1",
+  "id": "z-image-turbo-bf16",
+  "display_name": "MEAIS Z-Image-Turbo BF16 transformer",
+  "app_ids": [
+    "canvas"
+  ],
+  "task": "text-to-image",
+  "license": "apache-2.0",
+  "files": [
+    {
+      "path": "README.md",
+      "size": 2956,
+      "sha256": "a41f2c679a1baa1091befe73b1f7f373957e6decbcc965a5013e0ccac5e5571d"
+    },
+    {
+      "path": "transformer/config.json",
+      "size": 473,
+      "sha256": "06d49d1ae533f825c4704cc616fc8bc7826e9d449dde292cc7a95163c69af24a"
+    },
+    {
+      "path": "transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
+      "size": 4994754240,
+      "sha256": "d38279715f7d31232fd14602dec2810f91bf2b4ec2d2960ff9501d3d939f7357"
+    },
+    {
+      "path": "transformer/diffusion_pytorch_model-00002-of-00003.safetensors",
+      "size": 4986883624,
+      "sha256": "880479ddfe46e2dda2b289d7f90d0d9e1f2a5db91efa0cec407fc5ef72cfa531"
+    },
+    {
+      "path": "transformer/diffusion_pytorch_model-00003-of-00003.safetensors",
+      "size": 2328235888,
+      "sha256": "47da630f1e9cba51bf2726aed068916904b2627f4994776a332e7635369f10a1"
+    },
+    {
+      "path": "transformer/diffusion_pytorch_model.safetensors.index.json",
+      "size": 45821,
+      "sha256": "1ae53cb8899b503c9443391868b9f0f55fda7d38d8f7a7f4caaba28305ff7fb7"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-z-image-turbo-bf16",
+      "revision": ""
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 15.5,
+    "recommended_vram_gib": 23.5,
+    "gpu_min_cc": 8.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.41.0"
+  },
+  "base_model": "Tongyi-MAI/Z-Image-Turbo",
+  "base_revision": "f332072aa78be7aecdf3ee76d5c247082da564a6",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-z-image-turbo-bf16",
+  "flags": [
+    "meais-conversion"
+  ],
+  "modification": "Modified by MEAIS: dtype conversion from f332072 (FP32 -> BF16)",
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-18"
+  }
+}

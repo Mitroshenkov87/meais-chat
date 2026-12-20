@@ -1,0 +1,82 @@
+{
+  "schema": "meais-model/1",
+  "id": "mirror-opus-mt-ru-en",
+  "display_name": "MEAIS Opus-MT ru-en",
+  "app_ids": [
+    "audiobook-builder"
+  ],
+  "task": "translation",
+  "license": "cc-by-4.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 439,
+      "sha256": "16fe2c78d6484d20b4abb58a8bb0c10f9c18a9aabcafe42705b32086106b065d"
+    },
+    {
+      "path": "README.md",
+      "size": 4816,
+      "sha256": "e9ee6e5453facf7545a377367ed588b04f4bdd405b1b7cd19b23754e2854e039"
+    },
+    {
+      "path": "config.json",
+      "size": 1381,
+      "sha256": "5ea76c78596bce8fe005ef89e00de0924bf83e5f532ce08784ff1fcefb699f5f"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 293,
+      "sha256": "31cff5e74efc263ff53efac09e3e350cd462d5c8198b1136b455d63a02d8cad5"
+    },
+    {
+      "path": "pytorch_model.bin",
+      "size": 306991893,
+      "sha256": "535450eb5613f3cc912f9ca3e54cfef6c14d201b319c24a88faf776a65538b5d"
+    },
+    {
+      "path": "source.spm",
+      "size": 1080169,
+      "sha256": "745998e51ba5b058e38b7ac7765c25c43ed5c1c39cc92b27163b9b2e323c9d7c"
+    },
+    {
+      "path": "target.spm",
+      "size": 802781,
+      "sha256": "16bebef1389a0b8ab452772c4e35b9e605e5713f8ac7baa71ca701394eaa086d"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 42,
+      "sha256": "8d826099b8c67179c83ab4ff94aff7ca7bf24ca14319cb0287b9a0b4c40b2a96"
+    },
+    {
+      "path": "vocab.json",
+      "size": 2601758,
+      "sha256": "33e95da3be3fa3b50169c4c46693ba2f29fbf4cb29d99044bd07d72d181fa1e9"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-mirror-opus-mt-ru-en",
+      "revision": "5805a6455515e51e3c035b0ec17cc6c02cfa9934"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 2.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "Helsinki-NLP/opus-mt-ru-en",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-mirror-opus-mt-ru-en",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-11"
+  }
+}

@@ -1,3 +1,4 @@
+pub mod automode;
 pub mod error;
 pub mod gpu_lock;
 pub mod hardware;

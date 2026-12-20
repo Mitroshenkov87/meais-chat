@@ -2398,6 +2398,7 @@ dependencies = [
  "meais-dubbing",
  "meais-images",
  "meais-viewer",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

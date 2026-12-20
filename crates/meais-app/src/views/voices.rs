@@ -1,4 +1,4 @@
-use egui::{DragValue, Grid, RichText, ScrollArea, TextEdit};
+use egui::{CollapsingHeader, DragValue, Grid, RichText, ScrollArea, TextEdit};
 use meais_books::audiobook::voice_training::total_audio_minutes;
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_core::MeaisPaths;
@@ -12,6 +12,7 @@ pub fn show(
     ui: &mut egui::Ui,
     state: &mut VoiceTrainingState,
     paths: &MeaisPaths,
+    manual_settings: bool,
 ) -> Option<VoiceProfile> {
     let mut action = None;
     section_header(
@@ -33,26 +34,31 @@ pub fn show(
                 ui.label("Dataset directory");
                 path_editor(ui, &mut state.config.dataset_dir);
                 ui.end_row();
-                ui.label("Base model ID");
-                ui.add(TextEdit::singleline(&mut state.config.base_model_id).desired_width(f32::INFINITY));
-                ui.end_row();
             });
         ui.add_space(SPACE_2);
-        ui.horizontal_wrapped(|ui| {
-            ui.add(DragValue::new(&mut state.config.rank).prefix("Rank ").range(1..=512));
-            ui.add(DragValue::new(&mut state.config.alpha).prefix("Alpha ").range(1..=1_024));
-            ui.add(
-                DragValue::new(&mut state.config.lr)
-                    .prefix("LR ")
-                    .speed(0.000001)
-                    .range(0.000001..=0.1)
-                    .custom_formatter(|value, _| format!("{value:.1e}")),
-            );
-            ui.add(DragValue::new(&mut state.config.epochs).prefix("Epochs ").range(1..=200));
-            ui.add(DragValue::new(&mut state.config.batch_size).prefix("Batch ").range(1..=64));
-            ui.add(DragValue::new(&mut state.config.grad_accum).prefix("Grad accum ").range(1..=64));
-            ui.add(DragValue::new(&mut state.config.adapter_scale).prefix("Adapter scale ").speed(0.01).range(0.0..=2.0).fixed_decimals(2));
-        });
+        if manual_settings {
+            CollapsingHeader::new("Advanced")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label("Base model ID");
+                    ui.add(TextEdit::singleline(&mut state.config.base_model_id).desired_width(f32::INFINITY));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(DragValue::new(&mut state.config.rank).prefix("Rank ").range(1..=512));
+                        ui.add(DragValue::new(&mut state.config.alpha).prefix("Alpha ").range(1..=1_024));
+                        ui.add(
+                            DragValue::new(&mut state.config.lr)
+                                .prefix("LR ")
+                                .speed(0.000001)
+                                .range(0.000001..=0.1)
+                                .custom_formatter(|value, _| format!("{value:.1e}")),
+                        );
+                        ui.add(DragValue::new(&mut state.config.epochs).prefix("Epochs ").range(1..=200));
+                        ui.add(DragValue::new(&mut state.config.batch_size).prefix("Batch ").range(1..=64));
+                        ui.add(DragValue::new(&mut state.config.grad_accum).prefix("Grad accum ").range(1..=64));
+                        ui.add(DragValue::new(&mut state.config.adapter_scale).prefix("Adapter scale ").speed(0.01).range(0.0..=2.0).fixed_decimals(2));
+                    });
+                });
+        }
         ui.checkbox(&mut state.config.tempo_tags, "Analyze and apply tempo tags");
         ui.horizontal_wrapped(|ui| {
             if icon_text_button(ui, OrbIcon::Scan, "Scan dataset").clicked() {

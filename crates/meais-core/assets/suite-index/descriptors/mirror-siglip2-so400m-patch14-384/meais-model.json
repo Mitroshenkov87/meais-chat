@@ -1,0 +1,191 @@
+{
+  "schema": "meais-model/1",
+  "id": "mirror-siglip2-so400m-patch14-384",
+  "display_name": "MEAIS SigLIP2 so400m patch14-384",
+  "app_ids": [
+    "canvas"
+  ],
+  "task": "zero-shot-image-classification",
+  "license": "apache-2.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1570,
+      "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    },
+    {
+      "path": "README.md",
+      "size": 4933,
+      "sha256": "63a38694d48569900fc82ff3730ea1fc6a7836d6641eee19085a6de6dab2e283",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        }
+      ]
+    },
+    {
+      "path": "config.json",
+      "size": 559,
+      "sha256": "73477b47ae9a395f008f993ebd8fb5c16ce0b5e8419ffdf2f5b2183b260f9cff",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    },
+    {
+      "path": "model.safetensors",
+      "size": 4544143072,
+      "sha256": "9f4f4a49f908ef0c979bce8ff5a5c0e88882dc6c5dc4304387cbbd152558e2c2",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    },
+    {
+      "path": "preprocessor_config.json",
+      "size": 394,
+      "sha256": "fb2817d3523ca3b666c859f15320c7138416bc38ffc515e2963f78c868c51c90",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    },
+    {
+      "path": "special_tokens_map.json",
+      "size": 636,
+      "sha256": "baec30ea10906f16adb8c18af7a34023002c1746542612b8b41c9f09e1351351",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 34363039,
+      "sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    },
+    {
+      "path": "tokenizer.model",
+      "size": 4241003,
+      "sha256": "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 47164,
+      "sha256": "14afe629fe4959b9e0d51e1852b8d9f7ad074f90a1a7125a4fcdd17f06e78fc8",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+          "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+        },
+        {
+          "kind": "hf",
+          "ref": "google/siglip2-so400m-patch14-384",
+          "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+        }
+      ]
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+      "revision": "9c2b8022209e02798ce8cb10206de07c725caa59"
+    },
+    {
+      "kind": "hf",
+      "ref": "google/siglip2-so400m-patch14-384",
+      "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 0.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.41.0"
+  },
+  "base_model": "google/siglip2-so400m-patch14-384",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-mirror-siglip2-so400m-patch14-384",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-18"
+  },
+  "mirror_policy": "strict-priority"
+}

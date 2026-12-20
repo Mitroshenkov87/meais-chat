@@ -1,0 +1,293 @@
+{
+  "schema": "meais-model/1",
+  "id": "voices-ru",
+  "display_name": "MEAIS open Russian voices",
+  "app_ids": [
+    "audiobook-builder",
+    "movie-dubber"
+  ],
+  "task": "text-to-speech",
+  "license": "cc0-1.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1860,
+      "sha256": "781fc82ae578b7cd59a737e52bb98e73b779eb65f7b05cf67d63482aaee4255b"
+    },
+    {
+      "path": "README.md",
+      "size": 1402,
+      "sha256": "e9a6d5abd895acd7982090a666e17797ccf20ad6747c5833c848c3bc641b6310"
+    },
+    {
+      "path": "SHA256SUMS.txt",
+      "size": 455,
+      "sha256": "1906c6aa46bb88012ba26fbf82ffa21194c1a016dee20b5c83e16e438e4ce238"
+    },
+    {
+      "path": "levi.zip",
+      "size": 53227088,
+      "sha256": "45d649f2665a0a98a7a69e6694e279745e2d9469245470f6681464fd02744ea3"
+    },
+    {
+      "path": "levi/README.md",
+      "size": 1506,
+      "sha256": "4351d4893d88139897cb415138c6745c963d307e11d3384097e9b111b76df647"
+    },
+    {
+      "path": "levi/adapter_config.json",
+      "size": 1152,
+      "sha256": "6ee6d79f3684b590712128a814b6c1c85303dfa88ac4b90835c0e313c7b5a76f"
+    },
+    {
+      "path": "levi/adapter_model.safetensors",
+      "size": 57969864,
+      "sha256": "d43431c487fcd5a5377cae63b001dfb9f60f510ad8f3d3c34b4297230796b6be"
+    },
+    {
+      "path": "levi/ref_sample.wav",
+      "size": 463484,
+      "sha256": "c7f17099e4fdcdff70155a243049bc3f6019f15faab306e7d7a57d1c9e479b7d"
+    },
+    {
+      "path": "levi/speaker_centroid.safetensors",
+      "size": 9744,
+      "sha256": "31ce74474f5aee52faee424e36580a5fe4361229801a556c157c67a52e0958b4"
+    },
+    {
+      "path": "levi/training_meta.json",
+      "size": 578,
+      "sha256": "54efee89e3f9f60c5867276cac3047dba2bbded4de1ee424d1a7225108223dec"
+    },
+    {
+      "path": "levi/voice.json",
+      "size": 3130,
+      "sha256": "65a296d0f789e32503988fa4c71737eda18e4d8eaeea5f0cc7880f5381b2aef8"
+    },
+    {
+      "path": "miriam.zip",
+      "size": 53215075,
+      "sha256": "a43a0e7e834603086e3aac623760e28271990a69074db6d968d2b1d2f1e9ef0c"
+    },
+    {
+      "path": "miriam/README.md",
+      "size": 1481,
+      "sha256": "c31218ba375200b70a852a70e42834c32c5b77f7e4e56eba5b88bbaeca3e1e89"
+    },
+    {
+      "path": "miriam/adapter_config.json",
+      "size": 1152,
+      "sha256": "a3af39f9898255931c40ca00f749495828dce109340a731d10ef47cebd73b539"
+    },
+    {
+      "path": "miriam/adapter_model.safetensors",
+      "size": 57969864,
+      "sha256": "0ef0f9721fb35f6dec20e7de4efcd3d5935cecb5a676e59a84caf91453441c6f"
+    },
+    {
+      "path": "miriam/ref_sample.wav",
+      "size": 379484,
+      "sha256": "bcf6849f24115cc7e39a5a356fb20717638d29b60458ea2fe4a9339d63a05169"
+    },
+    {
+      "path": "miriam/speaker_centroid.safetensors",
+      "size": 9744,
+      "sha256": "02f86f42f2d876779846d8c4d2226585eb9a615f78da9679af5a8a6a714d4ff7"
+    },
+    {
+      "path": "miriam/training_meta.json",
+      "size": 530,
+      "sha256": "efeba6bf350a7962deea83d336587f40ab8fdc7b9a46cf78e42e54236202b851"
+    },
+    {
+      "path": "miriam/voice.json",
+      "size": 2952,
+      "sha256": "b387096da16cffcad7c55cbc314b7aab19d3a3b95d51c477c0bfaaa36f6fb029"
+    },
+    {
+      "path": "natan.zip",
+      "size": 53227360,
+      "sha256": "b4f3bc838a8c5f690dbf29d98f954a59ad45d00ba2c1c8552bd129dcb7ded064"
+    },
+    {
+      "path": "natan/README.md",
+      "size": 1403,
+      "sha256": "6dac579f9649b142b1536dea0752f81570e11649d10931c2337b1fa7be239c09"
+    },
+    {
+      "path": "natan/adapter_config.json",
+      "size": 1152,
+      "sha256": "a3af39f9898255931c40ca00f749495828dce109340a731d10ef47cebd73b539"
+    },
+    {
+      "path": "natan/adapter_model.safetensors",
+      "size": 57969864,
+      "sha256": "dd55826a2d37510e70c6922e244df590a9575af81535139333d98989293bc435"
+    },
+    {
+      "path": "natan/ref_sample.wav",
+      "size": 400360,
+      "sha256": "b80d2635dc289ad8e866b6cb43b1cf9416371decf0e09b904146a570a55ab760"
+    },
+    {
+      "path": "natan/speaker_centroid.safetensors",
+      "size": 9744,
+      "sha256": "706fbec4c6bf35b9f2cbe44e81224d49cd0f1dc47817b76939ad917ea2dd1ed5"
+    },
+    {
+      "path": "natan/training_meta.json",
+      "size": 566,
+      "sha256": "947f8e5b9a94c5319ad3298f7a5d3509033a42fa1edb37ca325d48b02c434a3a"
+    },
+    {
+      "path": "natan/voice.json",
+      "size": 2660,
+      "sha256": "fdec1b4b28343e0f3b1a4e0fd0dff8dcc0e307099ca1a982f0dbd63701648e79"
+    },
+    {
+      "path": "noa.zip",
+      "size": 53197567,
+      "sha256": "755aeb47cc90a7bfb03d9349ed0fa8effbcc270fda22e5e9dc7b9539a462beed"
+    },
+    {
+      "path": "noa/README.md",
+      "size": 1450,
+      "sha256": "ea3f67dc9146b5f32341898e1bfa44c72430f3343d4d9dfcf44ac6851abeccbe"
+    },
+    {
+      "path": "noa/adapter_config.json",
+      "size": 1152,
+      "sha256": "1922b36ac9469e61f076bed75ef91798adc3b43841d4fced74fff583e5f47657"
+    },
+    {
+      "path": "noa/adapter_model.safetensors",
+      "size": 57969864,
+      "sha256": "ac1edc1ebdc91805c1e57a93acb032c6397fa12f506ea94a336f93590ccb56fd"
+    },
+    {
+      "path": "noa/ref_sample.wav",
+      "size": 436844,
+      "sha256": "a95889070db3cced50e6ed1c4dfd2f428b731c72548bf3b3748ce1035f1338d1"
+    },
+    {
+      "path": "noa/speaker_centroid.safetensors",
+      "size": 9744,
+      "sha256": "f3964c0cd050483fd587924020f8aa5e6ce04178e588d602f916fa5748874440"
+    },
+    {
+      "path": "noa/training_meta.json",
+      "size": 558,
+      "sha256": "bdb6d234090dd97205044968b8d56ef3634faf1af80527ac85016b7921f881df"
+    },
+    {
+      "path": "noa/voice.json",
+      "size": 2914,
+      "sha256": "896f82162fee4464a0aa3b95afea4a6517a87d0e3b80187fd9c7d3427bb03c2e"
+    },
+    {
+      "path": "rivka.zip",
+      "size": 53221651,
+      "sha256": "2250b5cf44382a9834e877b6edb8a900866e56007142674f0684712d28c57caa"
+    },
+    {
+      "path": "rivka/README.md",
+      "size": 1434,
+      "sha256": "d9a37133002919ac94eaf984fd6a5d996deaff8a40a8ed8598e957597bcb5e76"
+    },
+    {
+      "path": "rivka/adapter_config.json",
+      "size": 1152,
+      "sha256": "10d5472fc3c7597c65ebe2dd6a0fd34e0dffc7010d33acda29c2c1dc3d7e0623"
+    },
+    {
+      "path": "rivka/adapter_model.safetensors",
+      "size": 57969864,
+      "sha256": "011a18e852d839b3fc88a9bebb135af3e2080bea17e65f7b4491ea93220e0553"
+    },
+    {
+      "path": "rivka/ref_sample.wav",
+      "size": 472844,
+      "sha256": "59cadbb67bae219fee6d1193c7a605f5c2a38fbdc3581b1f43f3a90af78448fd"
+    },
+    {
+      "path": "rivka/speaker_centroid.safetensors",
+      "size": 9744,
+      "sha256": "45fb175fc2d33cf0fbaa2a1f21a3d80c56da387cdd5c016ef0b57abbd9280282"
+    },
+    {
+      "path": "rivka/training_meta.json",
+      "size": 564,
+      "sha256": "1b52960f0c68673e45cf3da6f97a4170428c771ab1ec8ab0ca285adc57e590c4"
+    },
+    {
+      "path": "rivka/voice.json",
+      "size": 2784,
+      "sha256": "763261ba3b5adb9d9c8c95d705177ef2ee3d56f625bc8f6a0cc4fa89d97d851e"
+    },
+    {
+      "path": "shimon.zip",
+      "size": 53178740,
+      "sha256": "2470359629daadd3bbffaf813efe0e22d4782eb5431e9e1d33b6e683b2fadcee"
+    },
+    {
+      "path": "shimon/README.md",
+      "size": 1460,
+      "sha256": "a85f455d7ac33ea0854a15c22e2c69e104fd17943e7da487998deb4cc5ffe80c"
+    },
+    {
+      "path": "shimon/adapter_config.json",
+      "size": 1152,
+      "sha256": "1922b36ac9469e61f076bed75ef91798adc3b43841d4fced74fff583e5f47657"
+    },
+    {
+      "path": "shimon/adapter_model.safetensors",
+      "size": 57969864,
+      "sha256": "a8f4512428004676df1c7018b8cc7c140b143097ea418facac658dc46be9b33b"
+    },
+    {
+      "path": "shimon/ref_sample.wav",
+      "size": 459404,
+      "sha256": "f60505407a11b0928174d45caa14ffc4d583ddb1d25b53382cb745834371d0f5"
+    },
+    {
+      "path": "shimon/speaker_centroid.safetensors",
+      "size": 9744,
+      "sha256": "ff3ba08f64cd24ec7ce3e8950b17e1e1325d3d5bb188e661966786017664f87c"
+    },
+    {
+      "path": "shimon/training_meta.json",
+      "size": 560,
+      "sha256": "55c6196259f2bfaadd7a772f8946538cabae9a3303b24bc8221789a3ee22259b"
+    },
+    {
+      "path": "shimon/voice.json",
+      "size": 2888,
+      "sha256": "bc362a9bfbe048572893c6a8c3a9e1679cf3e4c74888a526f69421bef84fdf43"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "Mitroshenkov87/meais-voices-ru",
+      "revision": "04b86c8269fc7562415f99b9c8118408d4c9ff0d"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 7.5,
+    "recommended_vram_gib": 11.5,
+    "gpu_min_cc": 6.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+  "card_url": "https://huggingface.co/Mitroshenkov87/meais-voices-ru",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-11"
+  }
+}

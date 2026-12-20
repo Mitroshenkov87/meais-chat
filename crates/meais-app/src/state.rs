@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use meais_books::audiobook::assembly::{AssemblyPlan, AssemblyPlanner, AssemblySpec};
@@ -27,10 +28,16 @@ use meais_chat_engine::{
     CrossTabDispatch, CrossTabDispatcher, SamplingParams, SamplingPreset, SidecarConfig,
     SidecarStatus, StoredMessage, StoredSession, DEFAULT_MODEL_ID,
 };
+use meais_core::automode::{
+    generation_preset, lora_preset, voice_preset, HardwareCapacity, HardwareTier,
+};
 use meais_core::gpu_lock::{GpuLock, GpuLockQueueState};
 use meais_core::hardware::HardwareProfile;
 use meais_core::license_gate::LicenseGate;
-use meais_core::mdl::{InstalledModel, ModelCatalog, ModelStore};
+use meais_core::mdl::{
+    huggingface_search_url, parse_huggingface_models, HuggingFaceModel, InstalledModel,
+    ModelCatalog, ModelStore, SafetyPolicy, SuiteCatalog, HF_SEARCH_LIMIT,
+};
 use meais_core::MeaisPaths;
 use meais_dubbing::media::{ffprobe_command, parse_ffprobe_json, CommandSpec, MediaProbeResult};
 use meais_dubbing::segments::{
@@ -42,7 +49,7 @@ use meais_dubbing::{
 };
 use meais_images::canvas::{CanvasJobSpec, DEFAULT_BASE_MODEL_ID};
 use meais_images::forge::{
-    scan_dataset, CaptionQueue, DatasetManifest, LoraRecord, LoraTrainingConfig,
+    scan_dataset, BaseModelKind, CaptionQueue, DatasetManifest, LoraRecord, LoraTrainingConfig,
     QualityGateConfig,
 };
 use meais_images::policy::{AdultContext, FailClosedAgeEstimator};
@@ -90,7 +97,7 @@ impl StudioTab {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Chat => "Atomic Chat · local conversations",
+            Self::Chat => "MEAIS Chat · local conversations",
             Self::Books => "BookCraft · narration and drafting",
             Self::CanvasStudio => "ForgeCraft · image generation",
             Self::ModelForge => "ForgeCraft · image LoRA and voice training",
@@ -216,10 +223,176 @@ impl CrossTabQueue {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AutomaticTask {
+    Canvas,
+    ImageLora,
+    Voices,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AutomaticApplyKey {
+    tier: HardwareTier,
+    task: AutomaticTask,
+    dataset_size: Option<usize>,
+}
+
+pub struct RightPanelViewState {
+    pub collapsed: bool,
+    pub automatic: bool,
+    pub manual_settings: bool,
+    pub automatic_reason: String,
+    pub automatic_precision: String,
+    pub catalog: Option<SuiteCatalog>,
+    pub catalog_error: Option<String>,
+    pub our_models_filter: String,
+    pub show_all_hf: bool,
+    pub hf_query: String,
+    pub hf_results: Vec<HuggingFaceModel>,
+    pub hf_loading: bool,
+    pub hf_error: Option<String>,
+    pub hf_last_edit: Instant,
+    pub hf_dirty: bool,
+    hf_receiver: Option<Receiver<Result<Vec<HuggingFaceModel>, String>>>,
+    last_automatic: Option<AutomaticApplyKey>,
+}
+
+impl Default for RightPanelViewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RightPanelViewState {
+    pub fn new() -> Self {
+        let (catalog, catalog_error) = match SuiteCatalog::bundled() {
+            Ok(catalog) => (Some(catalog), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Self {
+            collapsed: false,
+            automatic: true,
+            manual_settings: false,
+            automatic_reason: String::new(),
+            automatic_precision: String::new(),
+            catalog,
+            catalog_error,
+            our_models_filter: String::new(),
+            show_all_hf: false,
+            hf_query: String::new(),
+            hf_results: Vec::new(),
+            hf_loading: false,
+            hf_error: None,
+            hf_last_edit: Instant::now(),
+            hf_dirty: false,
+            hf_receiver: None,
+            last_automatic: None,
+        }
+    }
+
+    pub fn set_automatic(&mut self, automatic: bool) {
+        self.automatic = automatic;
+        self.manual_settings = !automatic;
+        self.last_automatic = None;
+    }
+
+    pub fn set_manual_settings(&mut self, manual: bool) {
+        self.manual_settings = manual;
+        self.automatic = !manual;
+        self.last_automatic = None;
+    }
+
+    pub fn set_hf_enabled(&mut self, enabled: bool) {
+        self.show_all_hf = enabled;
+        if enabled {
+            self.hf_dirty = true;
+            self.hf_last_edit = Instant::now()
+                .checked_sub(Duration::from_millis(600))
+                .unwrap_or_else(Instant::now);
+        }
+    }
+
+    pub fn hf_query_changed(&mut self) {
+        self.hf_dirty = true;
+        self.hf_last_edit = Instant::now();
+    }
+
+    pub fn hf_needs_repaint(&self) -> bool {
+        self.show_all_hf && (self.hf_loading || self.hf_dirty)
+    }
+
+    pub fn poll_hf(&mut self, runtime: &tokio::runtime::Runtime, pipeline_tag: Option<&str>) {
+        let completed = self.hf_receiver.as_ref().map(|receiver| receiver.try_recv());
+        match completed {
+            Some(Ok(Ok(models))) => {
+                self.hf_results = models;
+                self.hf_loading = false;
+                self.hf_error = None;
+                self.hf_receiver = None;
+            }
+            Some(Ok(Err(error))) => {
+                self.hf_loading = false;
+                self.hf_error = Some(error);
+                self.hf_receiver = None;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.hf_loading = false;
+                self.hf_error = Some("The model search worker disconnected".into());
+                self.hf_receiver = None;
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+        if !self.show_all_hf
+            || !self.hf_dirty
+            || self.hf_receiver.is_some()
+            || self.hf_last_edit.elapsed() < Duration::from_millis(500)
+        {
+            return;
+        }
+        let url = match huggingface_search_url(&self.hf_query, HF_SEARCH_LIMIT, pipeline_tag) {
+            Ok(url) => url,
+            Err(error) => {
+                self.hf_error = Some(error.to_string());
+                self.hf_dirty = false;
+                return;
+            }
+        };
+        self.hf_dirty = false;
+        self.hf_loading = true;
+        self.hf_error = None;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let result = async {
+                let url = SafetyPolicy::default()
+                    .check(&url)
+                    .map_err(|error| error.to_string())?;
+                let response = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(20))
+                    .build()
+                    .map_err(|error| error.to_string())?
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !response.status().is_success() {
+                    return Err(format!("Hugging Face returned HTTP {}", response.status()));
+                }
+                let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                parse_huggingface_models(&bytes).map_err(|error| error.to_string())
+            }
+            .await;
+            let _ = sender.send(result);
+        });
+        self.hf_receiver = Some(receiver);
+    }
+}
+
 pub struct AppState {
     pub paths: MeaisPaths,
     pub active_tab: StudioTab,
     pub sidebar_collapsed: bool,
+    pub right_panel: RightPanelViewState,
     pub overlay: Option<Overlay>,
     pub hardware: HardwareSnapshot,
     pub gpu_lock: GpuLockSnapshot,
@@ -248,6 +421,7 @@ impl AppState {
             paths,
             active_tab: StudioTab::Chat,
             sidebar_collapsed: false,
+            right_panel: RightPanelViewState::new(),
             overlay: None,
             hardware,
             gpu_lock,
@@ -263,6 +437,94 @@ impl AppState {
             settings: SettingsViewState::default(),
             toasts: Vec::new(),
         }
+    }
+
+    pub fn apply_automatic_mode(&mut self) {
+        if !self.right_panel.automatic {
+            self.right_panel.last_automatic = None;
+            return;
+        }
+        let task = match self.active_tab {
+            StudioTab::CanvasStudio => AutomaticTask::Canvas,
+            StudioTab::ModelForge => match self.images.forge_tab {
+                ModelForgeTab::ImageLora => AutomaticTask::ImageLora,
+                ModelForgeTab::Voices => AutomaticTask::Voices,
+            },
+            _ => return,
+        };
+        let capacity = self
+            .hardware
+            .profile
+            .as_ref()
+            .map(HardwareCapacity::from_profile)
+            .unwrap_or(HardwareCapacity {
+                total_vram_gib: 0.0,
+                free_vram_gib: 0.0,
+                total_ram_gib: 0.0,
+            });
+        let dataset_size = match task {
+            AutomaticTask::ImageLora => self.images.dataset.as_ref().map(|dataset| dataset.entries.len()),
+            AutomaticTask::Voices if !self.voices.clips.is_empty() => Some(self.voices.clips.len()),
+            _ => None,
+        };
+        let key = AutomaticApplyKey {
+            tier: capacity.tier(),
+            task,
+            dataset_size,
+        };
+        if self.right_panel.last_automatic == Some(key) {
+            return;
+        }
+        let descriptors = self
+            .right_panel
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.descriptors().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        match task {
+            AutomaticTask::Canvas => {
+                let preset = generation_preset(capacity.tier(), capacity.memory_budget_gib(), &descriptors);
+                self.right_panel.automatic_reason = preset.reason.clone();
+                self.right_panel.automatic_precision = preset.precision.into();
+                self.images.job.base_model_id = preset.model_id;
+                self.images.job.sampler.steps = preset.steps;
+                self.images.job.sampler.guidance_scale = preset.guidance;
+                self.images.job.parameters.insert(
+                    "precision".into(),
+                    serde_json::Value::String(preset.precision.into()),
+                );
+            }
+            AutomaticTask::ImageLora => {
+                let preset = lora_preset(
+                    capacity.tier(),
+                    capacity.memory_budget_gib(),
+                    dataset_size,
+                    &descriptors,
+                );
+                self.right_panel.automatic_reason = preset.reason.clone();
+                self.right_panel.automatic_precision = preset.precision.into();
+                if let Ok(base_model) = BaseModelKind::custom(preset.base_model) {
+                    self.images.training.base_model = base_model;
+                }
+                self.images.training.rank = preset.rank;
+                self.images.training.steps = preset.steps;
+                self.images.training.grad_accum = preset.grad_accum;
+                self.images.training.learning_rate = preset.learning_rate;
+            }
+            AutomaticTask::Voices => {
+                let preset = voice_preset(capacity.tier());
+                self.right_panel.automatic_reason = preset.reason.clone();
+                self.right_panel.automatic_precision = "adapter precision".into();
+                self.voices.config.base_model_id = preset.base_model_id.into();
+                self.voices.config.rank = preset.rank;
+                self.voices.config.alpha = preset.alpha;
+                self.voices.config.lr = preset.lr;
+                self.voices.config.epochs = preset.epochs;
+                self.voices.config.batch_size = preset.batch_size;
+                self.voices.config.grad_accum = preset.grad_accum;
+            }
+        }
+        self.right_panel.last_automatic = Some(key);
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {

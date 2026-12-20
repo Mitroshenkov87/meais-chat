@@ -1,0 +1,87 @@
+{
+  "schema": "meais-model/1",
+  "id": "mivolo-v2",
+  "display_name": "MiVOLO v2 age estimator",
+  "app_ids": [
+    "model-forge"
+  ],
+  "task": "age-estimation",
+  "license": "apache-2.0",
+  "files": [
+    {
+      "path": ".gitattributes",
+      "size": 1564,
+      "sha256": "e65956cd7f267f4f027ee8ae6c8f6f10a7e7adca222ec067d1f5d93983ae0b0c"
+    },
+    {
+      "path": "README.md",
+      "size": 3828,
+      "sha256": "5eb6055b7edbd4dac4f1c72825c9d40f528ea0a91849a2ae10ff8053cc0af401"
+    },
+    {
+      "path": "config.json",
+      "size": 924,
+      "sha256": "aa273722873361e4e77b0cea20d02311eb5bf39e521d8a09c66a5365d4ec4e9c"
+    },
+    {
+      "path": "configuration_mivolo.py",
+      "size": 1462,
+      "sha256": "57f3d4192625d1d1d73c60ba8777de24a1a868455e90e889e68eeb84c4b14ff9"
+    },
+    {
+      "path": "icon.jpg",
+      "size": 35268,
+      "sha256": "1305c4fb5bed00d81c75be6c1cb8a3fd0f3b10bb3159e8bf9a5aec16f3705f14"
+    },
+    {
+      "path": "mivolo_image_processor.py",
+      "size": 1513,
+      "sha256": "2e553f2b7f80223061f957e6d0ad6df009d5c5904b81836777701dce622d6311"
+    },
+    {
+      "path": "model.safetensors",
+      "size": 115078528,
+      "sha256": "96efb47051c038ebeec74b73b4253c5fd000433e5afcab7deee0bd8f3fa7bf18"
+    },
+    {
+      "path": "modeling_mivolo.py",
+      "size": 5255,
+      "sha256": "051b3b83cc1829d1d646dde2a0d65b73847afb34841c27cf61dfbdd79c7c8f4b"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "size": 96,
+      "sha256": "e89b04cf5516faf28a434f5ee098281ef5d0e52c942b5d85b240bf89be32c567"
+    },
+    {
+      "path": "requirements.txt",
+      "size": 150,
+      "sha256": "63fcf66d781224f166bce1c91d0d9188f386c1110ca23b09789a558fd0029d95"
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "iitolstykh/mivolo_v2",
+      "revision": "53393526c220e34cdd7b722b36d22b6f9e5f4241"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 0.0,
+    "recommended_vram_gib": 2.0,
+    "gpu_min_cc": 0.0
+  },
+  "runtime": {
+    "engine": "diffusers",
+    "version_req": ">=0.37.1,<0.38"
+  },
+  "base_model": "iitolstykh/mivolo_v2",
+  "card_url": "https://huggingface.co/iitolstykh/mivolo_v2",
+  "flags": [],
+  "on_demand": true,
+  "build": {
+    "forge_version": "0.1.0",
+    "tag": "",
+    "date": "2026-10-17"
+  }
+}
