@@ -23,6 +23,7 @@ use crate::{CancellationToken, ImagesError, Result};
 
 pub const TRAINING_OPERATION: &str = "forgecraft.forge.train_lora";
 pub const PREVIEW_FORMAT: OutputFormat = OutputFormat::Webp;
+const SEXUAL_MIN_DATASET_IMAGES: usize = 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -798,6 +799,18 @@ impl ForgeTrainingBridge {
         if !adult_context.is_sexual() {
             return Ok(());
         }
+        let dataset_provided = !config.dataset_root.as_os_str().is_empty()
+            || dataset.training_images().next().is_some();
+        if dataset_provided {
+            let image_count = dataset.training_images().count();
+            if image_count < SEXUAL_MIN_DATASET_IMAGES {
+                return Err(ImagesError::DatasetSize {
+                    min: SEXUAL_MIN_DATASET_IMAGES,
+                    max: *config.dataset_mode.photo_range().end(),
+                    actual: image_count,
+                });
+            }
+        }
         let mut checked = 0usize;
         let mut flagged = 0usize;
         for image_path in dataset.training_images() {
@@ -917,7 +930,7 @@ mod tests {
         parse_training_result, BaseModelKind, ForgeTrainingBridge, LoraTrainingConfig,
         LoraTrainingMode, TrainingProgress,
     };
-    use crate::forge::dataset::{DatasetEntry, DatasetManifest, DATASET_SCHEMA};
+    use crate::forge::dataset::{DatasetEntry, DatasetManifest, DatasetMode, DATASET_SCHEMA};
     use crate::policy::{AdultContext, AgeEstimator, ImageAgeAssessment};
     use crate::Result;
 
@@ -976,7 +989,7 @@ mod tests {
     }
 
     fn manifest() -> DatasetManifest {
-        manifest_with_entries(5)
+        manifest_with_entries(20)
     }
 
     fn source_lora(path: &Path, rank: u64, base_model_id: &str) {
@@ -1085,6 +1098,23 @@ mod tests {
     }
 
     #[test]
+    fn sexual_continuation_without_a_dataset_is_accepted() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("source.safetensors");
+        source_lora(&source, 16, "z-image");
+        let mut config = continued_config(&source);
+        config.adult_context = AdultContext::Sexual;
+        config.dataset_root.clear();
+        config
+            .validate()
+            .expect("sexual continuation without a dataset");
+        let dataset = bridge(30.0)
+            .preflight(&config)
+            .expect("sexual preflight without a dataset");
+        assert!(dataset.entries.is_empty());
+    }
+
+    #[test]
     fn continuation_rejects_incompatible_rank_and_base_model() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let source = directory.path().join("source.safetensors");
@@ -1179,6 +1209,31 @@ mod tests {
     }
 
     #[test]
+    fn sexual_training_requires_at_least_twenty_images() {
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        config.adult_context = AdultContext::Sexual;
+        let error = bridge(30.0)
+            .check_dataset_policy(&config, &manifest_with_entries(19))
+            .expect_err("19 images are below the sexual training minimum");
+        assert!(error.to_string().contains("19 photos"));
+        assert!(error.to_string().contains("20..=500"));
+
+        bridge(30.0)
+            .check_dataset_policy(&config, &manifest_with_entries(20))
+            .expect("20 images meet the sexual training minimum");
+    }
+
+    #[test]
+    fn general_simple_training_still_accepts_ten_images() {
+        let config = LoraTrainingConfig::new("dataset", "output");
+        let mut dataset = manifest_with_entries(10);
+        dataset.mode = DatasetMode::Simple;
+        bridge(30.0)
+            .check_dataset_policy(&config, &dataset)
+            .expect("general Simple training keeps its 10-image minimum");
+    }
+
+    #[test]
     fn dataset_age_flags_have_fifteen_percent_tolerance_without_dropping_images() {
         let mut config = LoraTrainingConfig::new("dataset", "output");
         config.adult_context = AdultContext::Sexual;
@@ -1202,6 +1257,9 @@ mod tests {
         let mut config = LoraTrainingConfig::new("dataset", "output");
         config.mode = LoraTrainingMode::MakeUncensored;
         config.adult_context = AdultContext::General;
+        assert!(bridge(30.0)
+            .check_dataset_policy(&config, &manifest_with_entries(19))
+            .is_err());
         assert!(bridge(14.0)
             .check_dataset_policy(&config, &manifest())
             .is_err());

@@ -66,6 +66,40 @@ class ImagesWorkerTrainingTests(unittest.TestCase):
             images_worker.train_lora("request", self.config("make_uncensored"))
         self.assertFalse(self.output.exists())
 
+    def test_sexual_training_requires_twenty_dataset_images(self):
+        paths = []
+        for index in range(20):
+            path = self.root / f"dataset-{index}.png"
+            path.write_bytes(b"dataset image")
+            paths.append(path)
+
+        for mode in ("new", "make_uncensored"):
+            config = self.config(mode)
+            config["adult_context"] = "sexual" if mode == "new" else "general"
+            with self.subTest(mode=mode, count=19):
+                data = {
+                    "config": config,
+                    "dataset": {"entries": [{"path": str(path)} for path in paths[:19]]},
+                }
+                with self.assertRaisesRegex(InvalidRequest, "at least 20 dataset images"):
+                    images_worker.train_lora("request", data)
+
+            with self.subTest(mode=mode, count=20):
+                data = {
+                    "config": config,
+                    "dataset": {"entries": [{"path": str(path)} for path in paths]},
+                }
+                with mock.patch.object(images_worker, "_train_diffusion", return_value=1.0):
+                    output, _ = images_worker.train_lora("request", data)
+                self.assertEqual(output["final_loss"], 1.0)
+
+    def test_sexual_continuation_without_dataset_is_accepted(self):
+        config = self.config("continue")
+        config["adult_context"] = "sexual"
+        with mock.patch.object(images_worker, "_train_diffusion", return_value=1.0):
+            output, _ = images_worker.train_lora("request", config)
+        self.assertEqual(output["final_loss"], 1.0)
+
     def test_source_rank_and_base_family_are_enforced(self):
         config = self.config()
         config["rank"] = 32

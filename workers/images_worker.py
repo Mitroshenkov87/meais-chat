@@ -282,6 +282,7 @@ def _dataset_images(config, data):
 
 _TRAINING_MODES = {"new", "continue", "correct", "make_censored", "make_uncensored"}
 _OUTPUT_SLUGS = {"new": "new", "continue": "continued", "correct": "corrected", "make_censored": "censored", "make_uncensored": "uncensored"}
+_SEXUAL_MIN_DATASET_IMAGES = 20
 
 
 def _training_mode(config):
@@ -399,6 +400,10 @@ def _validate_training_request(config, data, model_id, checkpoint):
     paths = _dataset_images(config, data)
     if mode == "make_uncensored" and not paths:
         raise InvalidRequest(f"{_OUTPUT_SLUGS[mode]} training requires a dataset containing images")
+    sexual_context = mode == "make_uncensored" or config.get("adult_context") == "sexual"
+    dataset_provided = bool(config.get("dataset_root") or data.get("dataset_root") or paths)
+    if sexual_context and dataset_provided and len(paths) < _SEXUAL_MIN_DATASET_IMAGES:
+        raise InvalidRequest(f"sexual / 18+ training requires at least {_SEXUAL_MIN_DATASET_IMAGES} dataset images; got {len(paths)}")
     if mode in ("correct", "make_censored", "make_uncensored"):
         missing = [path for path in paths if not Path(path).is_file()]
         if missing:
