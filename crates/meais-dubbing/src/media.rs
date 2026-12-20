@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::{
+    audio::DialogueMixWindow,
     config::{AudioTrackSelector, LanguageCode, MixConfig, SubtitleFormat},
+    segments::AlignedSegment,
+    subtitles_in::{load_subtitles_file, SubtitleCue},
     DubbingError, Result,
 };
 
@@ -406,6 +409,317 @@ pub fn mkv_mux_command(
     Ok(command)
 }
 
+pub fn find_embedded_subtitle_stream<'a>(
+    probe: &'a MediaProbeResult,
+    language: &str,
+) -> Option<&'a SubtitleStreamInfo> {
+    probe
+        .subtitle_streams
+        .iter()
+        .filter(|stream| is_text_subtitle_codec(&stream.codec_name))
+        .filter(|stream| {
+            stream
+                .language
+                .as_deref()
+                .is_some_and(|candidate| normalized_language(candidate) == normalized_language(language))
+        })
+        .min_by_key(|stream| {
+            let title = stream.title.as_deref().unwrap_or_default().to_lowercase();
+            (title.contains("forced"), title.contains("sdh"), stream.index)
+        })
+}
+
+fn is_text_subtitle_codec(codec: &str) -> bool {
+    matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "subrip" | "srt" | "ass" | "ssa" | "mov_text" | "webvtt" | "text"
+    )
+}
+
+fn normalized_language(language: &str) -> String {
+    match language.to_ascii_lowercase().as_str() {
+        "rus" => "ru".into(),
+        "eng" => "en".into(),
+        "deu" | "ger" => "de".into(),
+        other => other.into(),
+    }
+}
+
+pub fn extract_subtitle_command(
+    program: impl Into<PathBuf>,
+    input: impl AsRef<Path>,
+    stream: &SubtitleStreamInfo,
+    output: impl AsRef<Path>,
+) -> Result<CommandSpec> {
+    if !is_text_subtitle_codec(&stream.codec_name) {
+        return Err(DubbingError::invalid_input(
+            "subtitle extraction",
+            format!("codec `{}` is not a text subtitle codec", stream.codec_name),
+        ));
+    }
+    let mut command = CommandSpec::new(program);
+    command.argv = vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        input.as_ref().as_os_str().into(),
+        "-map".into(),
+        format!("0:{}", stream.index).into(),
+        "-vn".into(),
+        "-an".into(),
+        "-c:s".into(),
+        "srt".into(),
+        output.as_ref().as_os_str().into(),
+    ];
+    Ok(command)
+}
+
+pub async fn extract_subtitle(
+    program: impl Into<PathBuf>,
+    input: impl AsRef<Path>,
+    stream: &SubtitleStreamInfo,
+    output: impl AsRef<Path>,
+    cancellation: CancellationToken,
+) -> Result<Vec<SubtitleCue>> {
+    let output = output.as_ref();
+    run_command(
+        extract_subtitle_command(program, input, stream, output)?,
+        cancellation,
+    )
+    .await?;
+    load_subtitles_file(output)
+}
+
+pub fn pick_original_audio_track(probe: &MediaProbeResult, target_language: &str) -> Option<u32> {
+    probe
+        .audio_streams
+        .iter()
+        .min_by_key(|stream| {
+            let title = stream.title.as_deref().unwrap_or_default().to_lowercase();
+            let undesirable = ["comment", "коммент", "description", "описани", "director"]
+                .iter()
+                .any(|word| title.contains(word));
+            let target = !target_language.is_empty()
+                && stream
+                    .language
+                    .as_deref()
+                    .is_some_and(|language| normalized_language(language) == normalized_language(target_language));
+            let original = title.contains("original") || title.contains("оригинал");
+            (undesirable, target, !original, stream.index)
+        })
+        .map(|stream| stream.index)
+}
+
+pub fn mix_dialogue_windows_command(
+    program: impl Into<PathBuf>,
+    original: impl AsRef<Path>,
+    segments: &[AlignedSegment],
+    windows: &[DialogueMixWindow],
+    output: impl AsRef<Path>,
+    ducking_db: f32,
+) -> Result<CommandSpec> {
+    if segments.is_empty() {
+        return Err(DubbingError::invalid_input(
+            "dialogue mixing",
+            "at least one aligned segment is required",
+        ));
+    }
+    if !ducking_db.is_finite() || !(0.0..=36.0).contains(&ducking_db) {
+        return Err(DubbingError::invalid_input(
+            "dialogue mixing",
+            "ducking must be between 0 and 36 dB",
+        ));
+    }
+    for segment in segments {
+        segment.validate()?;
+    }
+    if windows.iter().any(|window| {
+        !window.start_sec.is_finite()
+            || !window.end_sec.is_finite()
+            || window.start_sec < 0.0
+            || window.end_sec <= window.start_sec
+    }) {
+        return Err(DubbingError::invalid_input(
+            "dialogue mixing",
+            "every dialogue window must have finite, positive duration",
+        ));
+    }
+    let mut windows = windows.to_vec();
+    windows.sort_by(|left, right| left.start_sec.total_cmp(&right.start_sec));
+    let terms: Vec<_> = windows
+        .iter()
+        .map(|window| {
+            format!(
+                "min(1,max(0,min((t-{:.3})/0.08,({:.3}-t)/0.08)))",
+                window.start_sec, window.end_sec
+            )
+        })
+        .collect();
+    let activity = terms.iter().fold("0".to_owned(), |current, term| {
+        format!("max({current},{term})")
+    });
+    let duck = 10_f64.powf(-f64::from(ducking_db) / 20.0);
+    let expression = format!("1-(1-{duck:.6})*{activity}").replace(',', "\\,");
+    let mut command = CommandSpec::new(program);
+    command.argv.extend([
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        original.as_ref().as_os_str().into(),
+    ]);
+    for segment in segments {
+        command.argv.push("-i".into());
+        command.argv.push(segment.audio_path.as_os_str().into());
+    }
+    let mut filter = format!(
+        "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={expression}:eval=frame[bed];"
+    );
+    for (index, segment) in segments.iter().enumerate() {
+        filter.push_str(&format!(
+            "[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={}:all=1[d{index}];",
+            index + 1,
+            segment.start_ms
+        ));
+    }
+    filter.push_str("[bed]");
+    for index in 0..segments.len() {
+        filter.push_str(&format!("[d{index}]"));
+    }
+    filter.push_str(&format!(
+        "amix=inputs={}:duration=first:normalize=0,alimiter=limit=0.98[output]",
+        segments.len() + 1
+    ));
+    command.argv.extend([
+        "-filter_complex".into(),
+        filter.into(),
+        "-map".into(),
+        "[output]".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-c:a".into(),
+        "pcm_s24le".into(),
+        output.as_ref().as_os_str().into(),
+    ]);
+    Ok(command)
+}
+
+pub fn mux_dub_command(
+    program: impl Into<PathBuf>,
+    source: impl AsRef<Path>,
+    dubbed_audio: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    probe: &MediaProbeResult,
+    target_language: &LanguageCode,
+    title: &str,
+) -> Result<CommandSpec> {
+    probe.validate_for_dubbing()?;
+    if title.trim().is_empty() {
+        return Err(DubbingError::invalid_input("muxing", "the audio title must not be empty"));
+    }
+    let dub_index = probe.audio_streams.len();
+    let mut command = CommandSpec::new(program);
+    command.argv = vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        source.as_ref().as_os_str().into(),
+        "-i".into(),
+        dubbed_audio.as_ref().as_os_str().into(),
+        "-map".into(),
+        "0".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-map_metadata".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+        format!("-c:a:{dub_index}").into(),
+        "flac".into(),
+        format!("-metadata:s:a:{dub_index}").into(),
+        format!("language={}", target_language.as_str()).into(),
+        format!("-metadata:s:a:{dub_index}").into(),
+        format!("title={title}").into(),
+        format!("-disposition:a:{dub_index}").into(),
+        "default".into(),
+        output.as_ref().as_os_str().into(),
+    ];
+    for index in 0..dub_index {
+        command.argv.insert(command.argv.len() - 1, format!("-disposition:a:{index}").into());
+        command.argv.insert(command.argv.len() - 1, "0".into());
+    }
+    Ok(command)
+}
+
+pub fn preview_clip_command(
+    program: impl Into<PathBuf>,
+    source: impl AsRef<Path>,
+    start_sec: f64,
+    length_sec: f64,
+    dubbed_audio: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<CommandSpec> {
+    if !start_sec.is_finite() || start_sec < 0.0 || !length_sec.is_finite() || length_sec <= 0.0 {
+        return Err(DubbingError::invalid_input(
+            "preview clip",
+            "start must be nonnegative and length must be positive",
+        ));
+    }
+    let mut command = CommandSpec::new(program);
+    command.argv = vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-ss".into(),
+        format!("{start_sec:.3}").into(),
+        "-t".into(),
+        format!("{length_sec:.3}").into(),
+        "-i".into(),
+        source.as_ref().as_os_str().into(),
+        "-i".into(),
+        dubbed_audio.as_ref().as_os_str().into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:v".into(),
+        "mpeg4".into(),
+        "-q:v".into(),
+        "4".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "192k".into(),
+        "-shortest".into(),
+        output.as_ref().as_os_str().into(),
+    ];
+    Ok(command)
+}
+
+pub fn poster_frame_command(
+    program: impl Into<PathBuf>,
+    source: impl AsRef<Path>,
+    at_sec: f64,
+    output: impl AsRef<Path>,
+) -> CommandSpec {
+    let at_sec = if at_sec.is_finite() { at_sec.max(0.0) } else { 0.0 };
+    let mut command = CommandSpec::new(program);
+    command.argv = vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-ss".into(),
+        format!("{at_sec:.3}").into(),
+        "-i".into(),
+        source.as_ref().as_os_str().into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-q:v".into(),
+        "2".into(),
+        output.as_ref().as_os_str().into(),
+    ];
+    command
+}
+
 pub async fn run_command(
     spec: CommandSpec,
     cancellation: CancellationToken,
@@ -501,9 +815,17 @@ fn parse_duration_ms(value: Option<&str>) -> Result<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        audio_extraction_command, mkv_mux_command, parse_ffprobe_json, stem_mix_command,
+        audio_extraction_command, extract_subtitle_command, find_embedded_subtitle_stream,
+        mix_dialogue_windows_command, mkv_mux_command, mux_dub_command, parse_ffprobe_json,
+        pick_original_audio_track, poster_frame_command, preview_clip_command, stem_mix_command,
+        SubtitleStreamInfo,
     };
-    use crate::config::{AudioTrackSelector, LanguageCode, MixConfig, SubtitleFormat};
+    use crate::{
+        audio::DialogueMixWindow,
+        config::{AudioTrackSelector, LanguageCode, MixConfig, SubtitleFormat},
+        segments::{AlignedSegment, SpeakerId},
+    };
+    use uuid::Uuid;
 
     fn probe() -> super::MediaProbeResult {
         parse_ffprobe_json(
@@ -608,5 +930,132 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "language=ru"));
         assert!(args.iter().any(|arg| arg == "title=Dubbed dialogue"));
         assert_eq!(args.last().map(AsRef::as_ref), Some("output.mkv"));
+    }
+
+    #[test]
+    fn embedded_subtitles_prefer_matching_non_forced_text_streams() {
+        let mut probe = probe();
+        probe.subtitle_streams.push(SubtitleStreamInfo {
+            index: 4,
+            codec_name: "hdmv_pgs_subtitle".into(),
+            language: Some("eng".into()),
+            title: None,
+        });
+        probe.subtitle_streams.push(SubtitleStreamInfo {
+            index: 5,
+            codec_name: "ass".into(),
+            language: Some("eng".into()),
+            title: Some("Forced".into()),
+        });
+        probe.subtitle_streams.push(SubtitleStreamInfo {
+            index: 6,
+            codec_name: "subrip".into(),
+            language: Some("en".into()),
+            title: Some("Full".into()),
+        });
+        let selected = find_embedded_subtitle_stream(&probe, "en").expect("subtitle");
+        assert_eq!(selected.index, 3);
+        let command = extract_subtitle_command("ffmpeg", "film.mkv", selected, "captions.srt")
+            .expect("command");
+        let args: Vec<_> = command.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:3"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:s", "srt"]));
+        let picture = SubtitleStreamInfo {
+            index: 4,
+            codec_name: "hdmv_pgs_subtitle".into(),
+            language: None,
+            title: None,
+        };
+        assert!(extract_subtitle_command("ffmpeg", "film.mkv", &picture, "out.srt").is_err());
+    }
+
+    #[test]
+    fn original_track_selection_skips_target_language_and_commentary() {
+        let mut probe = probe();
+        assert_eq!(pick_original_audio_track(&probe, "ru"), Some(1));
+        probe.audio_streams[0].title = Some("Commentary".into());
+        probe.audio_streams[0].language = Some("en".into());
+        probe.audio_streams.push(crate::media::AudioStreamInfo {
+            index: 4,
+            codec_name: "aac".into(),
+            channels: 2,
+            channel_layout: None,
+            sample_rate: Some(48_000),
+            language: Some("eng".into()),
+            title: None,
+            duration_ms: None,
+        });
+        assert_eq!(pick_original_audio_track(&probe, "ru"), Some(4));
+    }
+
+    fn aligned(id: Uuid) -> AlignedSegment {
+        AlignedSegment {
+            source_segment_id: id,
+            speaker: SpeakerId::new("speaker-a").expect("speaker"),
+            target_start_ms: 1_000,
+            target_end_ms: 2_000,
+            start_ms: 1_000,
+            end_ms: 2_000,
+            audio_path: "line.wav".into(),
+            stretch_rate: 1.0,
+            shift_ms: 0,
+            translated_text: "Hello".into(),
+        }
+    }
+
+    #[test]
+    fn window_mixing_builds_smooth_ducking_and_delayed_dialogue() {
+        let command = mix_dialogue_windows_command(
+            "ffmpeg",
+            "original.wav",
+            &[aligned(Uuid::new_v4())],
+            &[DialogueMixWindow::new(1.0, 2.0)],
+            "mixed.wav",
+            9.0,
+        )
+        .expect("command");
+        let args: Vec<_> = command.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        let filter = args
+            .windows(2)
+            .find(|pair| pair[0] == "-filter_complex")
+            .expect("filter")[1]
+            .as_ref();
+        assert!(filter.contains("volume="));
+        assert!(filter.contains("(t-1.000)"));
+        assert!(filter.contains("\\,"));
+        assert!(filter.contains("adelay=1000:all=1"));
+        assert!(filter.contains("amix=inputs=2:duration=first"));
+        assert!(filter.contains("alimiter=limit=0.98"));
+    }
+
+    #[test]
+    fn dub_mux_preview_and_poster_commands_cover_delivery_paths() {
+        let probe = probe();
+        let mux = mux_dub_command(
+            "ffmpeg",
+            "source.mkv",
+            "dub.wav",
+            "out.mkv",
+            &probe,
+            &LanguageCode::new("ru").expect("language"),
+            "Dubbed dialogue",
+        )
+        .expect("mux");
+        let args: Vec<_> = mux.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-c", "copy"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a:2", "flac"]));
+        assert!(args.windows(2).any(|pair| pair == ["-disposition:a:2", "default"]));
+
+        let preview = preview_clip_command("ffmpeg", "source.mkv", 1.0, 10.0, "dub.wav", "preview.mp4")
+            .expect("preview");
+        let args: Vec<_> = preview.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "1.000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "mpeg4"]));
+        assert!(preview_clip_command("ffmpeg", "source.mkv", 0.0, 0.0, "dub.wav", "bad.mp4").is_err());
+
+        let poster = poster_frame_command("ffmpeg", "source.mkv", -2.0, "poster.jpg");
+        let args: Vec<_> = poster.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "0.000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-frames:v", "1"]));
     }
 }

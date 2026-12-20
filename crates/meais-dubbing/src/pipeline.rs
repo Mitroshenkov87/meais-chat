@@ -15,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    config::{DubbingJobConfig, SubtitleFormat},
+    config::{DubbingJobConfig, SubtitleFormat, TimeStretchMode},
     media::{
         audio_extraction_command, inspect_media, mkv_mux_command, run_command, stem_mix_command,
         CommandSpec, MediaProbeResult,
@@ -24,7 +24,9 @@ use crate::{
         ass_from_aligned, srt_from_aligned, AlignedSegment, DiarizedTranscript, ReferenceClip,
         ReferenceClipSelector, SpeakerId,
     },
+    script::ScriptLine,
     state::{DubbingJobState, DubbingProgressEvent, PipelineStage, StageArtifacts, StageStatus},
+    timefit::{plan_timefit, time_stretch_command},
     translate::DubbingTranslator,
     worker::{
         AsrDiarizeRequest, DubbingWorkerBridge, StemSeparateRequest, SynthesizeTtsRequest,
@@ -387,6 +389,17 @@ impl DubbingPipeline {
         state: &DubbingJobState,
         cancellation: CancellationToken,
     ) -> Result<StageArtifacts> {
+        match state.config.time_stretch_mode {
+            TimeStretchMode::PureRust => self.time_stretch_local(state, cancellation).await,
+            TimeStretchMode::Worker => self.time_stretch_with_worker(state, cancellation).await,
+        }
+    }
+
+    async fn time_stretch_with_worker(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
         let translated = &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
         let synthesized = &required_artifacts(state, PipelineStage::VoiceClonedTts)?
             .synthesized_segments;
@@ -418,6 +431,96 @@ impl DubbingPipeline {
                 )
                 .await?;
             aligned_segments.push(response.segment);
+        }
+        aligned_segments.sort_by_key(|segment| (segment.start_ms, segment.end_ms));
+        Ok(StageArtifacts {
+            aligned_segments,
+            ..StageArtifacts::default()
+        })
+    }
+
+    async fn time_stretch_local(
+        &self,
+        state: &DubbingJobState,
+        cancellation: CancellationToken,
+    ) -> Result<StageArtifacts> {
+        let translated = &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
+        let synthesized = &required_artifacts(state, PipelineStage::VoiceClonedTts)?
+            .synthesized_segments;
+        let output_dir = state.config.work_dir.join("aligned");
+        create_directory(&output_dir)?;
+        let script: Vec<_> = translated
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| {
+                let mut line = ScriptLine::new(
+                    segment.start_ms as f64 / 1_000.0,
+                    segment.end_ms as f64 / 1_000.0,
+                    segment.source_text.clone(),
+                );
+                line.id = index + 1;
+                line.translation = segment.translated_text.clone();
+                line.speaker = Some(segment.speaker.to_string());
+                line
+            })
+            .collect();
+        let mut durations = BTreeMap::new();
+        for (index, segment) in translated.iter().enumerate() {
+            let audio = synthesized
+                .iter()
+                .find(|candidate| candidate.source_segment_id == segment.source_segment_id)
+                .ok_or_else(|| {
+                    DubbingError::InvalidState(format!(
+                        "segment {} has no synthesized audio",
+                        segment.source_segment_id
+                    ))
+                })?;
+            durations.insert(index + 1, audio.natural_duration_ms as f64 / 1_000.0);
+        }
+        let total_sec = required_probe(state).ok().map(|probe| probe.duration_ms as f64 / 1_000.0);
+        let plan = plan_timefit(&script, &durations, &state.config.time_fit, total_sec)?;
+        let mut aligned_segments = Vec::with_capacity(translated.len());
+        for (index, translated) in translated.iter().enumerate() {
+            let synthesized = synthesized
+                .iter()
+                .find(|segment| segment.source_segment_id == translated.source_segment_id)
+                .ok_or_else(|| missing_artifact("synthesized segment"))?;
+            let placed = plan.get(index + 1).ok_or_else(|| {
+                DubbingError::InvalidState(format!("line {} has no time-fit placement", index + 1))
+            })?;
+            let output = output_dir.join(format!("{}.wav", translated.source_segment_id));
+            if (placed.stretch_rate - 1.0).abs() < 0.001 {
+                tokio::fs::copy(&synthesized.audio_path, &output)
+                    .await
+                    .map_err(|error| DubbingError::io(
+                        format!("copying {} to {}", synthesized.audio_path.display(), output.display()),
+                        error,
+                    ))?;
+            } else {
+                let command = time_stretch_command(
+                    self.ffmpeg.clone(),
+                    &synthesized.audio_path,
+                    &output,
+                    placed.stretch_rate,
+                )?;
+                run_command(command, cancellation.clone()).await?;
+            }
+            let start_ms = (placed.start_sec * 1_000.0).round().max(0.0) as u64;
+            let end_ms = (placed.end_sec * 1_000.0).round().max(start_ms as f64 + 1.0) as u64;
+            let segment = AlignedSegment {
+                source_segment_id: translated.source_segment_id,
+                speaker: translated.speaker.clone(),
+                target_start_ms: translated.start_ms,
+                target_end_ms: translated.end_ms,
+                start_ms,
+                end_ms,
+                audio_path: output,
+                stretch_rate: placed.stretch_rate as f32,
+                shift_ms: (placed.start_sec * 1_000.0 - translated.start_ms as f64).round() as i64,
+                translated_text: translated.translated_text.clone(),
+            };
+            segment.validate()?;
+            aligned_segments.push(segment);
         }
         aligned_segments.sort_by_key(|segment| (segment.start_ms, segment.end_ms));
         Ok(StageArtifacts {
@@ -522,6 +625,10 @@ impl DubbingPipeline {
         parameters.insert(
             "time_fit".into(),
             serde_json::to_value(state.config.time_fit)?,
+        );
+        parameters.insert(
+            "time_stretch_mode".into(),
+            serde_json::to_value(state.config.time_stretch_mode)?,
         );
         parameters.insert(
             "source_language".into(),

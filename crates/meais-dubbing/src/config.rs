@@ -153,6 +153,19 @@ impl Default for MixConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeStretchMode {
+    PureRust,
+    Worker,
+}
+
+impl Default for TimeStretchMode {
+    fn default() -> Self {
+        Self::PureRust
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TimeFitConfig {
@@ -254,6 +267,8 @@ pub struct DubbingJobConfig {
     #[serde(default)]
     pub time_fit: TimeFitConfig,
     #[serde(default)]
+    pub time_stretch_mode: TimeStretchMode,
+    #[serde(default)]
     pub models: DubbingModelIds,
     pub dubbed_audio_title: String,
 }
@@ -275,6 +290,7 @@ impl DubbingJobConfig {
             subtitle_format: SubtitleFormat::Srt,
             mix: MixConfig::default(),
             time_fit: TimeFitConfig::default(),
+            time_stretch_mode: TimeStretchMode::default(),
             models: DubbingModelIds::default(),
             dubbed_audio_title: "Dubbed dialogue".into(),
         }
@@ -315,7 +331,7 @@ impl DubbingJobConfig {
 mod tests {
     use super::{
         AudioTrackSelector, DubbingJobConfig, DubbingModelIds, LanguageCode, MixConfig,
-        SubtitleFormat, TimeFitConfig,
+        SubtitleFormat, TimeFitConfig, TimeStretchMode,
     };
     use meais_chat_engine::DEFAULT_MODEL_ID;
 
@@ -346,6 +362,7 @@ mod tests {
         assert_eq!(AudioTrackSelector::default(), AudioTrackSelector::First);
         MixConfig::default().validate().expect("valid mix");
         TimeFitConfig::default().validate().expect("valid time fit");
+        assert_eq!(TimeStretchMode::default(), TimeStretchMode::PureRust);
     }
 
     #[test]
