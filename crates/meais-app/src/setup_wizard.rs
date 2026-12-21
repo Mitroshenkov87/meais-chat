@@ -620,10 +620,10 @@ mod tests {
             assert_eq!(
                 recommendation.dubbing_model_ids,
                 vec![
-                    defaults.separation,
                     defaults.asr,
                     defaults.diarization,
                     defaults.tts,
+                    defaults.translation,
                 ]
             );
         }

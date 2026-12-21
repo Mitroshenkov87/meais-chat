@@ -32,7 +32,22 @@ pub struct StemSeparateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StemSeparateResponse {
     pub vocals_path: PathBuf,
-    pub accompaniment_path: PathBuf,
+    pub accompaniment_path: Option<PathBuf>,
+    #[serde(default)]
+    pub passthrough: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslateRequest {
+    pub model_id: String,
+    pub source_language: Option<LanguageCode>,
+    pub target_language: LanguageCode,
+    pub texts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslateResponse {
+    pub translations: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +68,7 @@ pub struct AsrDiarizeResponse {
 pub struct SynthesizeTtsRequest {
     pub model_id: String,
     pub segment: TranslatedSegment,
-    pub reference_clip: ReferenceClip,
+    pub reference_clip: Option<ReferenceClip>,
     pub output_path: PathBuf,
     pub target_language: LanguageCode,
 }
@@ -126,10 +141,46 @@ impl DubbingWorkerBridge {
             .execute("stem_separate", &request.model_id, &request, cancellation)
             .await?;
         validate_path("worker vocals output", &response.vocals_path)?;
-        validate_path("worker accompaniment output", &response.accompaniment_path)?;
-        if response.vocals_path == response.accompaniment_path {
+        if let Some(accompaniment) = &response.accompaniment_path {
+            validate_path("worker accompaniment output", accompaniment)?;
+            if response.vocals_path == *accompaniment {
+                return Err(DubbingError::Worker(
+                    "stem separation returned the same path for both stems".into(),
+                ));
+            }
+        } else if !response.passthrough {
             return Err(DubbingError::Worker(
-                "stem separation returned the same path for both stems".into(),
+                "stem separation omitted accompaniment without reporting passthrough".into(),
+            ));
+        }
+        Ok(response)
+    }
+
+    pub async fn translate(
+        &self,
+        request: TranslateRequest,
+        cancellation: CancellationToken,
+    ) -> Result<TranslateResponse> {
+        validate_model_id(&request.model_id)?;
+        if request.texts.is_empty()
+            || request.texts.iter().any(|text| text.trim().is_empty())
+        {
+            return Err(DubbingError::invalid_input(
+                "translation",
+                "at least one nonempty source text is required",
+            ));
+        }
+        let response: TranslateResponse = self
+            .execute("translate", &request.model_id, &request, cancellation)
+            .await?;
+        if response.translations.len() != request.texts.len()
+            || response
+                .translations
+                .iter()
+                .any(|text| text.trim().is_empty())
+        {
+            return Err(DubbingError::Worker(
+                "translation returned an empty or incomplete result".into(),
             ));
         }
         Ok(response)
@@ -172,14 +223,14 @@ impl DubbingWorkerBridge {
         validate_model_id(&request.model_id)?;
         request.segment.validate()?;
         validate_path("TTS output", &request.output_path)?;
-        validate_path("speaker reference clip", &request.reference_clip.path)?;
-        if request.reference_clip.duration_ms == 0
-            || !request.reference_clip.quality_score.is_finite()
-        {
-            return Err(DubbingError::invalid_input(
-                "voice cloning",
-                "the reference clip must have a positive duration and finite quality score",
-            ));
+        if let Some(reference) = &request.reference_clip {
+            validate_path("speaker reference clip", &reference.path)?;
+            if reference.duration_ms == 0 || !reference.quality_score.is_finite() {
+                return Err(DubbingError::invalid_input(
+                    "voice cloning",
+                    "the reference clip must have a positive duration and finite quality score",
+                ));
+            }
         }
         let response: SynthesizeTtsResponse = self
             .execute("synthesize_tts", &request.model_id, &request, cancellation)
@@ -432,8 +483,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DubbingWorkerBridge, StemSeparateRequest, SynthesizeTtsRequest, TimeStretchAlignRequest,
-        TimeStretchAlignResponse,
+        DubbingWorkerBridge, StemSeparateRequest, StemSeparateResponse, SynthesizeTtsRequest,
+        TimeStretchAlignRequest, TimeStretchAlignResponse, TranslateRequest,
     };
     use crate::{
         audio::{read_wav, write_wav, WavAudio},
@@ -465,6 +516,26 @@ mod tests {
     }
 
     #[test]
+    fn translation_and_passthrough_requests_use_catalog_models_and_optional_stems() {
+        let request = TranslateRequest {
+            model_id: "mirror-opus-mt-en-ru".into(),
+            source_language: Some(LanguageCode::new("en").expect("source")),
+            target_language: LanguageCode::new("ru").expect("target"),
+            texts: vec!["A line".into()],
+        };
+        let value = serde_json::to_value(request).expect("translation JSON");
+        assert_eq!(value["model_id"], "mirror-opus-mt-en-ru");
+        assert_eq!(value["texts"][0], "A line");
+        let passthrough: StemSeparateResponse = serde_json::from_value(serde_json::json!({
+            "vocals_path": "vocals.wav",
+            "accompaniment_path": null,
+            "passthrough": true
+        }))
+        .expect("passthrough response");
+        assert_eq!(passthrough.accompaniment_path, None);
+    }
+
+    #[test]
     fn tts_and_alignment_requests_retain_segment_identity() {
         let id = Uuid::new_v4();
         let speaker = SpeakerId::new("speaker-a").expect("speaker");
@@ -482,12 +553,12 @@ mod tests {
         let tts = SynthesizeTtsRequest {
             model_id: "meais-xtts-v2".into(),
             segment: translated.clone(),
-            reference_clip: ReferenceClip {
+            reference_clip: Some(ReferenceClip {
                 path: "reference.wav".into(),
                 source_segment_id: id,
                 duration_ms: 2_000,
                 quality_score: 0.9,
-            },
+            }),
             output_path: "speech.wav".into(),
             target_language: LanguageCode::new("ru").expect("language"),
         };

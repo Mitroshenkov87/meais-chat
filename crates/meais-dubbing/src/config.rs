@@ -1,6 +1,5 @@
 use std::{fmt, path::PathBuf, str::FromStr};
 
-use meais_chat_engine::DEFAULT_MODEL_ID;
 use serde::{Deserialize, Serialize};
 
 use crate::{DubbingError, Result};
@@ -228,6 +227,9 @@ impl DubbingModelIds {
             ("TTS", &self.tts),
             ("translation", &self.translation),
         ] {
+            if kind == "separation" && value.is_empty() {
+                continue;
+            }
             meais_core::mdl::types::validate_model_id(value).map_err(|_| {
                 DubbingError::invalid_input(
                     "model identifiers",
@@ -242,11 +244,11 @@ impl DubbingModelIds {
 impl Default for DubbingModelIds {
     fn default() -> Self {
         Self {
-            separation: "meais-demucs-hybrid".into(),
-            asr: "meais-whisper-large-v3".into(),
-            diarization: "meais-pyannote-diarization".into(),
-            tts: "meais-xtts-v2".into(),
-            translation: DEFAULT_MODEL_ID.into(),
+            separation: String::new(),
+            asr: "mirror-qwen3-asr-0.6b".into(),
+            diarization: "pyannote-speaker-diarization-community-1".into(),
+            tts: "mirror-qwen3-tts-12hz-1.7b-base".into(),
+            translation: "mirror-opus-mt-en-ru".into(),
         }
     }
 }
@@ -333,7 +335,6 @@ mod tests {
         AudioTrackSelector, DubbingJobConfig, DubbingModelIds, LanguageCode, MixConfig,
         SubtitleFormat, TimeFitConfig, TimeStretchMode,
     };
-    use meais_chat_engine::DEFAULT_MODEL_ID;
 
     #[test]
     fn language_codes_are_normalized_and_validated() {
@@ -357,7 +358,11 @@ mod tests {
     #[test]
     fn defaults_are_suitable_for_spoken_dubbing() {
         let models = DubbingModelIds::default();
-        assert_eq!(models.translation, DEFAULT_MODEL_ID);
+        assert!(models.separation.is_empty());
+        assert_eq!(models.asr, "mirror-qwen3-asr-0.6b");
+        assert_eq!(models.diarization, "pyannote-speaker-diarization-community-1");
+        assert_eq!(models.tts, "mirror-qwen3-tts-12hz-1.7b-base");
+        assert_eq!(models.translation, "mirror-opus-mt-en-ru");
         assert_eq!(SubtitleFormat::default().extension(), "srt");
         assert_eq!(AudioTrackSelector::default(), AudioTrackSelector::First);
         MixConfig::default().validate().expect("valid mix");

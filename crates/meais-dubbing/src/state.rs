@@ -86,6 +86,7 @@ pub struct StageArtifacts {
     pub source_audio: Option<PathBuf>,
     pub vocals: Option<PathBuf>,
     pub accompaniment: Option<PathBuf>,
+    pub audio_passthrough: bool,
     pub transcript: Option<DiarizedTranscript>,
     pub translated_segments: Vec<TranslatedSegment>,
     pub synthesized_segments: Vec<SynthesizedSegment>,

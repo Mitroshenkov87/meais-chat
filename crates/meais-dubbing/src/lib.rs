@@ -68,5 +68,5 @@ pub use vxdub::{
 pub use worker::{
     AsrDiarizeRequest, AsrDiarizeResponse, DubbingWorkerBridge, StemSeparateRequest,
     StemSeparateResponse, SynthesizeTtsRequest, SynthesizeTtsResponse, TimeStretchAlignRequest,
-    TimeStretchAlignResponse,
+    TimeStretchAlignResponse, TranslateRequest, TranslateResponse,
 };

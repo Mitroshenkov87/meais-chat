@@ -9,7 +9,7 @@ use crate::audiobook::tempo::{
 };
 use crate::{BooksError, Result};
 
-pub const DEFAULT_BASE_MODEL: &str = "qwen3-tts-1.7b-base";
+pub const DEFAULT_BASE_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-base";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

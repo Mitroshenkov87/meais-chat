@@ -1,0 +1,356 @@
+import sys
+import tempfile
+import types
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import books_worker
+import dubbing_worker
+from _meais_wire import DomainError
+
+
+class VoiceDesignModel:
+    tts_model_type = "voice_design"
+
+    def __init__(self):
+        self.calls = []
+
+    def generate_voice_clone(self, **_kwargs):
+        raise AssertionError("cloning must not run for a voice-design model")
+
+    def generate_voice_design(self, text, language, instruct):
+        self.calls.append((text, language, instruct))
+        return [[0.1, -0.1]], 24000
+
+
+class BaseCloneModel:
+    tts_model_type = "base"
+
+    def __init__(self):
+        self.prompt_calls = []
+        self.clone_calls = []
+
+    def create_voice_clone_prompt(self, **kwargs):
+        self.prompt_calls.append(kwargs)
+        return kwargs
+
+    def generate_voice_clone(self, **kwargs):
+        self.clone_calls.append(kwargs)
+        return [[0.1, -0.1]], 24000
+
+    def generate_voice_design(self, **_kwargs):
+        raise AssertionError("base models must not use voice design")
+
+
+class BooksTtsTests(unittest.TestCase):
+    def test_voice_design_supplies_language_aware_narration(self):
+        for language, expected in (("en", "English"), ("ru", "Russian")):
+            model = VoiceDesignModel()
+            with self.subTest(language=language):
+                result = books_worker._generate_tts(model, {"language": language}, "Read this")
+                self.assertEqual(result[1], 24000)
+                self.assertEqual(model.calls[0][1], expected)
+                self.assertIn("narrator", model.calls[0][2])
+
+    def test_custom_voice_is_used_only_by_custom_voice_models(self):
+        class Model:
+            tts_model_type = "custom_voice"
+
+            def generate_voice_design(self, **_kwargs):
+                raise AssertionError("voice design must not be called")
+
+            def get_supported_speakers(self):
+                return ["Vivian", "Ryan"]
+
+            def generate_custom_voice(self, text, language, speaker, instruct):
+                return (text, language, speaker, instruct)
+
+        result = books_worker._generate_tts(Model(), {"language": "en"}, "Hello")
+        self.assertEqual(result[2], "Ryan")
+
+    def test_base_model_without_reference_uses_voices_ru_sample_and_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "voices-ru"
+            voice = root / "noa"
+            voice.mkdir(parents=True)
+            (voice / "ref_sample.wav").write_bytes(b"reference audio")
+            (voice / "voice.json").write_text('{"ref_sample_text":"Reference transcript"}', encoding="utf-8")
+            model = BaseCloneModel()
+            with mock.patch.object(books_worker, "resolve_model_dir", side_effect=lambda model_id: root if model_id == "voices-ru" else None), \
+                    mock.patch.object(books_worker, "emit_progress") as progress:
+                result = books_worker._generate_tts(model, {"language": "ru"}, "Текст", request_id="request")
+            prompt = model.prompt_calls[0]
+            self.assertEqual(prompt["ref_audio"], str(voice / "ref_sample.wav"))
+            self.assertEqual(prompt["ref_text"], "Reference transcript")
+            self.assertFalse(prompt["x_vector_only_mode"])
+            self.assertEqual(result[1], 24000)
+            self.assertIn("voices-ru/noa", progress.call_args.args[3])
+
+    def test_base_model_without_reference_text_uses_x_vector_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "voices-ru"
+            voice = root / "noa"
+            voice.mkdir(parents=True)
+            (voice / "ref_sample.wav").write_bytes(b"reference audio")
+            model = BaseCloneModel()
+            with mock.patch.object(books_worker, "resolve_model_dir", return_value=root):
+                books_worker._generate_tts(model, {"language": "en"}, "Text")
+            self.assertTrue(model.prompt_calls[0]["x_vector_only_mode"])
+
+    def test_base_model_without_voices_ru_has_a_clear_error(self):
+        model = BaseCloneModel()
+        with mock.patch.object(books_worker, "resolve_model_dir", return_value=None):
+            with self.assertRaisesRegex(DomainError, "install voices-ru or supply a reference audio"):
+                books_worker._generate_tts(model, {"language": "en"}, "Hello")
+        self.assertFalse(model.clone_calls)
+
+    def test_missing_books_tts_model_does_not_write_silence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "speech.wav"
+            with mock.patch.object(books_worker, "_load_tts", return_value=None):
+                with self.assertRaisesRegex(DomainError, "no output was written"):
+                    books_worker.synthesize(
+                        "00000000-0000-0000-0000-000000000001",
+                        {"text": "Hello", "output_path": str(output)},
+                    )
+            self.assertFalse(output.exists())
+
+    def test_reference_audio_still_uses_voice_cloning(self):
+        class Model:
+            def __init__(self):
+                self.clone_calls = []
+
+            def create_voice_clone_prompt(self, **kwargs):
+                return {"prompt": kwargs}
+
+            def generate_voice_clone(self, **kwargs):
+                self.clone_calls.append(kwargs)
+                return [[0.2]], 24000
+
+        model = Model()
+        books_worker._generate_tts(
+            model,
+            {"language": "en", "reference_audio": ["reference.wav"], "reference_text": "Reference"},
+            "Hello",
+        )
+        self.assertEqual(model.clone_calls[0]["voice_clone_prompt"]["prompt"]["ref_audio"], "reference.wav")
+
+    def test_no_generation_api_has_a_clear_error(self):
+        with self.assertRaisesRegex(DomainError, "no usable speech generation path"):
+            books_worker._generate_tts(object(), {"language": "en"}, "Hello")
+
+
+class DubbingWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        mock.patch.object(dubbing_worker, "emit_progress").start()
+
+    def tearDown(self):
+        mock.patch.stopall()
+        self.temporary.cleanup()
+
+    def tts_data(self):
+        return {
+            "segment": {
+                "source_segment_id": "00000000-0000-0000-0000-000000000001",
+                "speaker": "speaker-0",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "translated_text": "Hello",
+            },
+            "output_path": str(self.root / "speech.wav"),
+            "target_language": "en",
+        }
+
+    def test_missing_tts_runtime_fails_without_a_baseline_file(self):
+        with mock.patch.object(dubbing_worker, "_qwen_clone", return_value=None):
+            with self.assertRaisesRegex(DomainError, "no output was written"):
+                dubbing_worker.synthesize_tts("request", self.tts_data())
+        self.assertFalse((self.root / "speech.wav").exists())
+
+    def test_dubbing_without_reference_uses_voices_ru(self):
+        model = BaseCloneModel()
+        voices = self.root / "voices-ru"
+        voice = voices / "noa"
+        voice.mkdir(parents=True)
+        (voice / "ref_sample.wav").write_bytes(b"reference audio")
+        qwen = types.SimpleNamespace(Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *_args, **_kwargs: model))
+        torch = types.SimpleNamespace(bfloat16="bf16", float32="fp32")
+        with mock.patch.dict(sys.modules, {"qwen_tts": qwen, "torch": torch}), \
+                mock.patch.object(dubbing_worker, "force_cpu", return_value=False), \
+                mock.patch.object(dubbing_worker, "has_torch", return_value=True), \
+                mock.patch.object(dubbing_worker, "has_cuda", return_value=False), \
+                mock.patch.object(dubbing_worker, "has_package", return_value=True), \
+                mock.patch.object(dubbing_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                mock.patch.object(dubbing_worker, "resolve_model_dir", return_value=self.root), \
+                mock.patch.object(books_worker, "emit_progress"), \
+                mock.patch.object(books_worker, "resolve_model_dir", side_effect=lambda model_id: voices if model_id == "voices-ru" else None):
+            samples, rate, _mode = dubbing_worker._qwen_clone("request", self.tts_data(), "model")
+        self.assertEqual(samples, [0.1, -0.1])
+        self.assertEqual(rate, 24000)
+        self.assertEqual(model.prompt_calls[0]["ref_audio"], str(voice / "ref_sample.wav"))
+        self.assertTrue(model.prompt_calls[0]["x_vector_only_mode"])
+
+    def test_missing_asr_fails_instead_of_returning_speech_placeholder(self):
+        with mock.patch.object(dubbing_worker, "_real_asr", return_value=None):
+            with self.assertRaisesRegex(DomainError, "mirror-qwen3-asr-0.6b"):
+                dubbing_worker.asr_diarize("request", {"vocals_path": str(self.root / "input.wav")})
+
+    def test_missing_vad_does_not_return_baseline_success(self):
+        with mock.patch.object(dubbing_worker, "_silero_vad", return_value=None):
+            with self.assertRaisesRegex(DomainError, "no speech detection result"):
+                dubbing_worker.vad("request", {"audio_path": "input.wav"})
+
+    def test_qwen_asr_returns_real_text_and_offloads_model(self):
+        class Inner:
+            def __init__(self):
+                self.devices = []
+
+            def to(self, device):
+                self.devices.append(device)
+
+        class Model:
+            def __init__(self):
+                self.model = Inner()
+
+            def transcribe(self, audio, language):
+                self.audio = audio
+                self.language = language
+                return [types.SimpleNamespace(text="A real transcript. Another sentence.", language="English")]
+
+        model = Model()
+        loader = types.SimpleNamespace(from_pretrained=mock.Mock(return_value=model))
+        qwen = types.SimpleNamespace(Qwen3ASRModel=loader)
+        torch = types.SimpleNamespace(bfloat16="bf16", float32="fp32", cuda=types.SimpleNamespace(empty_cache=lambda: None))
+
+        def assign_speakers(_path, segments, _turns):
+            for segment in segments:
+                segment["speaker"] = "speaker-0"
+
+        with mock.patch.dict(sys.modules, {"qwen_asr": qwen, "torch": torch}), \
+                mock.patch.object(dubbing_worker, "force_cpu", return_value=False), \
+                mock.patch.object(dubbing_worker, "has_torch", return_value=True), \
+                mock.patch.object(dubbing_worker, "has_cuda", return_value=True), \
+                mock.patch.object(dubbing_worker, "has_package", return_value=True), \
+                mock.patch.object(dubbing_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                mock.patch.object(dubbing_worker, "resolve_model_dir", return_value=self.root), \
+                mock.patch.object(dubbing_worker, "_duration_ms", return_value=1200), \
+                mock.patch.object(dubbing_worker, "_speaker_turns", return_value=[]), \
+                mock.patch.object(dubbing_worker, "_assign_speakers", side_effect=assign_speakers):
+            raw, _words, info, _device, model_id, _used_diarization = dubbing_worker._real_asr(
+                "request", {"vocals_path": "input.wav", "source_language": "en"}, {}
+            )
+        self.assertEqual([segment["text"] for segment in raw], ["A real transcript.", "Another sentence."])
+        self.assertEqual(raw[0]["start"], 0.0)
+        self.assertAlmostEqual(raw[0]["end"], 1.2 * len("A real transcript.") / len("A real transcript.Another sentence."))
+        self.assertEqual(raw[1]["end"], 1.2)
+        self.assertTrue(all(segment["words"] == [] for segment in raw))
+        self.assertEqual(info.language, "en")
+        self.assertEqual(model_id, "mirror-qwen3-asr-0.6b")
+        self.assertEqual(qwen.Qwen3ASRModel.from_pretrained.call_args.kwargs["dtype"], "bf16")
+        self.assertEqual(model.model.devices, ["cpu"])
+
+    def test_missing_separation_passes_through_real_audio_without_accompaniment(self):
+        source = self.root / "source.wav"
+        with wave.open(str(source), "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(16000)
+            audio.writeframes(b"\x01\x00\xff\xff" * 1600)
+        vocals = self.root / "vocals.wav"
+        accompaniment = self.root / "accompaniment.wav"
+        output, artifacts = dubbing_worker.stem_separate("request", {
+            "input_audio": str(source),
+            "vocals_output": str(vocals),
+            "accompaniment_output": str(accompaniment),
+        })
+        self.assertTrue(output["passthrough"])
+        self.assertIsNone(output["accompaniment_path"])
+        self.assertEqual(artifacts, [str(vocals)])
+        self.assertFalse(accompaniment.exists())
+        with wave.open(str(vocals), "rb") as audio:
+            self.assertEqual(audio.getnframes(), 8820)
+            self.assertNotEqual(set(audio.readframes(audio.getnframes())), {0})
+
+    def test_opus_translation_uses_bf16_and_returns_model_to_cpu(self):
+        class Input:
+            def __init__(self, device="cpu"):
+                self.device = device
+
+            def to(self, device):
+                return Input(device)
+
+        class Tokenizer:
+            @classmethod
+            def from_pretrained(cls, _root, **_kwargs):
+                return cls()
+
+            def __call__(self, _texts, **_kwargs):
+                return {"input_ids": Input()}
+
+            def batch_decode(self, _generated, skip_special_tokens):
+                self.skip_special_tokens = skip_special_tokens
+                return ["Перевод"]
+
+        class Model:
+            load_kwargs = None
+
+            def __init__(self):
+                self.devices = []
+
+            @classmethod
+            def from_pretrained(cls, _root, **kwargs):
+                cls.load_kwargs = kwargs
+                cls.last = cls()
+                return cls.last
+
+            def eval(self):
+                return self
+
+            def to(self, device):
+                self.devices.append(device)
+                return self
+
+            def generate(self, **_kwargs):
+                return object()
+
+        class InferenceMode:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        torch = types.SimpleNamespace(bfloat16="bf16", float32="fp32", inference_mode=InferenceMode, cuda=types.SimpleNamespace(empty_cache=lambda: None))
+        transformers = types.SimpleNamespace(AutoTokenizer=Tokenizer, AutoModelForSeq2SeqLM=Model)
+        with mock.patch.dict(sys.modules, {"torch": torch, "transformers": transformers}), \
+                mock.patch.object(dubbing_worker, "has_torch", return_value=True), \
+                mock.patch.object(dubbing_worker, "has_cuda", return_value=True), \
+                mock.patch.object(dubbing_worker, "has_package", return_value=True), \
+                mock.patch.object(dubbing_worker, "resolve_model_files", return_value=[Path("pytorch_model.bin")]), \
+                mock.patch.object(dubbing_worker, "resolve_model_dir", return_value=self.root):
+            output, _artifacts = dubbing_worker.translate("request", {
+                "model_id": "mirror-opus-mt-en-ru",
+                "source_language": "en",
+                "target_language": "ru",
+                "texts": ["Translation"],
+            })
+        self.assertEqual(output["translations"], ["Перевод"])
+        self.assertEqual(Model.load_kwargs["dtype"], "bf16")
+        self.assertEqual(Model.last.devices, ["cuda", "cpu"])
+        self.assertEqual(output["model_id"], "mirror-opus-mt-en-ru")
+
+    def test_opus_language_pair_selection_covers_bundled_models(self):
+        self.assertEqual(dubbing_worker._opus_model_id("mirror-opus-mt-en-ru", "ru-RU", "en"), "mirror-opus-mt-ru-en")
+        self.assertEqual(dubbing_worker._opus_model_id("mirror-opus-mt-en-ru", "en", "de"), "mirror-opus-mt-en-de")
+        with self.assertRaisesRegex(DomainError, "fr-ru"):
+            dubbing_worker._opus_model_id("mirror-opus-mt-en-ru", "fr", "ru")
+
+
+if __name__ == "__main__":
+    unittest.main()

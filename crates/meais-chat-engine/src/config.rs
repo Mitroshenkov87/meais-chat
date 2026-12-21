@@ -2,7 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_MODEL_ID: &str = "meais-gemma-4-12b-abliterated-q4_k_m";
+pub const DEFAULT_MODEL_ID: &str = "t-lite-it-2.1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

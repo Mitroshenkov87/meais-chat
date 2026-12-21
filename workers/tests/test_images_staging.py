@@ -13,8 +13,9 @@ GIB = stage.GIB
 
 
 class FakeTensor:
-    def __init__(self, shape=(1,), dtype="bfloat16", device="cpu", pinned=False, transfers=None, pin_error=None, pin_calls=None):
+    def __init__(self, shape=(1,), dtype="bfloat16", device="cpu", pinned=False, transfers=None, pin_error=None, pin_calls=None, value=None):
         self.shape = shape
+        self.value = value
         self.dtype = dtype
         self.device = device
         self.pinned = pinned
@@ -75,6 +76,24 @@ class FakeTensor:
 
     def __mul__(self, _other):
         return self
+
+    def __rmul__(self, _other):
+        return self
+
+    def __add__(self, _other):
+        return self
+
+    def __sub__(self, _other):
+        return self
+
+    def __rsub__(self, _other):
+        return self
+
+    def reshape(self, *_shape):
+        return self
+
+    def item(self):
+        return 1
 
     def __truediv__(self, _other):
         return self
@@ -261,7 +280,8 @@ class FakePipeline:
         for _step in range(2):
             callback = kwargs.get("callback_on_step_end")
             if callback:
-                callback()
+                callback_outputs = callback()
+                callback_outputs.pop("latents", None)
             self.transformer()
             self.events.append(("denoise", self.devices()))
         self.vae.decode(encoded[0])
@@ -274,6 +294,14 @@ class FakeScheduler:
 
     def add_noise(self, latent, _noise, _timestep):
         return latent
+
+
+class FakeFlowScheduler:
+    def __init__(self):
+        self.config = types.SimpleNamespace(num_train_timesteps=1000, shift=3.0)
+
+    def scale_noise(self, *_args, **_kwargs):
+        raise AssertionError("training must not call scale_noise")
 
 
 class FakeCuda:
@@ -323,6 +351,10 @@ class FakeTorch:
         return FakeTensor(device=device, dtype="int64")
 
     @staticmethod
+    def full(shape, value, device=None, dtype=None):
+        return FakeTensor(shape=shape, dtype=dtype, device=device, value=value)
+
+    @staticmethod
     def stack(tensors, dim=0):
         tensors = list(tensors)
         shape = list(tensors[0].shape)
@@ -370,7 +402,7 @@ class GenerationStagingTests(unittest.TestCase):
         pipe = FakePipeline()
         torch = FakeTorch()
         with stage.ModelStaging(pipe, torch) as parking:
-            pipe(prompt="hello", callback_on_step_end=lambda: None)
+            pipe(prompt="hello", callback_on_step_end=lambda: {})
             info = parking.staging_info()
 
         encoded = next(devices for name, devices in pipe.events if name == "encode_prompt")
@@ -515,6 +547,29 @@ class GenerationStagingTests(unittest.TestCase):
         self.assertIn("pinning disabled", result["staging"]["reason"])
         self.assertTrue(any(call[2] == "staging" for call in progress))
 
+    def test_step_callback_preserves_cancellation(self):
+        pipe = FakePipeline()
+        torch = FakeTorch()
+
+        class Loader:
+            @classmethod
+            def from_pretrained(cls, _root, **_kwargs):
+                return pipe
+
+        diffusers = types.SimpleNamespace(ZImagePipeline=Loader, AutoPipelineForText2Image=None)
+        with mock.patch.dict(sys.modules, {"torch": torch, "diffusers": diffusers}), \
+                mock.patch.object(images_worker, "force_cpu", return_value=False), \
+                mock.patch.object(images_worker, "has_torch", return_value=True), \
+                mock.patch.object(images_worker, "has_cuda", return_value=True), \
+                mock.patch.object(images_worker, "has_package", return_value=True), \
+                mock.patch.object(images_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                mock.patch.object(images_worker, "resolve_model_dir", return_value=Path("model")), \
+                mock.patch.object(images_worker, "emit_progress"), \
+                mock.patch.object(images_worker, "check_cancelled", side_effect=images_worker.Cancelled("cancelled")):
+            with self.assertRaises(images_worker.Cancelled):
+                images_worker._canvas_model_generate("request", {}, {}, "model")
+        self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+
 
 class TrainingStagingTests(unittest.TestCase):
     def _run_training(self, pipe, torch):
@@ -645,6 +700,21 @@ class TrainingStagingTests(unittest.TestCase):
         self.assertTrue(pipe.sample_pins)
         self.assertTrue(pipe.embedding_pins)
         self.assertIn(("cpu", "cuda", "bfloat16", "bfloat16", True), pipe.embedding_transfers)
+
+    def test_z_image_training_uses_flow_scheduler_without_add_noise(self):
+        pipe = FakePipeline(list_embeddings=True)
+        pipe.scheduler = FakeFlowScheduler()
+        loss, _info, _load_dtypes, saved, loss_inputs = self._run_training(pipe, FakeTorch())
+        self.assertEqual(loss, 0.25)
+        self.assertTrue(saved)
+        self.assertEqual(len(pipe.transformer.model_calls), 2)
+        self.assertEqual(len(loss_inputs), 2)
+        for _latents, timestep, _embeds, _return_dict in pipe.transformer.model_calls:
+            self.assertEqual(timestep.shape, (1,))
+            self.assertEqual(timestep.device, "cuda")
+            self.assertTrue(0.0 < timestep.value < 1.0)
+            self.assertNotEqual(timestep.value, round(timestep.value))
+        self.assertTrue(all(target.device == "cuda" for _prediction, target in loss_inputs))
 
 
 class TierTests(unittest.TestCase):

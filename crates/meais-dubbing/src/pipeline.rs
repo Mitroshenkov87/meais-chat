@@ -180,13 +180,17 @@ impl DubbingPipeline {
 
             match self.run_stage(stage, &state, cancellation.clone()).await {
                 Ok(artifacts) => {
+                    let audio_passthrough = stage == PipelineStage::StemSeparation
+                        && artifacts.audio_passthrough;
                     state.complete_stage(stage, artifacts)?;
                     state.save(&checkpoint)?;
                     let mut event = state.progress_event();
                     if stage != PipelineStage::MuxMkv {
                         event.stage = stage;
                         event.status = StageStatus::Completed;
-                        event.message = None;
+                        event.message = audio_passthrough.then(|| {
+                            "Original audio passthrough; no source-separation model is selected".into()
+                        });
                     }
                     emit(progress.as_ref(), event);
                 }
@@ -296,7 +300,8 @@ impl DubbingPipeline {
             .await?;
         Ok(StageArtifacts {
             vocals: Some(response.vocals_path),
-            accompaniment: Some(response.accompaniment_path),
+            accompaniment: response.accompaniment_path,
+            audio_passthrough: response.passthrough,
             ..StageArtifacts::default()
         })
     }
@@ -337,7 +342,12 @@ impl DubbingPipeline {
         let transcript = required_transcript(state)?;
         let translated_segments = self
             .translator
-            .translate(transcript, &state.config.target_language, cancellation)
+            .translate_with_model(
+                transcript,
+                &state.config.target_language,
+                &state.config.models.translation,
+                cancellation,
+            )
             .await?;
         for segment in &translated_segments {
             segment.validate()?;
@@ -362,7 +372,7 @@ impl DubbingPipeline {
         create_directory(&output_dir)?;
         let mut synthesized_segments = Vec::with_capacity(translated.len());
         for segment in translated {
-            let reference_clip = select_reference_clip(transcript, &segment.speaker)?;
+            let reference_clip = select_reference_clip(transcript, &segment.speaker);
             let response = self
                 .worker
                 .synthesize_tts(
@@ -536,8 +546,7 @@ impl DubbingPipeline {
     ) -> Result<StageArtifacts> {
         let accompaniment = required_artifacts(state, PipelineStage::StemSeparation)?
             .accompaniment
-            .clone()
-            .ok_or_else(|| missing_artifact("accompaniment stem"))?;
+            .clone();
         let aligned = &required_artifacts(state, PipelineStage::TimeStretchAlign)?.aligned_segments;
         let probe = required_probe(state)?;
         let dubbed_dialogue = state.config.work_dir.join("dubbed-dialogue.wav");
@@ -549,14 +558,26 @@ impl DubbingPipeline {
         )?;
         run_command(timeline, cancellation.clone()).await?;
         let mixed_audio = state.config.work_dir.join("mixed-dub.wav");
-        let mix = stem_mix_command(
-            self.ffmpeg.clone(),
-            &dubbed_dialogue,
-            accompaniment,
-            &mixed_audio,
-            state.config.mix,
-        )?;
-        run_command(mix, cancellation).await?;
+        if let Some(accompaniment) = accompaniment {
+            let mix = stem_mix_command(
+                self.ffmpeg.clone(),
+                &dubbed_dialogue,
+                accompaniment,
+                &mixed_audio,
+                state.config.mix,
+            )?;
+            run_command(mix, cancellation).await?;
+        } else {
+            if cancellation.is_cancelled() {
+                return Err(DubbingError::Cancelled);
+            }
+            tokio::fs::copy(&dubbed_dialogue, &mixed_audio)
+                .await
+                .map_err(|error| DubbingError::io(
+                    format!("copying {} to {}", dubbed_dialogue.display(), mixed_audio.display()),
+                    error,
+                ))?;
+        }
         Ok(StageArtifacts {
             dubbed_dialogue: Some(dubbed_dialogue),
             mixed_audio: Some(mixed_audio),
@@ -714,7 +735,7 @@ fn create_directory(path: &Path) -> Result<()> {
 fn select_reference_clip(
     transcript: &DiarizedTranscript,
     speaker: &SpeakerId,
-) -> Result<ReferenceClip> {
+) -> Option<ReferenceClip> {
     if let Some(clip) = transcript
         .speakers
         .iter()
@@ -727,17 +748,13 @@ fn select_reference_clip(
                 .max_by(|left, right| left.quality_score.total_cmp(&right.quality_score))
         })
     {
-        return Ok(clip.clone());
+        return Some(clip.clone());
     }
     ReferenceClipSelector::default()
-        .select(speaker, &transcript.segments)?
+        .select(speaker, &transcript.segments)
+        .ok()?
         .into_iter()
         .next()
-        .ok_or_else(|| {
-            DubbingError::InvalidState(format!(
-                "speaker {speaker} has no usable voice reference clip"
-            ))
-        })
 }
 
 fn dialogue_timeline_command(

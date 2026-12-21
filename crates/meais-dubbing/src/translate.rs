@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::{
     config::LanguageCode,
     segments::{DiarizedTranscript, TranscriptSegment, TranslatedSegment},
+    worker::{DubbingWorkerBridge, TranslateRequest},
     DubbingError, Result,
 };
 
@@ -58,6 +59,7 @@ impl Default for TranslationOptions {
 #[derive(Clone)]
 pub struct DubbingTranslator {
     client: LocalChatClient,
+    worker: Option<DubbingWorkerBridge>,
     options: TranslationOptions,
 }
 
@@ -65,12 +67,31 @@ impl DubbingTranslator {
     pub fn new(client: LocalChatClient) -> Self {
         Self {
             client,
+            worker: None,
             options: TranslationOptions::default(),
         }
     }
 
     pub fn local(base_url: impl Into<String>) -> Self {
         Self::new(LocalChatClient::new(base_url, DEFAULT_MODEL_ID))
+    }
+
+    pub fn worker(worker: DubbingWorkerBridge) -> Self {
+        let mut translator = Self::local("http://127.0.0.1:1");
+        translator.worker = Some(worker);
+        translator
+    }
+
+    pub fn local_or_worker(
+        base_url: impl Into<String>,
+        worker: DubbingWorkerBridge,
+        sidecar_ready: bool,
+    ) -> Self {
+        if sidecar_ready {
+            Self::local(base_url)
+        } else {
+            Self::worker(worker)
+        }
     }
 
     pub fn with_options(mut self, options: TranslationOptions) -> Result<Self> {
@@ -101,6 +122,17 @@ impl DubbingTranslator {
         target_language: &LanguageCode,
         cancellation: CancellationToken,
     ) -> Result<Vec<TranslatedSegment>> {
+        self.translate_with_model(transcript, target_language, DEFAULT_MODEL_ID, cancellation)
+            .await
+    }
+
+    pub async fn translate_with_model(
+        &self,
+        transcript: &DiarizedTranscript,
+        target_language: &LanguageCode,
+        model_id: &str,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<TranslatedSegment>> {
         transcript.validate()?;
         self.options.validate()?;
         check_cancelled(&cancellation)?;
@@ -109,36 +141,54 @@ impl DubbingTranslator {
 
         for batch in batches {
             check_cancelled(&cancellation)?;
-            let system = self.system_prompt(target_language);
-            let user = self.batch_prompt(transcript, &batch);
-            let messages = vec![
-                ChatRequestMessage::new(ChatRole::System, system),
-                ChatRequestMessage::new(ChatRole::User, user),
-            ];
-            let mut sampling = SamplingParams::for_preset(SamplingPreset::Translation);
-            sampling.max_tokens = self.options.max_output_tokens;
-            sampling.seed = Some(0);
-            let mut receiver = self
-                .client
-                .stream_chat_with_cancellation(messages, sampling, cancellation.clone())
-                .await
-                .map_err(map_chat_error)?;
-            let mut response = String::new();
-            loop {
-                let next = tokio::select! {
-                    _ = cancellation.cancelled() => return Err(DubbingError::Cancelled),
-                    next = receiver.recv() => next,
-                };
-                let Some(next) = next else {
-                    break;
-                };
-                response.push_str(&next.map_err(map_chat_error)?.delta);
-            }
             let expectations: Vec<_> = batch
                 .iter()
                 .map(|index| Expectation::from_segment(*index, &transcript.segments[*index]))
                 .collect();
-            let (texts, used_fallback) = parse_translation_response(&response, &expectations)?;
+            let (texts, used_fallback) = if let Some(worker) = &self.worker {
+                let response = worker
+                    .translate(
+                        TranslateRequest {
+                            model_id: model_id.into(),
+                            source_language: transcript.source_language.clone(),
+                            target_language: target_language.clone(),
+                            texts: batch
+                                .iter()
+                                .map(|index| transcript.segments[*index].text.clone())
+                                .collect(),
+                        },
+                        cancellation.clone(),
+                    )
+                    .await?;
+                (response.translations, false)
+            } else {
+                let system = self.system_prompt(target_language);
+                let user = self.batch_prompt(transcript, &batch);
+                let messages = vec![
+                    ChatRequestMessage::new(ChatRole::System, system),
+                    ChatRequestMessage::new(ChatRole::User, user),
+                ];
+                let mut sampling = SamplingParams::for_preset(SamplingPreset::Translation);
+                sampling.max_tokens = self.options.max_output_tokens;
+                sampling.seed = Some(0);
+                let mut receiver = self
+                    .client
+                    .stream_chat_with_cancellation(messages, sampling, cancellation.clone())
+                    .await
+                    .map_err(map_chat_error)?;
+                let mut response = String::new();
+                loop {
+                    let next = tokio::select! {
+                        _ = cancellation.cancelled() => return Err(DubbingError::Cancelled),
+                        next = receiver.recv() => next,
+                    };
+                    let Some(next) = next else {
+                        break;
+                    };
+                    response.push_str(&next.map_err(map_chat_error)?.delta);
+                }
+                parse_translation_response(&response, &expectations)?
+            };
             for (expectation, text) in expectations.iter().zip(texts) {
                 let source = &transcript.segments[expectation.segment_index];
                 let (character_budget, syllable_budget) =
@@ -502,6 +552,21 @@ mod tests {
         assert!(parse_translation_response(response, &expectations()[..1]).is_ok());
         let duplicate = "1. One\n1. Again\n2. Two";
         assert!(parse_translation_response(duplicate, &expectations()).is_err());
+    }
+
+    #[test]
+    fn stopped_sidecar_selects_worker_translation() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let worker = crate::worker::DubbingWorkerBridge::new(
+            meais_core::worker::WorkerSpec::new("worker-that-must-not-start"),
+            meais_core::gpu_lock::GpuLock::new(directory.path().join("gpu.lock")),
+        );
+        assert!(DubbingTranslator::local_or_worker("http://127.0.0.1:1", worker.clone(), false)
+            .worker
+            .is_some());
+        assert!(DubbingTranslator::local_or_worker("http://127.0.0.1:1", worker, true)
+            .worker
+            .is_none());
     }
 
     #[test]

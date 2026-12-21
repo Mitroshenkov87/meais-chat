@@ -75,12 +75,24 @@ pub struct BookMetadata {
     pub cover_path: Option<PathBuf>,
 }
 
+pub fn detect_text_language(text: &str) -> &'static str {
+    let cyrillic = text
+        .chars()
+        .filter(|character| matches!(*character, '\u{0400}'..='\u{052f}'))
+        .count();
+    let latin = text
+        .chars()
+        .filter(|character| character.is_ascii_alphabetic())
+        .count();
+    if cyrillic > latin { "ru" } else { "en" }
+}
+
 impl Default for BookMetadata {
     fn default() -> Self {
         Self {
             title: "Untitled book".into(),
             authors: Vec::new(),
-            language: "ru".into(),
+            language: String::new(),
             description: None,
             publisher: None,
             identifier: None,

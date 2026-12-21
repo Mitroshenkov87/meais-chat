@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::audiobook::audio::{inspect_audio, read_wav, read_wav_bytes, trim_silence_detailed, write_wav, AudioBuffer, TrimConfig};
 use crate::audiobook::chunking::{chunk_paragraphs_with_limits, ChunkLimits, PauseSettings};
-use crate::audiobook::model::Chapter;
+use crate::audiobook::model::{detect_text_language, Chapter};
 use crate::audiobook::tts_worker::{Qwen3TtsAdapter, TtsSynthesisRequest};
 use crate::{BooksError, Result};
 
@@ -30,12 +30,18 @@ impl NarrationSettings {
         Self {
             voice_id,
             model_id: model_id.into(),
-            language: "ru".into(),
+            language: String::new(),
             speed: 1.0,
             sample_rate: 24_000,
             limits: ChunkLimits::default(),
             pauses: PauseSettings::default(),
         }
+    }
+
+    pub fn for_text(voice_id: Uuid, model_id: impl Into<String>, text: &str) -> Self {
+        let mut settings = Self::new(voice_id, model_id);
+        settings.language = detect_text_language(text).into();
+        settings
     }
 
     fn validate(&self) -> Result<()> {
@@ -232,13 +238,17 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
     synthesizer: &S,
     cancellation: CancellationToken,
 ) -> Result<NarrationRunResult> {
-    settings.validate()?;
     let text = chapter
         .paragraphs
         .iter()
         .map(|paragraph| paragraph.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let mut settings = settings.clone();
+    if settings.language.trim().is_empty() {
+        settings.language = detect_text_language(&text).into();
+    }
+    settings.validate()?;
     let chunks = chunk_paragraphs_with_limits(&text, settings.limits);
     if chunks.is_empty() {
         return Err(BooksError::invalid_input("chapter narration", "chapter has no text"));
@@ -249,7 +259,7 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
         if cancellation.is_cancelled() {
             return Err(BooksError::Cancelled);
         }
-        let key = NarrationCache::key(&chunk.text, settings);
+        let key = NarrationCache::key(&chunk.text, &settings);
         if cache.valid_entry(&key).is_some() {
             cached += 1;
             paths.push(cache.wav_path(&key));
@@ -276,7 +286,7 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
         };
         request.validate()?;
         synthesizer.synthesize(request, cancellation.clone()).await?;
-        cache.store(&chunk.text, settings, &path)?;
+        cache.store(&chunk.text, &settings, &path)?;
         paths.push(path);
     }
     let pauses = chunks
@@ -379,6 +389,16 @@ mod tests {
         assert_eq!(fake.calls.load(Ordering::SeqCst), calls);
         assert!(read_wav(&output).unwrap().frame_count() > 0);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn narration_language_is_detected_and_explicit_values_win() {
+        let voice = Uuid::new_v4();
+        assert_eq!(NarrationSettings::for_text(voice, "model", "An English chapter").language, "en");
+        assert_eq!(NarrationSettings::for_text(voice, "model", "Русская глава").language, "ru");
+        let mut explicit = NarrationSettings::for_text(voice, "model", "English text");
+        explicit.language = "ru".into();
+        assert_eq!(explicit.language, "ru");
     }
 
     #[test]

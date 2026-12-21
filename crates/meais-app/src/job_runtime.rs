@@ -534,10 +534,14 @@ impl JobRuntime {
             python_worker_spec("dubbing_worker.py"),
             GpuLock::from_paths(&state.paths),
         );
-        let translator = DubbingTranslator::local(format!(
-            "http://{}:{}",
-            state.chat.sidecar_config.host, state.chat.sidecar_config.port
-        ));
+        let translator = DubbingTranslator::local_or_worker(
+            format!(
+                "http://{}:{}",
+                state.chat.sidecar_config.host, state.chat.sidecar_config.port
+            ),
+            worker.clone(),
+            state.chat.sidecar_status == meais_chat_engine::SidecarStatus::Ready,
+        );
         let pipeline = match translator.with_options(state.dubbing.translation_options) {
             Ok(translator) => DubbingPipeline::new(translator, worker),
             Err(error) => {

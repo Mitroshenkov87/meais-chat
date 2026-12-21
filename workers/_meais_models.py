@@ -31,6 +31,21 @@ def valid_model_id(model_id):
     return isinstance(model_id, str) and _MODEL_ID.fullmatch(model_id) is not None
 
 
+_MODEL_ALIASES = {
+    "meais-gemma-4-12b-abliterated-q4_k_m": "t-lite-it-2.1",
+    "meais-whisper-large-v3": "mirror-qwen3-asr-0.6b",
+    "faster-whisper-large-v3": "mirror-qwen3-asr-0.6b",
+    "meais-pyannote-diarization": "pyannote-speaker-diarization-community-1",
+    "pyannote-community-1": "pyannote-speaker-diarization-community-1",
+    "meais-xtts-v2": "mirror-qwen3-tts-12hz-1.7b-base",
+    "qwen3-tts-1.7b-base": "mirror-qwen3-tts-12hz-1.7b-base",
+}
+
+
+def canonical_model_id(model_id):
+    return _MODEL_ALIASES.get(model_id, model_id)
+
+
 def request_model_id(data, parameters, *names, default=None):
     for container, keys in ((data, names), (parameters, ("_model_id", *names))):
         if not isinstance(container, dict):
@@ -38,8 +53,8 @@ def request_model_id(data, parameters, *names, default=None):
         for name in keys:
             value = container.get(name)
             if isinstance(value, str) and value:
-                return value
-    return default
+                return canonical_model_id(value)
+    return canonical_model_id(default)
 
 
 def _descriptor(root):

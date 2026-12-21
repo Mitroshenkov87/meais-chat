@@ -9,7 +9,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
-use crate::audiobook::model::{BookMetadata, BookProject, Chapter, Paragraph};
+use crate::audiobook::model::{detect_text_language, BookMetadata, BookProject, Chapter, Paragraph};
 use crate::{BooksError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,16 @@ impl BookIngestor {
             BookFormat::Docx => parse_docx(bytes)?,
         };
         apply_metadata_overrides(&mut raw.metadata, &self.options.metadata);
+        if raw.metadata.language.trim().is_empty() {
+            let text = raw
+                .chapters
+                .iter()
+                .flat_map(|chapter| chapter.paragraphs.iter())
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            raw.metadata.language = detect_text_language(&text).into();
+        }
         if raw.chapters.is_empty() {
             return Err(BooksError::parse(
                 "book",
@@ -810,4 +820,38 @@ fn resolve_zip_path(base: &Path, href: &str) -> Result<String> {
         }
     }
     Ok(normalized.to_string_lossy().replace('\\', "/"))
+}
+
+
+#[cfg(test)]
+mod language_tests {
+    use super::{BookFormat, BookIngestor, BookMetadata, IngestOptions};
+
+    #[test]
+    fn undeclared_book_language_is_detected_from_text() {
+        let ingestor = BookIngestor::default();
+        let english = ingestor
+            .ingest_bytes(b"Chapter 1\n\nThis is an English audiobook.", BookFormat::Txt)
+            .expect("English book");
+        let russian = ingestor
+            .ingest_bytes("Глава 1\n\nЭто русская аудиокнига.".as_bytes(), BookFormat::Txt)
+            .expect("Russian book");
+        assert_eq!(english.metadata.language, "en");
+        assert_eq!(russian.metadata.language, "ru");
+    }
+
+    #[test]
+    fn explicit_user_language_wins_over_detected_script() {
+        let ingestor = BookIngestor::new(IngestOptions {
+            metadata: BookMetadata {
+                language: "en".into(),
+                ..BookMetadata::default()
+            },
+            format: None,
+        });
+        let book = ingestor
+            .ingest_bytes("Глава 1\n\nРусский текст с явно английской настройкой.".as_bytes(), BookFormat::Txt)
+            .expect("book");
+        assert_eq!(book.metadata.language, "en");
+    }
 }

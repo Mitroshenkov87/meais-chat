@@ -20,12 +20,12 @@ use crate::persistence::{
 use crate::MeaisPaths;
 
 pub const SETUP_MARKER_SCHEMA: &str = "meais-setup-wizard/1";
-pub const DEFAULT_CHAT_MODEL_ID: &str = "meais-gemma-4-12b-abliterated-q4_k_m";
+pub const DEFAULT_CHAT_MODEL_ID: &str = "t-lite-it-2.1";
 pub const DEFAULT_DUBBING_MODEL_IDS: [&str; 4] = [
-    "meais-demucs-hybrid",
-    "meais-whisper-large-v3",
-    "meais-pyannote-diarization",
-    "meais-xtts-v2",
+    "mirror-qwen3-asr-0.6b",
+    "pyannote-speaker-diarization-community-1",
+    "mirror-qwen3-tts-12hz-1.7b-base",
+    "mirror-opus-mt-en-ru",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +151,7 @@ pub fn recommend_for_vram(total_vram_mb: u64, total_ram_mb: u64) -> SetupRecomme
                 "fp8",
                 8,
                 false,
-                "The 16 GB Z-Image-Turbo preset fits 16 GB and leaves room for the existing chat and dubbing defaults when sections run one at a time.",
+                "The 16 GB Z-Image-Turbo preset fits 16 GB and leaves room for the catalog chat and dubbing defaults when sections run one at a time.",
             )
         } else if total_ram_mb >= BF16_RAM_MIN_MB {
             (
@@ -185,7 +185,7 @@ pub fn recommend_for_vram(total_vram_mb: u64, total_ram_mb: u64) -> SetupRecomme
             .collect(),
         notes: vec![
             tier_note.into(),
-            "Chat and dubbing keep their existing default models; run GPU-heavy sections separately."
+            "Chat uses a quantized GGUF catalog model; dubbing uses catalog ASR, diarization, TTS, and translation models. Run GPU-heavy sections separately."
                 .into(),
         ],
     }
@@ -710,10 +710,14 @@ mod tests {
                 .url
                 .contains("097de9bed91ab31e143aa0920c3c32c6a7eddbec")
         }));
-        assert!(plan
-            .iter()
-            .find(|model| model.id == DEFAULT_CHAT_MODEL_ID)
-            .is_some_and(|model| !model.download_available));
+        for model_id in std::iter::once(DEFAULT_CHAT_MODEL_ID)
+            .chain(DEFAULT_DUBBING_MODEL_IDS.iter().copied())
+        {
+            assert!(plan
+                .iter()
+                .find(|model| model.id == model_id)
+                .is_some_and(|model| model.download_available));
+        }
         assert!(!paths.models().exists());
     }
 

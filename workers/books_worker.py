@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -20,7 +21,7 @@ from _meais_models import (
     runtime_info,
     write_wav_samples,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker, write_pcm_wav
+from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker
 
 
 def _required_path(value, name):
@@ -97,7 +98,117 @@ def _apply_voice_adapter(model, data):
         raise DomainError(f"could not apply voice adapter `{adapter_id}`: {error}") from error
 
 
-def _generate_tts(model, data, text):
+def _call_tts(method, kwargs):
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return method(**kwargs)
+    if any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+        return method(**kwargs)
+    accepted = {parameter.name for parameter in parameters}
+    return method(**{key: value for key, value in kwargs.items() if key in accepted})
+
+
+def _custom_speaker(model, data):
+    get_speakers = getattr(model, "get_supported_speakers", None)
+    if not callable(get_speakers):
+        return None
+    speakers = list(get_speakers() or [])
+    if not speakers:
+        return None
+    requested = data.get("speaker")
+    if requested in speakers:
+        return requested
+    return next((speaker for speaker in ("Ryan", "Vivian") if speaker in speakers), speakers[0])
+
+
+def _tts_model_type(model):
+    for candidate in (model, getattr(model, "model", None)):
+        if candidate is None:
+            continue
+        value = getattr(candidate, "tts_model_type", None)
+        config = getattr(candidate, "config", None)
+        if value is None and isinstance(config, dict):
+            value = config.get("tts_model_type")
+        if value is None:
+            value = getattr(config, "tts_model_type", None)
+        if isinstance(value, str) and value:
+            return value.lower()
+    return None
+
+
+def _default_reference_voice(request_id=None):
+    root = resolve_model_dir("voices-ru")
+    if root is None:
+        raise DomainError(
+            "the base TTS model needs reference audio; install voices-ru or supply a reference audio file"
+        )
+    candidates = [root / "noa"] + [root / name for name in ("levi", "miriam", "natan", "rivka", "shimon")]
+    voice = next((folder for folder in candidates if (folder / "ref_sample.wav").is_file()), None)
+    if voice is None:
+        raise DomainError(
+            "voices-ru has no voice folder with ref_sample.wav; install voices-ru or supply a reference audio file"
+        )
+    reference_text = ""
+    for name in ("voice.json", "training_meta.json"):
+        path = voice / name
+        if not path.is_file():
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8")).get("ref_sample_text", "")
+        except (OSError, ValueError, AttributeError):
+            value = ""
+        if isinstance(value, str) and value.strip():
+            reference_text = value.strip()
+            break
+    if request_id is not None:
+        emit_progress(request_id, 0.4, "loading_voice", f"default reference voices-ru/{voice.name}")
+    return voice / "ref_sample.wav", reference_text
+
+
+def _generate_without_reference(model, data, text, language, kwargs, request_id=None):
+    model_type = _tts_model_type(model)
+    if model_type == "base" and hasattr(model, "generate_voice_clone"):
+        reference, reference_text = _default_reference_voice(request_id)
+        prompt = model.create_voice_clone_prompt(
+            ref_audio=str(reference), ref_text=reference_text,
+            x_vector_only_mode=not bool(reference_text),
+        )
+        return model.generate_voice_clone(
+            text=text, language=language, voice_clone_prompt=prompt, **kwargs
+        )
+    description = (
+        "A neutral adult Russian audiobook narrator with clear diction, a steady pace, and natural expressive intonation."
+        if language == "Russian" else
+        "A neutral adult English audiobook narrator with clear diction, a steady pace, and natural expressive intonation."
+    )
+    attempts = []
+    errors = []
+    if model_type == "voice_design" and hasattr(model, "generate_voice_design"):
+        attempts.append(("generate_voice_design", {
+            "text": text, "language": language, "instruct": description, **kwargs,
+        }))
+    if model_type == "custom_voice" and hasattr(model, "generate_custom_voice"):
+        speaker = _custom_speaker(model, data)
+        if speaker is not None:
+            attempts.append(("generate_custom_voice", {
+                "text": text, "language": language, "speaker": speaker,
+                "instruct": description, **kwargs,
+            }))
+    if hasattr(model, "generate"):
+        attempts.append(("generate", {"text": text, "language": language, **kwargs}))
+    for name, arguments in attempts:
+        try:
+            return _call_tts(getattr(model, name), arguments)
+        except (Cancelled, InvalidRequest):
+            raise
+        except Exception as error:
+            errors.append(f"{name}: {error}")
+    detail = f"; {'; '.join(errors)}" if errors else ""
+    raise DomainError(f"the loaded TTS model has no usable speech generation path without reference audio{detail}")
+
+
+def _generate_tts(model, data, text, request_id=None):
     language = data.get("language", "Auto")
     language = {"ru": "Russian", "en": "English"}.get(str(language).lower(), language)
     references = data.get("reference_audio") or []
@@ -129,18 +240,13 @@ def _generate_tts(model, data, text):
             if reference.is_file():
                 prompt = model.create_voice_clone_prompt(ref_audio=str(reference), ref_text=ref_text or "")
         if prompt is None and not references:
-            if hasattr(model, "generate"):
-                result = model.generate(text=text, language=language, **kwargs)
-                return result
-            raise DomainError("TTS voice cloning requires reference audio")
+            return _generate_without_reference(model, data, text, language, kwargs, request_id)
         return model.generate_voice_clone(
             text=text, language=language, voice_clone_prompt=prompt, **kwargs
         ) if prompt is not None else model.generate_voice_clone(
             text=text, language=language, ref_audio=str(references[0]), ref_text=ref_text or "", **kwargs
         )
-    if hasattr(model, "generate"):
-        return model.generate(text=text, language=language, **kwargs)
-    raise DomainError("the loaded TTS model has no speech generation API")
+    return _generate_without_reference(model, data, text, language, kwargs, request_id)
 
 
 def _generated_samples(result):
@@ -178,21 +284,20 @@ def synthesize(request_id, data, parameters=None):
     voice_id = _uuid_value(voice, "voice_id") if voice is not None else None
     chapter_id = data.get("chapter_id")
     paragraph_id = data.get("paragraph_id")
-    duration_sec = min(30.0, max(0.5, len(text.strip()) * 0.055 / speed))
     started = time.monotonic()
-    model_id = request_model_id(data, parameters, "model_id", "base_model_id", "tts_model_id", default="qwen3-tts-1.7b-base")
+    model_id = request_model_id(data, parameters, "model_id", "base_model_id", "tts_model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
     model = _load_tts(model_id)
     if model is None:
-        emit_progress(request_id, 0.2, "synthesizing", "MEAIS CPU baseline")
-        audio_info = write_pcm_wav(output_path, duration_sec=duration_sec, sample_rate=sample_rate, freq_hz=0.0)
-        mode = runtime_info("cpu_baseline", "cpu")
+        raise DomainError(
+            f"TTS model `{model_id}` or its runtime is unavailable; no output was written"
+        )
     else:
         emit_progress(request_id, 0.2, "loading_voice", model_id)
         adapter_id = _apply_voice_adapter(model, data)
         check_cancelled()
         emit_progress(request_id, 0.5, "synthesizing", model_id)
         try:
-            result = _generate_tts(model, {**data, "voice_model_id": adapter_id or data.get("voice_model_id")}, text)
+            result = _generate_tts(model, {**data, "voice_model_id": adapter_id or data.get("voice_model_id")}, text, request_id=request_id)
             samples, native_rate = _generated_samples(result)
             import numpy as np
 
@@ -488,7 +593,7 @@ def voice_train(request_id, data, parameters=None):
         manifest_path = _required_path(output_path_value, "output_path")
     elif output_dir_value is not None:
         manifest_path = _required_path(output_dir_value, "output_dir") / "voice-training-manifest.json"
-    model_id = request_model_id(data, parameters, "model_id", "base_model_id", default="qwen3-tts-1.7b-base")
+    model_id = request_model_id(data, parameters, "model_id", "base_model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
     real = _train_voice_model(request_id, data, model_id, manifest_path)
     if real is None:
         manifest = {

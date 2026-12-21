@@ -149,6 +149,7 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
 
         def cancel_callback(*_args, **_kwargs):
             check_cancelled()
+            return {}
 
         kwargs["callback_on_step_end"] = cancel_callback
         emit_progress(request_id, 0.15, "generating", model_id)
@@ -472,6 +473,27 @@ def _list_tensor_tree(value):
     return value
 
 
+def _training_noising(scheduler, latent, noise, timestep_index, z_image):
+    if hasattr(scheduler, "add_noise"):
+        return scheduler.add_noise(latent, noise, timestep_index), noise, timestep_index
+    config = scheduler.config
+    count = int(config.num_train_timesteps)
+    index = int(timestep_index)
+    if not 0 <= index < count:
+        raise ValueError("flow-matching training schedule index is out of range")
+    shift = getattr(config, "shift", None)
+    if shift is None and hasattr(config, "get"):
+        shift = config.get("shift", 1.0)
+    shift = float(1.0 if shift is None else shift)
+    linear_sigma = (index + 1) / count
+    sigma = shift * linear_sigma / (1.0 + (shift - 1.0) * linear_sigma)
+    timestep = sigma * count
+    noisy = (1.0 - sigma) * latent + sigma * noise
+    target = latent - noise if z_image else noise - latent
+    model_timestep = (count - timestep) / count if z_image else timestep
+    return noisy, target, model_timestep
+
+
 def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
         if mode != "new":
@@ -560,18 +582,28 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 latent = latent.to("cuda", dtype=input_dtype, non_blocking=True)
                 embeds = _map_tensor_tree(embeds, lambda tensor: tensor.to("cuda", dtype=input_dtype, non_blocking=True))
                 noise = torch.randn(latent.shape, generator=generator, device="cuda", dtype=latent.dtype)
-                timestep = torch.randint(0, scheduler.config.num_train_timesteps, (1,), generator=generator, device="cuda")
-                noisy = scheduler.add_noise(latent, noise, timestep)
+                flow_matching = not hasattr(scheduler, "add_noise")
+                if flow_matching:
+                    timestep = rng.randrange(scheduler.config.num_train_timesteps)
+                else:
+                    timestep = torch.randint(0, scheduler.config.num_train_timesteps, (1,), generator=generator, device="cuda")
+                noisy, target, model_timestep = _training_noising(
+                    scheduler, latent, noise, timestep, conditioning == "cap_feats"
+                )
+                if flow_matching:
+                    model_timestep = torch.full(
+                        (latent.shape[0],), model_timestep, device="cuda", dtype=input_dtype
+                    )
                 if conditioning == "cap_feats":
                     model_latents = list(noisy.unsqueeze(2).unbind(dim=0))
                     model_embeds = _list_tensor_tree(embeds)
                     if not isinstance(model_embeds, list):
                         model_embeds = [model_embeds]
-                    prediction = network(model_latents, timestep, cap_feats=model_embeds, return_dict=False)[0]
+                    prediction = network(model_latents, model_timestep, cap_feats=model_embeds, return_dict=False)[0]
                     prediction = torch.stack(list(prediction), dim=0).squeeze(2)
                 else:
-                    prediction = network(noisy, timestep, encoder_hidden_states=embeds, return_dict=False)[0]
-                loss = F.mse_loss(prediction.float(), noise.float()) / accumulation
+                    prediction = network(noisy, model_timestep, encoder_hidden_states=embeds, return_dict=False)[0]
+                loss = F.mse_loss(prediction.float(), target.float()) / accumulation
                 loss.backward()
                 if (step + 1) % accumulation == 0 or step + 1 == steps:
                     optimizer.step()

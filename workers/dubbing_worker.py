@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import json
+import re
+import types
 import uuid
 import wave
 from pathlib import Path
@@ -18,7 +20,7 @@ from _meais_models import (
     runtime_info,
     write_wav_samples,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker, write_pcm_wav
+from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker
 
 
 def _path(value, name):
@@ -90,20 +92,20 @@ def stem_separate(request_id, data, parameters=None):
     accompaniment = _path(data.get("accompaniment_output"), "accompaniment_output")
     if vocals == accompaniment:
         raise InvalidRequest("vocals and accompaniment outputs must differ")
-    model_id = request_model_id(data, parameters, "model_id", default="tiger-dnr")
-    real = _tiger_separate(request_id, data, model_id)
+    model_id = request_model_id(data, parameters, "model_id", default="")
+    real = _tiger_separate(request_id, data, model_id) if model_id else None
     if real is None:
-        emit_progress(request_id, 0.25, "separating")
-        write_pcm_wav(vocals, duration_sec=0.5, sample_rate=24000, freq_hz=220.0)
-        emit_progress(request_id, 0.65, "separating")
-        write_pcm_wav(accompaniment, duration_sec=0.5, sample_rate=24000, freq_hz=110.0)
-        mode = {"fallback_mode": "cpu_baseline"}
-    else:
-        speech, background, rate, mode = real
-        write_wav_samples(vocals, speech, rate)
-        check_cancelled()
-        write_wav_samples(accompaniment, background, rate)
-    return {"vocals_path": str(vocals), "accompaniment_path": str(accompaniment), **mode}, [str(vocals), str(accompaniment)]
+        emit_progress(request_id, 0.25, "separating", "original audio passthrough; no separation model selected")
+        samples, rate = read_audio_samples(data.get("input_audio"), 44100)
+        write_wav_samples(vocals, samples, rate)
+        accompaniment.unlink(missing_ok=True)
+        mode = runtime_info("original_audio_passthrough", "cpu") | {"passthrough": True}
+        return {"vocals_path": str(vocals), "accompaniment_path": None, **mode}, [str(vocals)]
+    speech, background, rate, mode = real
+    write_wav_samples(vocals, speech, rate)
+    check_cancelled()
+    write_wav_samples(accompaniment, background, rate)
+    return {"vocals_path": str(vocals), "accompaniment_path": str(accompaniment), "passthrough": False, **mode}, [str(vocals), str(accompaniment)]
 
 
 def _speaker_turns(path, model_id, device):
@@ -176,9 +178,79 @@ def _assign_speakers(path, segments, turns):
         segment["speaker"] = f"speaker-{best}"
 
 
+def _qwen_segments(result, duration):
+    timestamps = getattr(result, "time_stamps", None) or []
+    timed = []
+    for item in timestamps:
+        text = str(getattr(item, "text", "")).strip()
+        start = float(getattr(item, "start_time", 0.0))
+        end = float(getattr(item, "end_time", start))
+        if text and end > start:
+            timed.append({"start": start, "end": min(end, duration), "text": text, "words": []})
+    if timed:
+        return timed
+    text = str(getattr(result, "text", "")).strip()
+    parts = [part.strip() for part in re.split(r"(?:\r?\n)+|(?<=[.!?…。！？])\s+", text) if part.strip()]
+    total = sum(len(part) for part in parts)
+    if not total:
+        return []
+    segments = []
+    cursor = 0.0
+    for index, part in enumerate(parts):
+        end = duration if index + 1 == len(parts) else cursor + duration * len(part) / total
+        segments.append({"start": cursor, "end": end, "text": part, "words": []})
+        cursor = end
+    return segments
+
+
+def _qwen_asr(request_id, data, asr_id, diar_id):
+    if force_cpu() or not has_torch() or not has_package("qwen_asr") or not resolve_model_files(asr_id):
+        return None
+    model = None
+    try:
+        import torch
+        from qwen_asr import Qwen3ASRModel
+
+        device = "cuda" if has_cuda() else "cpu"
+        model = Qwen3ASRModel.from_pretrained(
+            str(resolve_model_dir(asr_id)), device_map="cuda:0" if device == "cuda" else "cpu",
+            dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+            local_files_only=True, max_new_tokens=4096,
+        )
+        source = str(data.get("source_language") or "").lower()
+        language = {"en": "English", "ru": "Russian", "de": "German"}.get(source) or None
+        results = model.transcribe(audio=str(data["vocals_path"]), language=language)
+        check_cancelled()
+        result = results[0] if results else None
+        duration = _duration_ms(Path(data["vocals_path"])) / 1000
+        raw = _qwen_segments(result, duration) if result is not None else []
+        detected = str(getattr(result, "language", "") or data.get("source_language") or "").lower()
+        detected = {"english": "en", "russian": "ru", "german": "de"}.get(detected, detected)
+        inner = getattr(model, "model", model)
+        if device == "cuda" and hasattr(inner, "to"):
+            inner.to("cpu")
+            torch.cuda.empty_cache()
+        model = None
+        turns = _speaker_turns(data["vocals_path"], diar_id, device)
+        _assign_speakers(data["vocals_path"], raw, turns)
+        emit_progress(request_id, 0.8, "transcribing", asr_id)
+        return raw, [], types.SimpleNamespace(language=detected), device, asr_id, turns is not None
+    except (Cancelled, InvalidRequest):
+        raise
+    except Exception as error:
+        raise DomainError(f"Qwen3-ASR inference failed: {error}") from error
+    finally:
+        if model is not None:
+            inner = getattr(model, "model", model)
+            if hasattr(inner, "to"):
+                inner.to("cpu")
+
+
 def _real_asr(request_id, data, parameters):
-    asr_id = request_model_id(data, parameters, "asr_model_id", "model_id", default="faster-whisper-large-v3")
-    diar_id = request_model_id(data, parameters, "diarization_model_id", default="pyannote-community-1")
+    asr_id = request_model_id(data, parameters, "asr_model_id", "model_id", default="mirror-qwen3-asr-0.6b")
+    diar_id = request_model_id(data, parameters, "diarization_model_id", default="pyannote-speaker-diarization-community-1")
+    if asr_id == "mirror-qwen3-asr-0.6b":
+        return _qwen_asr(request_id, data, asr_id, diar_id)
     if force_cpu() or not has_package("faster_whisper") or not resolve_model_files(asr_id):
         return None
     try:
@@ -222,7 +294,7 @@ def _transcript_output(vocals_path, source_language, raw_segments, words, mode):
     for index, raw in enumerate(raw_segments):
         start_ms = max(0, round(raw["start"] * 1000))
         end_ms = max(start_ms + 1, round(raw["end"] * 1000))
-        text = raw["text"].strip() or "[speech]"
+        text = raw["text"].strip()
         speaker = str(raw.get("speaker", "speaker-0"))
         confidence = max(0.0, min(1.0, float(raw.get("confidence", 0.9))))
         segment = {
@@ -245,21 +317,18 @@ def asr_diarize(request_id, data, parameters=None):
     real = _real_asr(request_id, data, parameters)
     if real is not None:
         raw, words, info, device, model_id, used_pyannote = real
+        raw = [segment for segment in raw if segment["text"].strip()]
         if not raw:
             raise DomainError("ASR returned no transcript segments")
-        mode = runtime_info("faster_whisper", device, model_id)
+        runtime = "qwen_asr" if model_id == "mirror-qwen3-asr-0.6b" else "faster_whisper"
+        mode = runtime_info(runtime, device, model_id)
         mode["diarization_runtime"] = "pyannote" if used_pyannote else "mfcc_clustering"
         return _transcript_output(vocals_path, getattr(info, "language", data.get("source_language")), raw, words, mode)
-    duration_ms = _duration_ms(vocals_path)
-    segment = {
-        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"meais-dubbing:{vocals_path}")), "speaker": "speaker-0",
-        "start_ms": 0, "end_ms": duration_ms, "text": "[speech]", "confidence": 0.5,
-        "quality": {"speech_probability": 0.5, "signal_to_noise_db": 0.0}, "reference_audio": None,
-    }
-    profile = {"id": "speaker-0", "reference_clips": [], "total_speech_ms": duration_ms, "average_pitch_hz": None, "average_energy_db": None}
-    emit_progress(request_id, 0.7, "transcribing")
-    transcript = {"source_language": data.get("source_language"), "speakers": [profile], "segments": [segment]}
-    return {"transcript": transcript, "segments": [segment], "words": [], "speakers": [profile], "fallback_mode": "cpu_baseline"}
+    asr_id = request_model_id(data, parameters, "asr_model_id", "model_id", default="mirror-qwen3-asr-0.6b")
+    package = "qwen-asr" if asr_id == "mirror-qwen3-asr-0.6b" else "faster-whisper"
+    raise DomainError(
+        f"ASR cannot run: model `{asr_id}` or the {package} package is unavailable; no transcript was written"
+    )
 
 
 def _qwen_clone(request_id, data, model_id):
@@ -274,15 +343,25 @@ def _qwen_clone(request_id, data, model_id):
             str(resolve_model_dir(model_id)), device_map="cuda" if device == "cuda" else None,
             dtype=torch.bfloat16 if device == "cuda" else torch.float32, attn_implementation="sdpa",
         )
-        reference = data["reference_clip"]["path"]
+        reference_clip = data.get("reference_clip") or {}
+        reference = reference_clip.get("path")
         text = data["segment"]["translated_text"]
         language = {"ru": "Russian", "en": "English"}.get(str(data.get("target_language", "")).lower(), "Auto")
-        prompt = model.create_voice_clone_prompt(ref_audio=reference, ref_text=data.get("reference_text", ""), x_vector_only_mode=not bool(data.get("reference_text")))
         check_cancelled()
         emit_progress(request_id, 0.5, "synthesizing", model_id)
-        waveforms, rate = model.generate_voice_clone(text=text, language=language, voice_clone_prompt=prompt)
-        return waveforms[0], int(rate), runtime_info("qwen_tts", device, model_id)
+        if reference:
+            prompt = model.create_voice_clone_prompt(ref_audio=reference, ref_text=data.get("reference_text", ""), x_vector_only_mode=not bool(data.get("reference_text")))
+            waveforms, rate = model.generate_voice_clone(text=text, language=language, voice_clone_prompt=prompt)
+            samples = waveforms[0]
+        else:
+            from books_worker import _generate_tts, _generated_samples
+
+            result = _generate_tts(model, {"language": language, "reference_audio": []}, text, request_id=request_id)
+            samples, rate = _generated_samples(result)
+        return samples, int(rate), runtime_info("qwen_tts", device, model_id)
     except (Cancelled, InvalidRequest):
+        raise
+    except DomainError:
         raise
     except Exception as error:
         raise DomainError(f"voice-clone synthesis failed: {error}") from error
@@ -300,14 +379,12 @@ def synthesize_tts(request_id, data, parameters=None):
     sample_rate = data.get("sample_rate", 24000)
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
         raise InvalidRequest("sample_rate must be a positive integer")
-    target_duration = max(1, int(translated.get("end_ms", 500)) - int(translated.get("start_ms", 0)))
-    duration_sec = min(30.0, max(0.001, target_duration / 1000))
-    model_id = request_model_id(data, parameters, "model_id", default="qwen3-tts-1.7b-base")
+    model_id = request_model_id(data, parameters, "model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
     real = _qwen_clone(request_id, data, model_id)
     if real is None:
-        emit_progress(request_id, 0.4, "synthesizing")
-        info = write_pcm_wav(output_path, duration_sec=duration_sec, sample_rate=sample_rate)
-        mode = {"fallback_mode": "cpu_baseline"}
+        raise DomainError(
+            f"dubbing TTS requires the installed model `{model_id}` and the qwen-tts package; no output was written"
+        )
     else:
         samples, native_rate, mode = real
         from _meais_models import resample_samples
@@ -395,10 +472,79 @@ def vad(request_id, data, parameters=None):
     if real is not None:
         segments, mode = real
         return {"segments": segments, "speech_segments": segments, **mode}
-    duration_ms = _duration_ms(audio_path)
-    emit_progress(request_id, 0.6, "detecting_speech")
-    segments = [{"start_ms": 0, "end_ms": duration_ms, "confidence": 0.5}]
-    return {"segments": segments, "speech_segments": segments, "fallback_mode": "cpu_baseline"}
+    raise DomainError(
+        f"VAD model `{model_id}` or its runtime is unavailable; no speech detection result was produced"
+    )
+
+
+def _opus_model_id(configured, source_language, target_language):
+    source = str(source_language or "").lower().split("-")[0]
+    target = str(target_language or "").lower().split("-")[0]
+    if not source:
+        source = "ru" if target == "en" else "en"
+    pair = f"{source}-{target}"
+    if pair not in ("en-ru", "ru-en", "en-de", "de-en"):
+        raise DomainError(f"Opus-MT translation does not have a bundled model for {pair}")
+    return f"mirror-opus-mt-{pair}"
+
+
+def translate(request_id, data, parameters=None):
+    parameters = parameters or {}
+    _object(data, "translation")
+    texts = data.get("texts")
+    if not isinstance(texts, list) or any(not isinstance(text, str) or not text.strip() for text in texts):
+        raise InvalidRequest("translation texts must be nonempty strings")
+    configured = request_model_id(data, parameters, "model_id", default="mirror-opus-mt-en-ru")
+    model_id = _opus_model_id(configured, data.get("source_language"), data.get("target_language"))
+    if not resolve_model_files(model_id):
+        raise DomainError(f"translation model `{model_id}` is not installed; no translation was produced")
+    if not has_torch() or not has_package("transformers"):
+        raise DomainError("Opus-MT translation requires the torch and transformers packages")
+    model = None
+    try:
+        import torch
+        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+        root = str(resolve_model_dir(model_id))
+        tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
+        model = AutoModelForSeq2SeqLM.from_pretrained(
+            root, local_files_only=True,
+            dtype=torch.bfloat16 if has_cuda() else torch.float32,
+        ).eval()
+        device = "cuda" if has_cuda() else "cpu"
+        model.to(device)
+        translations = []
+        for start in range(0, len(texts), 8):
+            check_cancelled()
+            batch = texts[start:start + 8]
+            encoded = tokenizer(batch, return_tensors="pt", padding=True, truncation=True)
+            encoded = {key: value.to(device) for key, value in encoded.items()}
+            with torch.inference_mode():
+                generated = model.generate(**encoded, max_new_tokens=int(data.get("max_new_tokens", 256)))
+            translations.extend(tokenizer.batch_decode(generated, skip_special_tokens=True))
+            emit_progress(request_id, min(1.0, (start + len(batch)) / max(1, len(texts))), "translating", model_id)
+        check_cancelled()
+        if len(translations) != len(texts) or any(not text.strip() for text in translations):
+            raise RuntimeError("translation model returned an empty or incomplete result")
+        return {
+            "translations": translations,
+            "source_language": data.get("source_language"),
+            "target_language": data.get("target_language"),
+            **runtime_info("transformers_opus_mt", device, model_id),
+        }, []
+    except (Cancelled, InvalidRequest):
+        raise
+    except DomainError:
+        raise
+    except Exception as error:
+        raise DomainError(f"Opus-MT translation failed: {error}") from error
+    finally:
+        if model is not None:
+            model.to("cpu")
+            if has_cuda():
+                import torch
+
+                torch.cuda.empty_cache()
 
 
 def dispatch(request_id, operation, data, parameters):
@@ -408,6 +554,8 @@ def dispatch(request_id, operation, data, parameters):
         return asr_diarize(request_id, data, parameters)
     if operation == "synthesize_tts":
         return synthesize_tts(request_id, data, parameters)
+    if operation == "translate":
+        return translate(request_id, data, parameters)
     if operation == "dubbing.vad":
         return vad(request_id, data, parameters)
     raise InvalidRequest(f"unsupported operation: {operation}")

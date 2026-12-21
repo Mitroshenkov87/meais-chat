@@ -16,6 +16,70 @@ class Tensor:
         self.shape = shape
 
 
+class Scalar:
+    dtype = "bfloat16"
+
+    def __init__(self, value):
+        self.value = value
+
+    def to(self, **_kwargs):
+        return self
+
+    def __mul__(self, other):
+        return Scalar(self.value * value(other))
+
+    __rmul__ = __mul__
+
+    def __add__(self, other):
+        return Scalar(self.value + value(other))
+
+    def __sub__(self, other):
+        return Scalar(self.value - value(other))
+
+    def __rsub__(self, other):
+        return Scalar(value(other) - self.value)
+
+    def __truediv__(self, other):
+        return Scalar(self.value / value(other))
+
+
+def value(item):
+    return item.value if isinstance(item, Scalar) else item
+
+
+class ImagesWorkerNoisingTests(unittest.TestCase):
+    def test_shifted_flow_schedule_uses_non_integer_timestep_without_matching(self):
+        class Scheduler:
+            config = type("Config", (), {"num_train_timesteps": 1000, "shift": 3.0})()
+
+            def scale_noise(self, *_args, **_kwargs):
+                raise AssertionError("scale_noise must not perform timestep matching")
+
+            def index_for_timestep(self, *_args):
+                raise AssertionError("index_for_timestep must not be called")
+
+        noisy, target, model_timestep = images_worker._training_noising(
+            Scheduler(), Scalar(2), Scalar(4), 250, True
+        )
+        sigma = 3.0 * 0.251 / (1.0 + 2.0 * 0.251)
+        timestep = sigma * 1000
+        self.assertNotEqual(timestep, round(timestep))
+        self.assertAlmostEqual(noisy.value, (1.0 - sigma) * 2 + sigma * 4)
+        self.assertEqual(target.value, -2)
+        self.assertAlmostEqual(model_timestep, (1000 - timestep) / 1000)
+
+    def test_flow_and_add_noise_paths_keep_their_prediction_targets(self):
+        flow = type("Flow", (), {
+            "config": type("Config", (), {"num_train_timesteps": 1000, "shift": 1.0})(),
+        })()
+        _noisy, target, timestep = images_worker._training_noising(flow, Scalar(2), Scalar(4), 250, False)
+        self.assertEqual(target.value, 2)
+        self.assertEqual(timestep, 251)
+        epsilon = type("Epsilon", (), {"add_noise": lambda self, latent, noise, timestep: latent})()
+        _noisy, target, _timestep = images_worker._training_noising(epsilon, Scalar(2), Scalar(4), Scalar(250), False)
+        self.assertEqual(target.value, 4)
+
+
 class ImagesWorkerTrainingTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
