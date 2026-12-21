@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 import json
-import shutil
-import struct
 import subprocess
 from pathlib import Path
 
@@ -16,36 +14,13 @@ from _meais_models import (
     resolve_model_files,
     runtime_info,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker, write_minimal_png
+from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker
 
 
 def _path(value, name):
     if not isinstance(value, str) or not value:
         raise InvalidRequest(f"{name} must be a nonempty path")
     return Path(value)
-
-
-def _png_dimensions(path):
-    try:
-        with path.open("rb") as source:
-            header = source.read(24)
-        if len(header) == 24 and header[:8] == b"\x89PNG\r\n\x1a\n":
-            return struct.unpack(">II", header[16:24])
-    except OSError:
-        pass
-    return None
-
-
-def _write_image_output(input_path, output_path, width=64, height=64):
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.suffix.lower() == ".png":
-        write_minimal_png(output_path, width=width, height=height)
-        return "png"
-    if input_path.is_file() and input_path != output_path:
-        shutil.copyfile(input_path, output_path)
-        return "copied"
-    write_minimal_png(output_path, width=width, height=height)
-    return "png"
 
 
 def _model_runner(model_id, data, clarity=False):
@@ -256,18 +231,11 @@ def enlarge(request_id, data, parameters=None):
         width, height, mode = real
         output = {"output_path": str(output_path), "width": width, "height": height, "duration_ms": None, "artifacts": [str(output_path)], **mode}
         return output, [str(output_path)]
-    dimensions = _png_dimensions(input_path) or (64, 64)
-    width, height = dimensions[0] * scale, dimensions[1] * scale
-    emit_progress(request_id, 0.35, "enlarging", "MEAIS CPU baseline")
-    kind = _write_image_output(input_path, output_path, width, height)
-    if kind == "copied":
-        copied_dimensions = _png_dimensions(output_path)
-        if copied_dimensions:
-            width, height = copied_dimensions
-        else:
-            width = height = None
-    output = {"output_path": str(output_path), "width": width, "height": height, "duration_ms": None, "artifacts": [str(output_path)], "fallback_mode": "cpu_baseline"}
-    return output, [str(output_path)]
+    requirement = "an ONNX model file with onnxruntime, or torch weights with torch and the spandrel package, are required"
+    forced_cpu = "the worker was forced to CPU; " if force_cpu() else ""
+    raise DomainError(
+        f"enlarge model `{model_id}` is unavailable: {forced_cpu}{requirement}; no output was written"
+    )
 
 
 def _validate_clarity(data, parameters):
@@ -400,22 +368,11 @@ def clarity(request_id, data, parameters=None):
         width, height, duration_ms, mode = real
         output = {"output_path": str(output_path), "width": width, "height": height, "duration_ms": duration_ms, "artifacts": [str(output_path)], **mode}
         return output, [str(output_path)]
-    emit_progress(request_id, 0.4, "restoring", "MEAIS CPU baseline")
-    if media_kind == "video":
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        if input_path.is_file():
-            shutil.copyfile(input_path, output_path)
-        else:
-            output_path.write_bytes(b"MEAIS CPU baseline video placeholder\n")
-        width = height = None
-        duration_ms = 0
-    else:
-        dimensions = _png_dimensions(input_path) or (64, 64)
-        _write_image_output(input_path, output_path, *dimensions)
-        width, height = dimensions
-        duration_ms = None
-    output = {"output_path": str(output_path), "width": width, "height": height, "duration_ms": duration_ms, "artifacts": [str(output_path)], "fallback_mode": "cpu_baseline"}
-    return output, [str(output_path)]
+    requirement = "an ONNX model file with onnxruntime, or torch weights with torch and the spandrel package, are required"
+    forced_cpu = "the worker was forced to CPU; " if force_cpu() else ""
+    raise DomainError(
+        f"Clarity model `{model_id}` is unavailable: {forced_cpu}{requirement}; no output was written"
+    )
 
 
 def dispatch(request_id, operation, data, parameters):
