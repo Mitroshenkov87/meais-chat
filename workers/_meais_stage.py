@@ -1,5 +1,6 @@
 import ctypes
 import os
+import sys
 from contextlib import contextmanager
 
 GIB = 1024 ** 3
@@ -17,6 +18,14 @@ _COMPONENT_NAMES = (
 
 
 def available_ram_bytes():
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/meminfo", encoding="ascii") as meminfo:
+                for line in meminfo:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, TypeError, ValueError, IndexError):
+            pass
     try:
         if hasattr(os, "sysconf"):
             pages = os.sysconf("SC_AVPHYS_PAGES")
