@@ -342,17 +342,6 @@ def synthesize(request_id, data, parameters=None):
     return output, [str(output_path)]
 
 
-def _accentuate_word(word):
-    if "+" in word or "\u0301" in word:
-        return word
-    vowels = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
-    positions = [index for index, character in enumerate(word) if character in vowels]
-    if len(positions) == 1:
-        position = positions[0]
-        return word[:position] + "+" + word[position:]
-    return word
-
-
 def _model_accentuate(text, data, parameters):
     model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="ruaccent-turbo2")
     if force_cpu() or not has_package("ruaccent") or not resolve_model_files(model_id):
@@ -382,15 +371,13 @@ def accentuate(data, parameters=None):
     if not isinstance(text, str) or not text.strip():
         raise InvalidRequest("accentuation text must not be empty")
     model_result = _model_accentuate(text, data, parameters)
-    if model_result is not None:
-        accentuated, model_id = model_result
-        return {"text": accentuated, "accentuated_text": accentuated, **runtime_info("ruaccent", "cuda" if has_cuda() else "cpu", model_id)}
-    accentuated = re.sub(
-        r"[^\W\d_]+(?:[+\u0301][^\W\d_]*)*",
-        lambda match: _accentuate_word(match.group()),
-        text,
-    )
-    return {"text": accentuated, "accentuated_text": accentuated, "fallback_mode": "cpu_baseline"}
+    if model_result is None:
+        model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="ruaccent-turbo2")
+        raise DomainError(
+            f"RUAccent model `{model_id}` is unavailable: the ruaccent package and model files are required"
+        )
+    accentuated, model_id = model_result
+    return {"text": accentuated, "accentuated_text": accentuated, **runtime_info("ruaccent", "cuda" if has_cuda() else "cpu", model_id)}
 
 
 def _voice_dataset(root):
@@ -596,16 +583,10 @@ def voice_train(request_id, data, parameters=None):
     model_id = request_model_id(data, parameters, "model_id", "base_model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
     real = _train_voice_model(request_id, data, model_id, manifest_path)
     if real is None:
-        manifest = {
-            "schema": "meais-books-voice-train-v1", "dataset": dataset,
-            "voice_id": data.get("voice_id", data.get("speaker")), "dry_run": True, "fallback_mode": "cpu_baseline",
-        }
-        output = {
-            "status": "completed", "dry_run": True, "dataset": dataset,
-            "manifest_path": str(manifest_path) if manifest_path else None,
-            "output_path": str(manifest_path) if manifest_path else None, "fallback_mode": "cpu_baseline",
-        }
-        artifacts = []
+        raise DomainError(
+            f"voice training model `{model_id}` is unavailable: torch, peft, qwen_tts, and model files are required; "
+            "no output was written"
+        )
     else:
         adapter_dir, adapter, losses = real
         manifest = {

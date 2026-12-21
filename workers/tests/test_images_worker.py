@@ -8,7 +8,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import images_worker
-from _meais_wire import GpuUnavailable, InvalidRequest
+from _meais_wire import DomainError, GpuUnavailable, InvalidRequest
 
 
 class Tensor:
@@ -78,6 +78,46 @@ class ImagesWorkerNoisingTests(unittest.TestCase):
         epsilon = type("Epsilon", (), {"add_noise": lambda self, latent, noise, timestep: latent})()
         _noisy, target, _timestep = images_worker._training_noising(epsilon, Scalar(2), Scalar(4), Scalar(250), False)
         self.assertEqual(target.value, 4)
+
+
+class ImagesWorkerMissingModelTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_missing_canvas_cuda_fails_without_a_baseline_file(self):
+        output = self.root / "canvas.png"
+        with mock.patch.object(images_worker, "_canvas_model_generate", return_value=None), \
+                mock.patch.object(images_worker, "force_cpu", return_value=False), \
+                mock.patch.object(images_worker, "has_cuda", return_value=False), \
+                mock.patch.object(images_worker, "has_torch", return_value=True), \
+                mock.patch.object(images_worker, "has_package", return_value=True), \
+                mock.patch.object(images_worker, "resolve_model_files", return_value=[Path("model.safetensors")]):
+            with self.assertRaisesRegex(DomainError, "missing-canvas.*CUDA.*no output was written"):
+                images_worker.canvas_generate("request", {
+                    "model_id": "missing-canvas",
+                    "output_path": str(output),
+                }, {})
+        self.assertFalse(output.exists())
+
+    def test_missing_caption_runtime_fails_instead_of_returning_a_baseline_caption(self):
+        with mock.patch.object(images_worker, "_caption_model", return_value=None):
+            with self.assertRaisesRegex(DomainError, "missing-captioner.*torch, transformers, and model files"):
+                images_worker.caption_generate("request", {
+                    "image_path": str(self.root / "image.png"),
+                    "model_id": "missing-captioner",
+                })
+
+    def test_missing_age_model_fails_instead_of_estimating_from_a_hash(self):
+        with mock.patch.object(images_worker, "_age_model", return_value=None):
+            with self.assertRaisesRegex(DomainError, "missing-age-estimator.*ONNX model file and onnxruntime"):
+                images_worker.age_estimate({
+                    "image_path": str(self.root / "image.png"),
+                    "model_id": "missing-age-estimator",
+                })
 
 
 class ImagesWorkerTrainingTests(unittest.TestCase):
@@ -250,6 +290,12 @@ class ImagesWorkerTrainingTests(unittest.TestCase):
                     config["dataset_root"] = str(self.root)
                     with self.assertRaisesRegex(GpuUnavailable, "no output was written"):
                         images_worker.train_lora("request", config)
+        self.assertFalse(self.output.exists())
+
+    def test_new_training_fails_when_gpu_training_is_unavailable(self):
+        with mock.patch.object(images_worker, "force_cpu", return_value=True):
+            with self.assertRaisesRegex(GpuUnavailable, "z-image.*no output was written"):
+                images_worker.train_lora("request", self.config("new"))
         self.assertFalse(self.output.exists())
 
     def test_continuation_fails_when_gpu_training_is_unavailable(self):

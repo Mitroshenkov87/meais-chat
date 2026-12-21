@@ -144,6 +144,34 @@ class BooksTtsTests(unittest.TestCase):
             books_worker._generate_tts(object(), {"language": "en"}, "Hello")
 
 
+class BooksWorkerMissingModelTests(unittest.TestCase):
+    def test_missing_ruaccent_fails_instead_of_returning_baseline_text(self):
+        with mock.patch.object(books_worker, "_model_accentuate", return_value=None):
+            with self.assertRaisesRegex(DomainError, "missing-ruaccent.*ruaccent package and model files"):
+                books_worker.accentuate({"text": "Привет", "model_id": "missing-ruaccent"})
+
+    def test_missing_voice_training_runtime_fails_without_a_dry_run_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset = root / "dataset"
+            dataset.mkdir()
+            (dataset / "clip.wav").write_bytes(b"audio is not read before model loading")
+            (dataset / "clip.txt").write_text("Transcript", encoding="utf-8")
+            manifest = root / "voice-training.json"
+            with mock.patch.object(books_worker, "force_cpu", return_value=False), \
+                    mock.patch.object(books_worker, "has_torch", return_value=True), \
+                    mock.patch.object(books_worker, "has_package", return_value=True), \
+                    mock.patch.object(books_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                    mock.patch.object(books_worker, "_load_tts", return_value=None):
+                with self.assertRaisesRegex(DomainError, "missing-voice-model.*torch, peft, qwen_tts.*no output was written"):
+                    books_worker.voice_train("request", {
+                        "dataset": str(dataset),
+                        "model_id": "missing-voice-model",
+                        "output_path": str(manifest),
+                    })
+            self.assertFalse(manifest.exists())
+
+
 class DubbingWorkerTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

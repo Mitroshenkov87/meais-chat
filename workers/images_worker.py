@@ -17,7 +17,7 @@ from _meais_models import (
     resolve_model_files,
     runtime_info,
 )
-from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, check_cancelled, emit_progress, run_worker, write_minimal_png
+from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, check_cancelled, emit_progress, run_worker
 
 
 def _path(value, name):
@@ -190,14 +190,22 @@ def canvas_generate(request_id, data, parameters):
     real = _canvas_model_generate(request_id, data, parameters, model_id)
     output_path = _output_path(data, parameters, job_id, real is not None)
     if real is None:
-        color_seed = hashlib.sha256(str(seed).encode("ascii")).digest()
-        rgb = (11 + color_seed[0] % 32, 19 + color_seed[1] % 32, 38 + color_seed[2] % 32)
-        emit_progress(request_id, 0.35, "generating", "MEAIS CPU baseline")
-        write_minimal_png(output_path, width=width, height=height, rgb=rgb)
-        mode = {"fallback_mode": "cpu_baseline"}
-    else:
-        image, width, height, mode = real
-        _save_canvas(image, output_path, data.get("output_format", output_path.suffix.lstrip(".")))
+        missing = []
+        if force_cpu() or not has_cuda():
+            missing.append("CUDA")
+        if not has_torch():
+            missing.append("torch")
+        if not has_package("diffusers"):
+            missing.append("diffusers")
+        if not resolve_model_files(model_id):
+            missing.append("model files")
+        unavailable = ", ".join(missing) if missing else "CUDA, torch, diffusers, or model files"
+        raise DomainError(
+            f"canvas generation model `{model_id}` is unavailable: missing {unavailable}; "
+            "canvas generation requires CUDA; no output was written"
+        )
+    image, width, height, mode = real
+    _save_canvas(image, output_path, data.get("output_format", output_path.suffix.lstrip(".")))
     check_cancelled()
     return {
         "job_id": job_id, "output_path": str(output_path), "width": width, "height": height, "seed": seed, **mode,
@@ -246,9 +254,10 @@ def caption_generate(request_id, data, parameters=None):
     instruction = data.get("instruction")
     loaded = _caption_model(data, parameters)
     if loaded is None:
-        caption = f"{instruction.strip()}: {image_path.name}" if isinstance(instruction, str) and instruction.strip() else f"Baseline image caption for {image_path.name}"
-        emit_progress(request_id, 0.6, "captioning")
-        return {"caption": caption, "tags": ["image", "cpu_baseline"], "image_path": str(image_path), "fallback_mode": "cpu_baseline"}
+        model_id = request_model_id(data, parameters, "model_id", default="qwen-vl-captioner")
+        raise DomainError(
+            f"caption model `{model_id}` is unavailable: torch, transformers, and model files are required"
+        )
     processor, model, device, model_id = loaded
     try:
         from PIL import Image
@@ -496,9 +505,10 @@ def _training_noising(scheduler, latent, noise, timestep_index, z_image):
 
 def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
-        if mode != "new":
-            raise GpuUnavailable("continued LoRA training requires CUDA, diffusers, peft, and the selected base model; no output was written")
-        return None
+        raise GpuUnavailable(
+            f"LoRA training model `{model_id}` is unavailable: GPU training requires CUDA, diffusers, peft, "
+            "and the selected base model files; no output was written"
+        )
     paths = _dataset_images(config, data)
     if not paths:
         raise DomainError("LoRA training found no dataset images")
@@ -656,16 +666,10 @@ def train_lora(request_id, data, parameters=None):
     if isinstance(real_loss, tuple):
         real_loss, staging_info = real_loss
     if real_loss is None:
-        for numerator in range(5):
-            check_cancelled()
-            fraction = numerator / 4
-            emit_progress(request_id, fraction, "training", f"baseline step {round(steps * fraction)}/{steps}")
-        checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        checkpoint.write_text(json.dumps({
-            "schema": "meais-forge-lora-baseline-v1", "training_seed": config.get("training_seed", 0),
-            "rank": config.get("rank", 0), "steps": steps, "training_mode": mode, "fallback_mode": "cpu_baseline",
-        }, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-        output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": 0.0, "training_mode": mode, "fallback_mode": "cpu_baseline"}
+        raise GpuUnavailable(
+            f"LoRA training model `{model_id}` is unavailable: GPU training requires CUDA, diffusers, peft, "
+            "and the selected base model files; no output was written"
+        )
     else:
         output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": real_loss, "training_mode": mode, "source_lora": str(source_lora) if source_lora else None, **runtime_info("diffusers_peft", "cuda", model_id)}
         if staging_info is not None:
@@ -698,8 +702,10 @@ def age_estimate(data, parameters=None):
     image_path = _path(data.get("image_path"), "image_path")
     loaded = _age_model(data, parameters)
     if loaded is None:
-        digest = hashlib.sha256(str(image_path).encode("utf-8")).digest()
-        return {"estimated_age": float(25 + digest[0] % 31), "confidence": round(0.5 + digest[1] / 2550, 3), "fallback_mode": "cpu_baseline"}
+        model_id = request_model_id(data, parameters, "model_id", default="age-estimator")
+        raise DomainError(
+            f"age estimator model `{model_id}` is unavailable: an ONNX model file and onnxruntime are required"
+        )
     session, provider, model_id = loaded
     try:
         import numpy as np
