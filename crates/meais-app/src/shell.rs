@@ -698,6 +698,13 @@ impl MeaisApp {
                         .reopen(&self.state.paths, &self.state.hardware);
                     Ok(None)
                 }
+                WizardUiAction::CheckPython => {
+                    self.state.wizard.python.start_probe();
+                    Ok(None)
+                }
+                WizardUiAction::InstallPython => {
+                    self.state.wizard.python.start_install().map(|()| None)
+                }
                 WizardUiAction::DownloadModel(model_id) => self
                     .state
                     .confirm_wizard_model_download(&model_id)

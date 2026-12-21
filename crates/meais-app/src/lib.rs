@@ -6,6 +6,7 @@ pub mod i18n;
 pub mod icons;
 pub mod job_runtime;
 pub mod jobs;
+pub mod python_setup;
 pub mod session;
 pub mod setup_wizard;
 pub mod shell;

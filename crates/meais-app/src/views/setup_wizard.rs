@@ -18,6 +18,8 @@ pub enum WizardUiAction {
     Skip,
     Finish,
     RefreshHardware,
+    CheckPython,
+    InstallPython,
     DownloadModel(String),
     DownloadFfmpeg,
     CancelDownload(Uuid),
@@ -26,6 +28,7 @@ pub enum WizardUiAction {
 }
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) -> Vec<WizardUiAction> {
+    state.wizard.python.poll();
     let language = state.settings.language;
     let tr = |text| t(language, text);
     let mut actions = Vec::new();
@@ -170,6 +173,86 @@ fn gpu_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiActio
     if secondary_button(ui, tr("Refresh hardware")).clicked() {
         actions.push(WizardUiAction::RefreshHardware);
     }
+    if cfg!(windows) {
+        ui.add_space(SPACE_2);
+        python_status(ui, state, actions);
+    }
+}
+
+fn python_status(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiAction>) {
+    use meais_core::python_runtime::PythonStatus;
+
+    let language = state.settings.language;
+    let tr = |text| t(language, text);
+    let python = &state.wizard.python;
+    let running = python.install_running();
+    show_card(ui, |ui| {
+        section_header(ui, tr("Python"), None);
+        match python.probe.as_ref().map(|probe| &probe.status) {
+            Some(PythonStatus::Found { path, version }) => {
+                ui.colored_label(
+                    SUCCESS,
+                    format!("{}: {version} ({})", tr("Python found"), path.display()),
+                );
+                if python
+                    .probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.store_stub_precedes_interpreter())
+                {
+                    ui.colored_label(
+                        WARNING,
+                        tr("A real Python is installed, but the Microsoft Store stub is still first on PATH for python.exe/python3.exe. Turn off the python.exe and python3.exe app execution aliases. MEAIS will use the real Python it found."),
+                    );
+                }
+            }
+            Some(PythonStatus::StoreStubOnly { .. } | PythonStatus::NotFound) => {
+                ui.colored_label(WARNING, tr("Python is required for image generation, audiobooks, dubbing and model training. No real Python was found."));
+                if matches!(
+                    python.probe.as_ref().map(|probe| &probe.status),
+                    Some(PythonStatus::StoreStubOnly { .. })
+                ) {
+                    ui.label(tr(
+                        "Windows is pointing python.exe/python3.exe to the Microsoft Store stub.",
+                    ));
+                }
+                ui.label(tr("Install Python from python.org (https://www.python.org/downloads/windows/) and enable 'Add python.exe to PATH'. If the Store alias is in the way, turn off the python.exe and python3.exe app execution aliases in Settings > Apps > Advanced app settings > App execution aliases."));
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr("Checking Python"));
+                });
+            }
+        }
+        if let Some(status) = &python.install {
+            ui.horizontal(|ui| {
+                if running {
+                    ui.spinner();
+                }
+                ui.label(tr(status.step.label()));
+            });
+            if let Some(error) = &status.error {
+                ui.colored_label(ERROR, message(language, error));
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !python.probing && !running && secondary_button(ui, tr("Check again")).clicked() {
+                actions.push(WizardUiAction::CheckPython);
+            }
+            let missing = python.probe.as_ref().is_some_and(|probe| {
+                matches!(
+                    &probe.status,
+                    PythonStatus::StoreStubOnly { .. } | PythonStatus::NotFound
+                )
+            });
+            if missing && !running && primary_button(ui, tr("Install Python")).clicked() {
+                actions.push(WizardUiAction::InstallPython);
+            }
+        });
+        if python.probing && python.probe.is_some() {
+            ui.label(tr("Checking Python"));
+        }
+    });
 }
 
 fn recommendations_step(ui: &mut egui::Ui, state: &AppState) {

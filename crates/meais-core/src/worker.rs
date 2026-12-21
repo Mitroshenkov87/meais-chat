@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::gpu_lock::{GpuLock, GpuLockMetadata};
+use crate::python_runtime::{python_not_found_message, resolve_python_worker, ResolvedPython};
 use crate::{MeaisError, Result};
 
 pub const WORKER_PROTOCOL: &str = "meais-worker/1";
@@ -282,15 +283,15 @@ impl WorkerSupervisor {
         }
         request.validate()?;
         let request_id = request.request_id;
+        let python_worker = is_bare_python_program(&self.spec.program);
+        let spec = resolve_worker_python(self.spec.clone()).await?;
         let (events, receiver) = mpsc::channel(128);
         let cancel = Arc::new(Notify::new());
         let task_cancel = Arc::clone(&cancel);
-        let spec = self.spec.clone();
         let gpu_lock = self.gpu_lock.clone();
-        let join =
-            tokio::spawn(
-                async move { run_worker(spec, gpu_lock, request, events, task_cancel).await },
-            );
+        let join = tokio::spawn(async move {
+            run_worker(spec, python_worker, gpu_lock, request, events, task_cancel).await
+        });
         Ok(WorkerHandle {
             request_id,
             events: receiver,
@@ -300,8 +301,57 @@ impl WorkerSupervisor {
     }
 }
 
+fn is_bare_python_program(program: &Path) -> bool {
+    program.components().count() == 1
+        && matches!(
+            program.to_str(),
+            Some("python3" | "python" | "python3.exe" | "python.exe")
+        )
+}
+
+async fn resolve_worker_python(spec: WorkerSpec) -> Result<WorkerSpec> {
+    if !is_bare_python_program(&spec.program) {
+        return Ok(spec);
+    }
+    let resolved = tokio::task::spawn_blocking(cached_python_worker)
+        .await
+        .map_err(MeaisError::from)?
+        .map_err(MeaisError::WorkerProtocol)?;
+    Ok(apply_python_resolution(spec, resolved))
+}
+
+fn apply_python_resolution(mut spec: WorkerSpec, resolved: ResolvedPython) -> WorkerSpec {
+    spec.program = resolved.program;
+    spec.args = resolved
+        .prefix_args
+        .into_iter()
+        .chain(std::mem::take(&mut spec.args))
+        .collect();
+    spec
+}
+
+fn cached_python_worker() -> std::result::Result<ResolvedPython, String> {
+    static RESOLUTION: OnceLock<ResolvedPython> = OnceLock::new();
+    cached_python_worker_with(&RESOLUTION, resolve_python_worker)
+}
+
+fn cached_python_worker_with<F>(
+    cache: &OnceLock<ResolvedPython>,
+    resolve: F,
+) -> std::result::Result<ResolvedPython, String>
+where
+    F: FnOnce() -> std::result::Result<ResolvedPython, String>,
+{
+    if let Some(resolved) = cache.get() {
+        return Ok(resolved.clone());
+    }
+    let resolved = resolve()?;
+    Ok(cache.get_or_init(|| resolved).clone())
+}
+
 async fn run_worker(
     spec: WorkerSpec,
+    python_worker: bool,
     gpu_lock: Option<GpuLock>,
     request: WorkerEnvelope,
     events: mpsc::Sender<WorkerEvent>,
@@ -385,6 +435,20 @@ async fn run_worker(
             }
         }
     };
+    if cfg!(windows) && python_worker && exit_code.code() == 9009 {
+        let error = WorkerEnvelope {
+            protocol: WORKER_PROTOCOL.into(),
+            request_id: request.request_id,
+            timestamp: Utc::now(),
+            message: WorkerMessage::Error(WorkerError {
+                code: "python_store_stub".into(),
+                message: python_not_found_message(&[]),
+                details: None,
+                retryable: false,
+            }),
+        };
+        let _ = events.send(WorkerEvent::Message(error)).await;
+    }
     let _ = events.send(WorkerEvent::Exited(exit_code)).await;
     Ok(exit_code)
 }
@@ -451,4 +515,48 @@ async fn write_envelope(stdin: &mut ChildStdin, envelope: &WorkerEnvelope) -> Re
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> WorkerExitCode {
     WorkerExitCode::from_code(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_python_resolution_is_retried_and_success_is_cached() {
+        let cache = OnceLock::new();
+        let error = cached_python_worker_with(&cache, || Err("not installed".into()))
+            .expect_err("the initial resolution should fail");
+        assert_eq!(error, "not installed");
+        assert!(cache.get().is_none());
+
+        let installed = ResolvedPython {
+            program: PathBuf::from(r"C:\Windows\py.exe"),
+            prefix_args: vec!["-3".into()],
+            version: "Python 3.15.3".into(),
+        };
+        let resolved = cached_python_worker_with(&cache, || Ok(installed.clone()))
+            .expect("the retry should find the installed Python");
+        assert_eq!(resolved, installed);
+
+        let cached =
+            cached_python_worker_with(&cache, || panic!("a successful resolution must be cached"))
+                .expect("the cached Python should be returned");
+        assert_eq!(cached, installed);
+    }
+
+    #[test]
+    fn resolved_python_prefix_args_precede_worker_args() {
+        let mut spec = WorkerSpec::new("python3");
+        spec.args = vec!["worker.py".into(), "--flag".into()];
+        let spec = apply_python_resolution(
+            spec,
+            ResolvedPython {
+                program: PathBuf::from(r"C:\Windows\py.exe"),
+                prefix_args: vec!["-3".into()],
+                version: "Python 3.15.3".into(),
+            },
+        );
+        assert_eq!(spec.program, PathBuf::from(r"C:\Windows\py.exe"));
+        assert_eq!(spec.args, ["-3", "worker.py", "--flag"]);
+    }
 }

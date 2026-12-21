@@ -10,6 +10,7 @@ pub mod mdl;
 pub mod paths;
 pub mod persistence;
 pub mod provenance;
+pub mod python_runtime;
 pub mod session;
 pub mod setup;
 pub mod theme;

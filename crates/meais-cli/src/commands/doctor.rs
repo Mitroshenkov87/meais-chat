@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use meais_core::gpu_lock::GpuLock;
 use meais_core::hardware::HardwareProfile;
+use meais_core::python_runtime::{probe_python, PythonStatus};
 use meais_core::MeaisPaths;
 use serde_json::json;
 
@@ -36,12 +37,32 @@ pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Re
         })
     })
     .collect::<Vec<_>>();
-    let workers = ["python3", "ffmpeg", "ffprobe", "llama-server"]
-        .into_iter()
-        .map(|program| {
-            let path = executable_on_path(program, &paths.tools());
-            json!({"program": program, "available": path.is_some(), "path": path})
-        })
+    let python = probe_python();
+    let python_interpreter = python.interpreter.as_ref();
+    let python_stub_paths = python.stub_paths();
+    let python_status = match &python.status {
+        PythonStatus::Found { .. } => "found",
+        PythonStatus::StoreStubOnly { .. } => "store_stub_only",
+        PythonStatus::NotFound => "not_found",
+    };
+    let python_worker = json!({
+        "program": "python3",
+        "available": python_interpreter.is_some(),
+        "path": python_interpreter.map(|python| python.program.clone()),
+        "version": python_interpreter.map(|python| python.version.clone()),
+        "status": python_status,
+        "store_stub_seen": !python_stub_paths.is_empty(),
+        "store_stub_paths": python_stub_paths,
+    });
+    let workers = std::iter::once(python_worker)
+        .chain(
+            ["ffmpeg", "ffprobe", "llama-server"]
+                .into_iter()
+                .map(|program| {
+                    let path = executable_on_path(program, &paths.tools());
+                    json!({"program": program, "available": path.is_some(), "path": path})
+                }),
+        )
         .collect::<Vec<_>>();
     let healthy = directories.iter().all(|directory| {
         !directory["exists"].as_bool().unwrap_or(false)
@@ -61,11 +82,30 @@ pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Re
         if healthy { "valid" } else { "invalid" },
         workers
             .iter()
-            .map(|worker| format!(
-                "  {}: {}",
-                worker["program"].as_str().unwrap_or_default(),
-                worker["path"].as_str().unwrap_or("not found")
-            ))
+            .map(|worker| {
+                let mut status = worker["path"].as_str().unwrap_or("not found").to_owned();
+                if let Some(version) = worker["version"].as_str() {
+                    status.push_str(&format!(" ({version})"));
+                }
+                if worker["store_stub_seen"].as_bool().unwrap_or(false) {
+                    status.push_str("; Microsoft Store stub seen");
+                    let stubs = worker["store_stub_paths"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|path| path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !stubs.is_empty() {
+                        status.push_str(&format!(": {stubs}"));
+                    }
+                }
+                format!(
+                    "  {}: {}",
+                    worker["program"].as_str().unwrap_or_default(),
+                    status
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     );

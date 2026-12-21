@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::i18n::{t, Language};
+use crate::python_setup::PythonWizardState;
 use crate::state::{AppState, HardwareSnapshot, ModelForgeTab, Overlay, StudioTab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +150,7 @@ pub struct SetupWizardState {
     pub recommendation: SetupRecommendation,
     pub models: Vec<SetupModelPlan>,
     pub ffmpeg_path: Option<PathBuf>,
+    pub python: PythonWizardState,
     confirmations: BTreeSet<String>,
 }
 
@@ -161,15 +163,18 @@ impl SetupWizardState {
         };
         let recommendation = recommendation_for_profile(hardware.profile.as_ref());
         let models = wizard_model_download_plan(paths, &recommendation);
-        Self {
+        let mut wizard = Self {
             step: WizardStep::Gpu,
             marker,
             load_error,
             recommendation,
             models,
             ffmpeg_path: meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools()),
+            python: PythonWizardState::default(),
             confirmations: BTreeSet::new(),
-        }
+        };
+        wizard.python.start_probe();
+        wizard
     }
 
     pub fn should_show(&self) -> bool {
@@ -181,6 +186,7 @@ impl SetupWizardState {
         self.confirmations.clear();
         self.recommendation = recommendation_for_profile(hardware.profile.as_ref());
         self.refresh_installed(paths);
+        self.python.start_probe();
     }
 
     pub fn refresh_installed(&mut self, paths: &MeaisPaths) {
