@@ -4,6 +4,16 @@ use meais_app::{icons::load_window_icon, MeaisApp};
 use meais_core::MeaisPaths;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(windows)]
+fn default_renderer() -> eframe::Renderer {
+    eframe::Renderer::Glow
+}
+
+#[cfg(not(windows))]
+fn default_renderer() -> eframe::Renderer {
+    eframe::Renderer::default()
+}
+
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -31,6 +41,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
+        renderer: default_renderer(),
         ..Default::default()
     };
     eframe::run_native(

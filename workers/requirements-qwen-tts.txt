@@ -1,0 +1,5 @@
+# Qwen TTS environment. Keep this separate from requirements-diffusers.txt.
+# qwen-tts 0.1.1 also requires the SoX executable at runtime.
+qwen-tts==0.1.1
+transformers==4.57.3
+huggingface-hub==0.36.2

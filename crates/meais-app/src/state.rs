@@ -31,8 +31,8 @@ use meais_core::gpu_lock::{GpuLock, GpuLockQueueState};
 use meais_core::hardware::HardwareProfile;
 use meais_core::license_gate::LicenseGate;
 use meais_core::mdl::{
-    huggingface_search_url, parse_huggingface_models, HuggingFaceModel, InstalledModel,
-    ModelCatalog, ModelStore, SafetyPolicy, SuiteCatalog, HF_SEARCH_LIMIT,
+    huggingface_search_url, parse_huggingface_models, DownloadJob, HuggingFaceModel,
+    InstalledModel, ModelCatalog, ModelStore, SafetyPolicy, SuiteCatalog, HF_SEARCH_LIMIT,
 };
 use meais_core::MeaisPaths;
 use meais_dubbing::media::{ffprobe_command, parse_ffprobe_json, CommandSpec, MediaProbeResult};
@@ -153,6 +153,18 @@ impl HardwareSnapshot {
                 profile: None,
                 error: Some(error.to_string()),
             },
+        }
+    }
+
+    pub fn gpu_detection_error(&self) -> Option<&str> {
+        if self
+            .profile
+            .as_ref()
+            .is_some_and(|profile| !profile.gpus.is_empty())
+        {
+            None
+        } else {
+            self.error.as_deref()
         }
     }
 
@@ -2104,6 +2116,7 @@ impl ViewerViewState {
 pub struct ModelsViewState {
     pub installed: Vec<InstalledModel>,
     pub catalog: Option<ModelCatalog>,
+    pub bundled_catalog: Option<SuiteCatalog>,
     pub catalog_path: String,
     pub filter: String,
     pub selected: Option<String>,
@@ -2119,9 +2132,14 @@ impl ModelsViewState {
             .list_installed()
             .unwrap_or_default();
         let selected = installed.first().map(|model| model.descriptor.id.clone());
+        let (bundled_catalog, catalog_error) = match SuiteCatalog::bundled() {
+            Ok(catalog) => (Some(catalog), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Self {
             installed,
             catalog: None,
+            bundled_catalog,
             catalog_path: paths
                 .models()
                 .join("index.json")
@@ -2132,7 +2150,7 @@ impl ModelsViewState {
             verification: BTreeMap::new(),
             verify_requested: None,
             license_gate: LicenseGate::default(),
-            notice: None,
+            notice: catalog_error,
         }
     }
 
@@ -2168,6 +2186,39 @@ impl ModelsViewState {
             }
             Err(error) => self.notice = Some(error.to_string()),
         }
+    }
+
+    pub fn download_bundled_model(
+        &mut self,
+        paths: &MeaisPaths,
+        jobs: &mut JobsState,
+        model_id: &str,
+    ) {
+        let result =
+            meais_core::setup::catalog_model_download_plan(paths, model_id, "Model Manager")
+                .and_then(|plan| {
+                    if !plan.download_available {
+                        return Err(plan.download_error.unwrap_or_else(|| {
+                            format!("No verified download source is available for {model_id}")
+                        }));
+                    }
+                    let mut count = 0;
+                    for file in plan.files {
+                        jobs.queue_download(DownloadJob::new(
+                            plan.id.clone(),
+                            file.url,
+                            file.destination,
+                            file.sha256,
+                            Some(file.size_bytes),
+                        ))?;
+                        count += 1;
+                    }
+                    Ok(count)
+                });
+        self.notice = Some(match result {
+            Ok(count) => format!("Queued {count} verified files for {model_id}"),
+            Err(error) => error,
+        });
     }
 }
 

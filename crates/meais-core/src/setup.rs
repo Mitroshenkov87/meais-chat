@@ -9,7 +9,7 @@ use crate::automode::{LORA_BASE_MODEL, TURBO_16GB_MODEL, TURBO_MODEL};
 use crate::hardware::HardwareProfile;
 use crate::mdl::{
     LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelStore, SuiteCatalog,
-    SuiteModelDescriptor,
+    SuiteModelDescriptor, SuiteModelFile, SuiteSourceResolver,
 };
 use crate::persistence::{
     backup_path, read_json_with_backup, remove_with_backup, write_json_atomically,
@@ -142,7 +142,7 @@ pub fn recommend_for_vram(total_vram_mb: u64) -> SetupRecommendation {
                 true,
                 "Use quantized Z-Image-Turbo with CPU offload, smaller images, and one GPU job at a time.",
             )
-        } else if total_vram_mb < 24 * GIB_MB {
+        } else if total_vram_mb < 23_000 {
             (
                 VramTier::From16To23,
                 TURBO_16GB_MODEL,
@@ -203,6 +203,8 @@ pub struct SetupModelPlan {
     pub installed: bool,
     pub size_bytes: Option<u64>,
     pub download_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_error: Option<String>,
     pub files: Vec<SetupDownloadFile>,
 }
 
@@ -210,6 +212,36 @@ pub fn model_download_plan(
     paths: &MeaisPaths,
     recommendation: &SetupRecommendation,
 ) -> Vec<SetupModelPlan> {
+    let paths = paths.clone();
+    let recommendation = recommendation.clone();
+    outside_tokio_runtime(move || {
+        let mut resolver = SuiteSourceResolver::new();
+        model_download_plan_with(&paths, &recommendation, |descriptor, file| {
+            resolver.resolve_file(descriptor, file)
+        })
+    })
+}
+
+fn outside_tokio_runtime<T>(action: impl FnOnce() -> T + Send + 'static) -> T
+where
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_err() {
+        return action();
+    }
+    std::thread::spawn(action)
+        .join()
+        .unwrap_or_else(|_| panic!("suite source resolution thread panicked"))
+}
+
+pub fn model_download_plan_with<F>(
+    paths: &MeaisPaths,
+    recommendation: &SetupRecommendation,
+    mut resolve: F,
+) -> Vec<SetupModelPlan>
+where
+    F: FnMut(&SuiteModelDescriptor, &SuiteModelFile) -> Result<String, String>,
+{
     let catalog = SuiteCatalog::bundled().ok();
     let store = ModelStore::new(paths.models());
     let installed = store.list_installed().unwrap_or_default();
@@ -229,39 +261,87 @@ pub fn model_download_plan(
         .map(|(id, purpose)| {
             let installed = installed.iter().any(|model| model.descriptor.id == id);
             let descriptor = catalog.as_ref().and_then(|catalog| catalog.model(&id));
-            let files = descriptor
-                .map(|descriptor| {
-                    descriptor
-                        .files
-                        .iter()
-                        .filter_map(|file| {
-                            let mirror = descriptor
-                                .mirrors
-                                .iter()
-                                .find_map(|mirror| mirror.download_url(&file.path));
-                            mirror.map(|url| SetupDownloadFile {
-                                path: file.path.clone(),
-                                destination: paths.models().join(&id).join(&file.path),
-                                url,
-                                sha256: file.sha256.clone(),
-                                size_bytes: file.size,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            SetupModelPlan {
-                id,
-                purpose: purpose.into(),
-                installed,
-                size_bytes: descriptor.map(SuiteModelDescriptor::size_bytes),
-                download_available: descriptor.is_some_and(|descriptor| {
-                    !descriptor.files.is_empty() && files.len() == descriptor.files.len()
-                }),
-                files,
-            }
+            descriptor.map_or_else(
+                || SetupModelPlan {
+                    id,
+                    purpose: purpose.into(),
+                    installed,
+                    size_bytes: None,
+                    download_available: false,
+                    download_error: None,
+                    files: Vec::new(),
+                },
+                |descriptor| {
+                    suite_model_plan_with(paths, descriptor, purpose, installed, &mut resolve)
+                },
+            )
         })
         .collect()
+}
+
+pub fn catalog_model_download_plan(
+    paths: &MeaisPaths,
+    model_id: &str,
+    purpose: &str,
+) -> Result<SetupModelPlan, String> {
+    let paths = paths.clone();
+    let model_id = model_id.to_owned();
+    let purpose = purpose.to_owned();
+    outside_tokio_runtime(move || {
+        let catalog = SuiteCatalog::bundled().map_err(|error| error.to_string())?;
+        let descriptor = catalog
+            .model(&model_id)
+            .ok_or_else(|| format!("Model is not in the bundled suite catalog: {model_id}"))?;
+        let installed = ModelStore::new(paths.models())
+            .list_installed()
+            .unwrap_or_default()
+            .iter()
+            .any(|model| model.descriptor.id == model_id);
+        let mut resolver = SuiteSourceResolver::new();
+        Ok(suite_model_plan_with(
+            &paths,
+            descriptor,
+            &purpose,
+            installed,
+            |descriptor, file| resolver.resolve_file(descriptor, file),
+        ))
+    })
+}
+
+fn suite_model_plan_with<F>(
+    paths: &MeaisPaths,
+    descriptor: &SuiteModelDescriptor,
+    purpose: &str,
+    installed: bool,
+    mut resolve: F,
+) -> SetupModelPlan
+where
+    F: FnMut(&SuiteModelDescriptor, &SuiteModelFile) -> Result<String, String>,
+{
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    for file in &descriptor.files {
+        match resolve(descriptor, file) {
+            Ok(url) => files.push(SetupDownloadFile {
+                path: file.path.clone(),
+                destination: paths.models().join(&descriptor.id).join(&file.path),
+                url,
+                sha256: file.sha256.clone(),
+                size_bytes: file.size,
+            }),
+            Err(error) => errors.push(error),
+        }
+    }
+    let download_error = (!errors.is_empty()).then(|| errors.join("\n"));
+    SetupModelPlan {
+        id: descriptor.id.clone(),
+        purpose: purpose.into(),
+        installed,
+        size_bytes: Some(descriptor.size_bytes()),
+        download_available: !descriptor.files.is_empty() && errors.is_empty(),
+        download_error,
+        files,
+    }
 }
 
 pub fn finalize_model_if_ready(paths: &MeaisPaths, model_id: &str) -> io::Result<bool> {
@@ -285,7 +365,7 @@ pub fn finalize_model_if_ready(paths: &MeaisPaths, model_id: &str) -> io::Result
     Ok(true)
 }
 
-fn runtime_descriptor(descriptor: &SuiteModelDescriptor) -> ModelDescriptor {
+pub fn runtime_descriptor(descriptor: &SuiteModelDescriptor) -> ModelDescriptor {
     let kind = match descriptor.task.as_str() {
         "text-generation" => ModelKind::Llm,
         "text-to-speech" => ModelKind::Tts,
@@ -342,7 +422,9 @@ mod tests {
         assert_eq!(sixteen.tier, VramTier::From16To23);
         assert_eq!(sixteen.image_model_id, TURBO_16GB_MODEL);
         assert!(!sixteen.cpu_offload);
-        assert_eq!(recommend_for_vram(23 * 1024).tier, VramTier::From16To23);
+        assert_eq!(recommend_for_vram(22 * 1024).tier, VramTier::From16To23);
+        assert_eq!(recommend_for_vram(22_999).tier, VramTier::From16To23);
+        assert_eq!(recommend_for_vram(23_028).tier, VramTier::AtLeast24);
         let twenty_four = recommend_for_vram(24 * 1024);
         assert_eq!(twenty_four.tier, VramTier::AtLeast24);
         assert_eq!(twenty_four.image_model_id, LORA_BASE_MODEL);
@@ -394,21 +476,67 @@ mod tests {
     }
 
     #[test]
-    fn plan_has_verified_z_image_sources_without_downloading() {
+    fn plan_has_verified_fp8_sources_without_downloading_weights() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let paths = MeaisPaths::from_home(directory.path());
-        let plan = model_download_plan(&paths, &recommend_for_vram(16 * 1024));
+        let plan = model_download_plan_with(
+            &paths,
+            &recommend_for_vram(16 * 1024),
+            |descriptor, file| {
+                crate::mdl::resolve_suite_file_with(descriptor, file, |source| {
+                    let revision = source.revision.as_deref().unwrap_or_default();
+                    let quantized = revision == "111b2548fc0ef370976c9b43d1aed976cb7a2cf2"
+                        && file.path != "transformer/config.json";
+                    let remote_path = if quantized {
+                        format!("fp8/{}", file.path)
+                    } else {
+                        file.path.clone()
+                    };
+                    let lfs_oid = file
+                        .path
+                        .ends_with(".safetensors")
+                        .then(|| file.sha256.clone());
+                    let mut entries = vec![crate::mdl::SuiteRemoteFile {
+                        path: remote_path,
+                        size: file.size,
+                        lfs_oid,
+                    }];
+                    if quantized {
+                        entries.push(crate::mdl::SuiteRemoteFile {
+                            path: file.path.clone(),
+                            size: file.size + 1,
+                            lfs_oid: Some("cd".repeat(32)),
+                        });
+                    }
+                    Ok(entries)
+                })
+            },
+        );
         let image = plan
             .iter()
             .find(|model| model.id == TURBO_16GB_MODEL)
             .expect("image plan");
-        assert!(image.download_available);
+        assert!(image.download_available, "{:?}", image.download_error);
         assert!(!image.installed);
         assert!(image.size_bytes.is_some());
         assert!(image
             .files
             .iter()
             .all(|file| file.url.starts_with("https://")));
+        for file in &image.files {
+            if file
+                .url
+                .contains("111b2548fc0ef370976c9b43d1aed976cb7a2cf2")
+                && file.path != "transformer/config.json"
+            {
+                assert!(file.url.contains("/fp8/"), "{}", file.url);
+            }
+        }
+        assert!(image.files.iter().any(|file| {
+            file.path == "transformer/config.json"
+                && file.url.contains("meais-z-image-turbo-bf16")
+                && !file.url.contains("/fp8/")
+        }));
         assert!(plan
             .iter()
             .find(|model| model.id == DEFAULT_CHAT_MODEL_ID)

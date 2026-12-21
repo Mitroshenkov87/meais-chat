@@ -3,9 +3,13 @@ use std::io;
 use std::path::PathBuf;
 
 use meais_core::mdl::DownloadJob;
+#[cfg(not(test))]
+use meais_core::setup::model_download_plan;
+#[cfg(test)]
+use meais_core::setup::model_download_plan_with;
 use meais_core::setup::{
-    model_download_plan, recommendation_for_profile, SetupMarker, SetupMarkerStore, SetupModelPlan,
-    SetupOutcome, SetupRecommendation,
+    catalog_model_download_plan, recommendation_for_profile, SetupMarker, SetupMarkerStore,
+    SetupModelPlan, SetupOutcome, SetupRecommendation,
 };
 use meais_core::MeaisPaths;
 use serde::{Deserialize, Serialize};
@@ -111,6 +115,32 @@ impl WizardExample {
     }
 }
 
+#[cfg(not(test))]
+fn wizard_model_download_plan(
+    paths: &MeaisPaths,
+    recommendation: &SetupRecommendation,
+) -> Vec<SetupModelPlan> {
+    model_download_plan(paths, recommendation)
+}
+
+#[cfg(test)]
+fn wizard_model_download_plan(
+    paths: &MeaisPaths,
+    recommendation: &SetupRecommendation,
+) -> Vec<SetupModelPlan> {
+    model_download_plan_with(paths, recommendation, |descriptor, file| {
+        let sources = if file.sources.is_empty() {
+            &descriptor.mirrors
+        } else {
+            &file.sources
+        };
+        sources
+            .iter()
+            .find_map(|source| source.download_url(&file.path))
+            .ok_or_else(|| format!("no test source for {}", file.path))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct SetupWizardState {
     pub step: WizardStep,
@@ -130,7 +160,7 @@ impl SetupWizardState {
             Err(error) => (None, Some(error.to_string())),
         };
         let recommendation = recommendation_for_profile(hardware.profile.as_ref());
-        let models = model_download_plan(paths, &recommendation);
+        let models = wizard_model_download_plan(paths, &recommendation);
         Self {
             step: WizardStep::Gpu,
             marker,
@@ -154,7 +184,7 @@ impl SetupWizardState {
     }
 
     pub fn refresh_installed(&mut self, paths: &MeaisPaths) {
-        self.models = model_download_plan(paths, &self.recommendation);
+        self.models = wizard_model_download_plan(paths, &self.recommendation);
         self.ffmpeg_path = meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools());
     }
 
@@ -215,23 +245,40 @@ impl AppState {
         &mut self,
         model_id: &str,
     ) -> Result<Vec<Uuid>, String> {
+        let paths = self.paths.clone();
+        self.start_confirmed_wizard_model_download_with(model_id, || {
+            catalog_model_download_plan(&paths, model_id, "Explicit")
+        })
+    }
+
+    fn start_confirmed_wizard_model_download_with<F>(
+        &mut self,
+        model_id: &str,
+        build_plan: F,
+    ) -> Result<Vec<Uuid>, String>
+    where
+        F: FnOnce() -> Result<SetupModelPlan, String>,
+    {
         if !self.wizard.consume_download_confirmation(model_id) {
             return Err("Download requires explicit confirmation".into());
         }
-        let model = self
+        let model = match self
             .wizard
             .models
             .iter()
             .find(|model| model.id == model_id)
             .cloned()
-            .ok_or_else(|| format!("Model is not in the setup plan: {model_id}"))?;
+        {
+            Some(model) => model,
+            None => build_plan()?,
+        };
         if model.installed {
             return Err(format!("Model is already installed: {model_id}"));
         }
         if !model.download_available {
-            return Err(format!(
-                "No verified download source is available for {model_id}; use Model Manager"
-            ));
+            return Err(model.download_error.unwrap_or_else(|| {
+                format!("No verified download source is available for {model_id}")
+            }));
         }
         let mut ids = Vec::new();
         for file in model.files {
@@ -373,6 +420,35 @@ mod tests {
     }
 
     #[test]
+    fn detected_gpu_suppresses_stale_probe_error() {
+        let profile = meais_core::hardware::HardwareProfile {
+            gpus: vec![meais_core::hardware::GpuInfo {
+                name: "NVIDIA GeForce RTX 4090".into(),
+                vendor: "NVIDIA".into(),
+                device_id: None,
+                total_vram_mb: 23_028,
+                free_vram_mb: 22_219,
+                driver_version: Some("621.24".into()),
+            }],
+            ram: meais_core::hardware::RamInfo {
+                total_mb: 32_761,
+                available_mb: 27_548,
+            },
+            probed_at: chrono::Utc::now(),
+        };
+        let snapshot = HardwareSnapshot {
+            profile: Some(profile),
+            error: Some("stale probe error".into()),
+        };
+        assert_eq!(snapshot.gpu_detection_error(), None);
+        let without_gpu = HardwareSnapshot {
+            profile: None,
+            error: Some("probe failed".into()),
+        };
+        assert_eq!(without_gpu.gpu_detection_error(), Some("probe failed"));
+    }
+
+    #[test]
     fn wizard_navigation_is_bounded_and_skip_persists() {
         let (_directory, paths) = paths();
         let hardware = HardwareSnapshot {
@@ -438,6 +514,50 @@ mod tests {
             state.jobs.ffmpeg.pending.as_ref().map(|request| request.id),
             Some(ffmpeg_id)
         );
+    }
+
+    #[test]
+    fn explicit_bundled_catalog_model_download_is_allowed() {
+        let (_directory, paths) = paths();
+        let mut state = AppState::new(paths);
+        let model_id = "z-image-turbo-bf16";
+        assert!(meais_core::mdl::SuiteCatalog::bundled()
+            .expect("bundled catalog")
+            .model(model_id)
+            .is_some());
+        assert!(!state.wizard.models.iter().any(|model| model.id == model_id));
+        let destination = state.paths.models().join(model_id).join("model_index.json");
+        let plan = SetupModelPlan {
+            id: model_id.into(),
+            purpose: "Explicit".into(),
+            installed: false,
+            size_bytes: Some(1),
+            download_available: true,
+            download_error: None,
+            files: vec![meais_core::setup::SetupDownloadFile {
+                path: "model_index.json".into(),
+                destination: destination.clone(),
+                url: "https://huggingface.co/example/model/resolve/main/model_index.json".into(),
+                sha256: "ab".repeat(32),
+                size_bytes: 1,
+            }],
+        };
+        state.wizard.confirm_download(model_id);
+        let ids = state
+            .start_confirmed_wizard_model_download_with(model_id, || Ok(plan))
+            .expect("explicit catalog download");
+        assert_eq!(ids.len(), 1);
+        assert_eq!(state.jobs.pending_downloads[0].destination, destination);
+    }
+
+    #[test]
+    fn unknown_explicit_model_is_still_rejected() {
+        let (_directory, paths) = paths();
+        let mut state = AppState::new(paths);
+        let error = state
+            .confirm_wizard_model_download("not-a-catalog-model")
+            .expect_err("unknown model");
+        assert!(error.contains("not in the bundled suite catalog"));
     }
 
     #[test]

@@ -173,7 +173,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
                         .color(TEXT_SECONDARY),
                 );
             }
-            if let Some(error) = &state.hardware.error {
+            if let Some(error) = state.hardware.gpu_detection_error() {
                 ui.colored_label(ERROR, message(language, error));
             }
             if icon_text_button(ui, OrbIcon::Refresh, tr("Refresh hardware + GPU lock")).clicked() {

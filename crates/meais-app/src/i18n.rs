@@ -372,6 +372,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Search studios, settings, and actions", "Поиск экранов, настроек и действий"),
     ("Collapse setup guide", "Свернуть помощник настройки"),
     ("Model Manager · MDL", "Менеджер моделей · MDL"),
+    ("Bundled catalog serial", "Серийный номер встроенного каталога"),
     ("Hardware unavailable", "Оборудование недоступно"),
     ("GPU lock unreadable", "Не удалось прочитать блокировку GPU"),
     ("GPU lock free", "GPU свободен"),

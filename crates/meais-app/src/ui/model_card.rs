@@ -21,11 +21,13 @@ pub struct ModelCardData<'a> {
     pub selected: bool,
     pub reduced_motion: bool,
     pub download: Option<&'a DownloadViewState>,
+    pub downloadable: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelCardAction {
     Select,
+    Download(String),
     CancelDownload(Uuid),
 }
 
@@ -81,6 +83,11 @@ pub fn model_card(
                 };
                 ui.label(RichText::new(state).small().strong().color(color));
             });
+            if data.downloadable && !data.installed && data.download.is_none() {
+                if ui.small_button(t(language, "Download")).clicked() {
+                    action = Some(ModelCardAction::Download(data.id.to_owned()));
+                }
+            }
             if let Some(download) = data.download {
                 ui.add_space(SPACE_1);
                 let percent = download

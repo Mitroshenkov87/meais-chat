@@ -79,6 +79,8 @@ pub struct SuiteModelFile {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub sources: Vec<SuiteMirror>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +90,8 @@ pub struct SuiteMirror {
     pub reference: String,
     #[serde(default)]
     pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -299,6 +303,11 @@ impl SuiteModelDescriptor {
         }
         for file in &self.files {
             validate_relative_path(&file.path)?;
+            for source in &file.sources {
+                if let Some(path) = &source.path {
+                    validate_relative_path(path)?;
+                }
+            }
             if file.sha256.len() != 64 || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(MeaisError::InvalidDescriptor(format!(
@@ -478,6 +487,7 @@ mod tests {
             kind: SuiteMirrorKind::Modelscope,
             reference: "example/test-model".into(),
             revision: None,
+            path: None,
         };
         let descriptor = SuiteModelDescriptor {
             schema: "meais-model/1".into(),
@@ -489,6 +499,7 @@ mod tests {
                 path: "weights/model.safetensors".into(),
                 size: 42,
                 sha256: "0".repeat(64),
+                sources: Vec::new(),
             }],
             mirrors: vec![mirror],
             tier: SuiteTier {
@@ -550,11 +561,13 @@ mod tests {
                     path: "a".into(),
                     size: u64::MAX,
                     sha256: "0".repeat(64),
+                    sources: Vec::new(),
                 },
                 SuiteModelFile {
                     path: "b".into(),
                     size: 1,
                     sha256: "0".repeat(64),
+                    sources: Vec::new(),
                 },
             ],
             mirrors: Vec::new(),

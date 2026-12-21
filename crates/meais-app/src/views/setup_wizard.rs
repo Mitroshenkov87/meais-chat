@@ -134,7 +134,7 @@ fn gpu_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiActio
             "MEAIS uses nvidia-smi to detect NVIDIA GPUs and available VRAM.",
         )),
     );
-    if let Some(error) = &state.hardware.error {
+    if let Some(error) = state.hardware.gpu_detection_error() {
         ui.colored_label(WARNING, message(language, error));
         ui.label(tr(
             "GPU detection failed. You can continue with CPU-only setup and retry detection later.",

@@ -349,6 +349,7 @@ fn model_sources(
                                         selected: false,
                                         reduced_motion,
                                         download,
+                                        downloadable: false,
                                     },
                                 );
                                 if let Some(ModelCardAction::CancelDownload(id)) = action {

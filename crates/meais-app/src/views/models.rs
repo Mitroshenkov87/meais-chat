@@ -29,6 +29,7 @@ pub fn show(
     let mut refresh = false;
     let mut load_catalog = false;
     let mut start_download = false;
+    let mut download_model = None;
     let mut cancel_download = None;
     let mut select_model = None;
     ui.horizontal(|ui| {
@@ -75,6 +76,15 @@ pub fn show(
             catalog.serial(),
             tr("Entries"),
             catalog.entries().len()
+        ));
+    }
+    if let Some(catalog) = &state.bundled_catalog {
+        ui.label(format!(
+            "{}: {} · {}: {}",
+            tr("Bundled catalog serial"),
+            catalog.serial,
+            tr("Entries"),
+            catalog.models.len()
         ));
     }
     ui.add(
@@ -147,6 +157,7 @@ pub fn show(
                     section_header(ui, tr("Available models"), None);
                     if state.installed.is_empty()
                         && state.catalog.is_none()
+                        && state.bundled_catalog.is_none()
                         && empty_state(
                             ui,
                             EmptyState::new(
@@ -178,11 +189,15 @@ pub fn show(
                                 selected: state.selected.as_deref() == Some(&descriptor.id),
                                 reduced_motion,
                                 download: download_for(jobs, &descriptor.id),
+                                downloadable: false,
                             },
                         );
                         match action {
                             Some(ModelCardAction::Select) => {
                                 select_model = Some(descriptor.id.clone());
+                            }
+                            Some(ModelCardAction::Download(id)) => {
+                                download_model = Some(id);
                             }
                             Some(ModelCardAction::CancelDownload(id)) => {
                                 jobs.cancel_download(id);
@@ -215,17 +230,64 @@ pub fn show(
                                     selected: state.selected.as_deref() == Some(&descriptor.id),
                                     reduced_motion,
                                     download: download_for(jobs, &descriptor.id),
+                                    downloadable: false,
                                 },
                             );
                             match action {
-                            Some(ModelCardAction::Select) => {
-                                select_model = Some(descriptor.id.clone());
+                                Some(ModelCardAction::Select) => {
+                                    select_model = Some(descriptor.id.clone());
+                                }
+                                Some(ModelCardAction::Download(id)) => {
+                                    download_model = Some(id);
+                                }
+                                Some(ModelCardAction::CancelDownload(id)) => {
+                                    jobs.cancel_download(id);
+                                }
+                                None => {}
                             }
-                            Some(ModelCardAction::CancelDownload(id)) => {
-                                jobs.cancel_download(id);
-                            }
-                            None => {}
+                            ui.add_space(SPACE_2);
                         }
+                    }
+                    if let Some(catalog) = &state.bundled_catalog {
+                        for suite in catalog.models.iter().filter(|suite| {
+                            !state
+                                .installed
+                                .iter()
+                                .any(|model| model.descriptor.id == suite.descriptor.id)
+                        }) {
+                            let descriptor = meais_core::setup::runtime_descriptor(&suite.descriptor);
+                            if !matches_filter(&descriptor, &state.filter) {
+                                continue;
+                            }
+                            let detail = suite.descriptor.task.clone();
+                            let action = model_card(
+                                ui,
+                                language,
+                                ModelCardData {
+                                    name: &descriptor.name,
+                                    id: &descriptor.id,
+                                    detail: &detail,
+                                    size_bytes: descriptor.size_bytes(),
+                                    fit: descriptor.fit(vram_gib),
+                                    installed: false,
+                                    selected: state.selected.as_deref() == Some(&descriptor.id),
+                                    reduced_motion,
+                                    download: download_for(jobs, &descriptor.id),
+                                    downloadable: true,
+                                },
+                            );
+                            match action {
+                                Some(ModelCardAction::Select) => {
+                                    select_model = Some(descriptor.id.clone());
+                                }
+                                Some(ModelCardAction::Download(id)) => {
+                                    download_model = Some(id);
+                                }
+                                Some(ModelCardAction::CancelDownload(id)) => {
+                                    jobs.cancel_download(id);
+                                }
+                                None => {}
+                            }
                             ui.add_space(SPACE_2);
                         }
                     }
@@ -322,6 +384,10 @@ pub fn show(
                     .iter()
                     .any(|model| model.id == download.job.model_id)
             })
+            && !state
+                .bundled_catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.model(&download.job.model_id).is_some())
     });
     if unmatched_downloads.next().is_some() {
         ui.add_space(SPACE_2);
@@ -337,6 +403,10 @@ pub fn show(
                         .iter()
                         .any(|model| model.id == download.job.model_id)
                 })
+                && !state
+                    .bundled_catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.model(&download.job.model_id).is_some())
         }) {
             if job_progress_card(ui, language, &download.progress, reduced_motion) {
                 cancel_download = Some(download.job.id);
@@ -359,6 +429,9 @@ pub fn show(
             Ok(_) => state.notice = Some("Model download queued".into()),
             Err(error) => state.notice = Some(error),
         }
+    }
+    if let Some(model_id) = download_model {
+        state.download_bundled_model(paths, jobs, &model_id);
     }
     if let Some(id) = cancel_download {
         jobs.cancel_download(id);

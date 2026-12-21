@@ -63,20 +63,7 @@ def resolve_model_dir(model_id):
     descriptor = _descriptor(direct)
     if descriptor and descriptor["id"] == model_id:
         return direct
-    if not root.is_dir():
-        return None
-    matches = []
-    try:
-        candidates = root.rglob("meais-model.json")
-        for path in candidates:
-            if ".git" in path.parts or any(part.startswith(".") for part in path.relative_to(root).parts[:-1]):
-                continue
-            descriptor = _descriptor(path.parent)
-            if descriptor and descriptor["id"] == model_id:
-                matches.append(path.parent)
-    except OSError:
-        return None
-    return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def resolve_model_files(model_id, suffixes=None):

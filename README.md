@@ -23,6 +23,10 @@ MEAIS Chat merges five integrated workflows into one desktop application, one sh
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the workspace crate map and protocol contracts, [`docs/CLI.md`](docs/CLI.md) for terminal control of workflows and the running GUI, and [`ATTRIBUTION.md`](ATTRIBUTION.md) for architectural credits and license hygiene.
 
+## Worker Python dependencies
+
+Use separate virtual environments for the image and Qwen TTS Python dependencies. `diffusers==0.43.0` requires `huggingface-hub>=1.32.0,<3.0`, whereas `qwen-tts==0.1.1` pins `transformers==4.57.3`, which requires `huggingface-hub<1.0`; one environment cannot satisfy both sets. Install [`workers/requirements-diffusers.txt`](workers/requirements-diffusers.txt) in the image environment and [`workers/requirements-qwen-tts.txt`](workers/requirements-qwen-tts.txt) in the Qwen TTS environment. Qwen TTS also requires the SoX executable. PyTorch and Torchaudio remain platform/CUDA-specific installs.
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

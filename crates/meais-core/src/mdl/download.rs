@@ -249,10 +249,16 @@ impl DownloadQueue {
         let partial = job.partial_path();
         let mut offset = file_len(&partial).await?;
         if job.expected_size.is_some_and(|size| offset > size) {
-            return Err(MeaisError::Download(format!(
-                "partial file {} is larger than the expected model file",
-                partial.display()
-            )));
+            tokio::fs::remove_file(&partial).await.map_err(|error| {
+                MeaisError::io(
+                    format!(
+                        "discarding oversized partial download {}",
+                        partial.display()
+                    ),
+                    error,
+                )
+            })?;
+            offset = 0;
         }
         let mut hasher = hash_prefix(&partial).await?;
         let mut url = initial_url;
@@ -574,6 +580,29 @@ mod tests {
         let id = queue.enqueue(job).await;
         let completed = queue.run(id, None).await.expect("download");
         assert_eq!(completed.downloaded_bytes, payload.len() as u64);
+        assert_eq!(tokio::fs::read(destination).await.expect("model"), payload);
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn oversized_partial_file_is_discarded_and_restarted() {
+        let payload = b"verified replacement";
+        let (url, server) = redirect_server(payload).await;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let destination = directory.path().join("model.bin");
+        let job = DownloadJob::new(
+            "model",
+            url,
+            &destination,
+            hex::encode(Sha256::digest(payload)),
+            Some(payload.len() as u64),
+        );
+        tokio::fs::write(job.partial_path(), vec![0_u8; payload.len() + 100])
+            .await
+            .expect("oversized partial fixture");
+        let queue = DownloadQueue::allow_insecure_local_for_tests();
+        let id = queue.enqueue(job).await;
+        queue.run(id, None).await.expect("restarted download");
         assert_eq!(tokio::fs::read(destination).await.expect("model"), payload);
         server.await.expect("server task");
     }

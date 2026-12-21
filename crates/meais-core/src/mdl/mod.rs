@@ -6,6 +6,7 @@ pub mod onnx_prebuilt;
 pub mod repair;
 pub mod safety;
 pub mod store;
+pub mod suite_download;
 pub mod suite_index;
 pub mod types;
 pub mod users;
@@ -38,6 +39,9 @@ pub use repair::{
 };
 pub use safety::{validate_download_url, SafetyPolicy, UrlGuard, DEFAULT_HOST_SUFFIXES};
 pub use store::{InstalledModel, ModelCatalog, ModelFolderView, ModelStore};
+pub use suite_download::{
+    resolve_hf_remote_path, resolve_suite_file_with, SuiteRemoteFile, SuiteSourceResolver,
+};
 pub use suite_index::{
     model_fit, ModelFit, SuiteCatalog, SuiteIndex, SuiteIndexEntry, SuiteMirror, SuiteMirrorKind,
     SuiteModel, SuiteModelDescriptor, SuiteModelFile, SuiteTier,

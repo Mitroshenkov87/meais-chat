@@ -33,12 +33,12 @@ pub async fn ensure_ffmpeg(cancellation: CancellationToken) -> Result<PathBuf> {
 }
 
 pub async fn ensure_ffmpeg_at(tools: PathBuf, cancellation: CancellationToken) -> Result<PathBuf> {
-    if let Some(program) = discover_ffmpeg(&tools) {
+    if let Some(program) = discover_ffmpeg(&tools).filter(|_| discover_ffprobe(&tools).is_some()) {
         return Ok(program);
     }
     let lock = INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let _guard = lock.lock().await;
-    if let Some(program) = discover_ffmpeg(&tools) {
+    if let Some(program) = discover_ffmpeg(&tools).filter(|_| discover_ffprobe(&tools).is_some()) {
         return Ok(program);
     }
     if cancellation.is_cancelled() {
@@ -93,8 +93,28 @@ pub fn discover_ffmpeg(tools: &Path) -> Option<PathBuf> {
     discover_ffmpeg_with(tools, path.as_deref(), &common_ffmpeg_paths())
 }
 
+pub fn discover_ffprobe(tools: &Path) -> Option<PathBuf> {
+    let path = env::var_os("PATH");
+    let common = common_ffmpeg_paths()
+        .into_iter()
+        .map(|mut path| {
+            path.set_file_name(ffprobe_program());
+            path
+        })
+        .collect::<Vec<_>>();
+    discover_program_with(tools, path.as_deref(), &common, ffprobe_program())
+}
+
 fn discover_ffmpeg_with(tools: &Path, path: Option<&OsStr>, common: &[PathBuf]) -> Option<PathBuf> {
-    let program = ffmpeg_program();
+    discover_program_with(tools, path, common, ffmpeg_program())
+}
+
+fn discover_program_with(
+    tools: &Path,
+    path: Option<&OsStr>,
+    common: &[PathBuf],
+    program: &str,
+) -> Option<PathBuf> {
     let installed = tools.join(program);
     if installed.is_file() {
         return Some(installed);
@@ -131,6 +151,14 @@ fn ffmpeg_program() -> &'static str {
         "ffmpeg.exe"
     } else {
         "ffmpeg"
+    }
+}
+
+fn ffprobe_program() -> &'static str {
+    if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
     }
 }
 
@@ -202,35 +230,39 @@ fn install_archive(
         .map_err(|error| DubbingError::io(format!("creating {}", staging.display()), error))?;
     extract_archive(archive, staging, asset)?;
     let root = staging.join(asset.archive_root);
-    let source_binary = root.join("bin").join(ffmpeg_program());
-    let source_license = root.join("LICENSE.txt");
-    let staged_binary = staging.join(ffmpeg_program());
-    copy_file(&source_binary, &staged_binary)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755)).map_err(
-            |error| {
+    for program in [ffmpeg_program(), ffprobe_program()] {
+        let source_binary = root.join("bin").join(program);
+        let staged_binary = staging.join(program);
+        copy_file(&source_binary, &staged_binary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755)).map_err(
+                |error| {
+                    DubbingError::io(
+                        format!("making {} executable", staged_binary.display()),
+                        error,
+                    )
+                },
+            )?;
+        }
+        let installed = tools.join(program);
+        if !installed.is_file() {
+            fs::rename(&staged_binary, &installed).map_err(|error| {
                 DubbingError::io(
-                    format!("making {} executable", staged_binary.display()),
+                    format!(
+                        "installing media tool from {} to {}",
+                        staged_binary.display(),
+                        installed.display()
+                    ),
                     error,
                 )
-            },
-        )?;
+            })?;
+        }
     }
+    let source_license = root.join("LICENSE.txt");
     copy_file(&source_license, &tools.join("ffmpeg-LICENSE.txt"))?;
-    let installed = tools.join(ffmpeg_program());
-    fs::rename(&staged_binary, &installed).map_err(|error| {
-        DubbingError::io(
-            format!(
-                "installing ffmpeg from {} to {}",
-                staged_binary.display(),
-                installed.display()
-            ),
-            error,
-        )
-    })?;
-    Ok(installed)
+    Ok(tools.join(ffmpeg_program()))
 }
 
 fn copy_file(source: &Path, destination: &Path) -> Result<()> {
@@ -251,6 +283,7 @@ fn extract_archive(archive: &Path, staging: &Path, asset: FfmpegAsset) -> Result
         .arg("-C")
         .arg(staging)
         .arg(format!("{}/bin/ffmpeg", asset.archive_root))
+        .arg(format!("{}/bin/ffprobe", asset.archive_root))
         .arg(format!("{}/LICENSE.txt", asset.archive_root))
         .output()
         .map_err(|error| DubbingError::io("running tar to unpack the ffmpeg download", error))?;
@@ -272,14 +305,17 @@ fn extract_archive(archive: &Path, staging: &Path, asset: FfmpegAsset) -> Result
         .map_err(|error| DubbingError::io(format!("opening {}", archive.display()), error))?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|error| DubbingError::parse("ffmpeg ZIP archive", error.to_string()))?;
-    let binary_member = format!("{}/bin/ffmpeg.exe", asset.archive_root);
+    let binary_members = [
+        format!("{}/bin/ffmpeg.exe", asset.archive_root),
+        format!("{}/bin/ffprobe.exe", asset.archive_root),
+    ];
     let license_member = format!("{}/LICENSE.txt", asset.archive_root);
     for index in 0..zip.len() {
         let mut entry = zip
             .by_index(index)
             .map_err(|error| DubbingError::parse("ffmpeg ZIP archive", error.to_string()))?;
         let name = entry.name().replace('\\', "/");
-        if name != binary_member && name != license_member {
+        if !binary_members.contains(&name) && name != license_member {
             continue;
         }
         let destination = staging.join(name);

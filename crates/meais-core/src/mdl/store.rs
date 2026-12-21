@@ -207,19 +207,7 @@ impl ModelStore {
                 return Ok(direct);
             }
         }
-        let mut matches = self
-            .list_installed()?
-            .into_iter()
-            .filter(|installed| installed.descriptor.id == model_id);
-        let first = matches
-            .next()
-            .ok_or_else(|| MeaisError::ModelNotFound(model_id.into()))?;
-        if matches.next().is_some() {
-            return Err(MeaisError::InvalidDescriptor(format!(
-                "model `{model_id}` is installed in more than one directory"
-            )));
-        }
-        Ok(first.root)
+        Err(MeaisError::ModelNotFound(model_id.into()))
     }
 
     pub fn read_model(&self, model_id: &str) -> Result<ModelDescriptor> {
@@ -363,4 +351,52 @@ fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     fs::write(path, bytes)
         .map_err(|error| MeaisError::io(format!("writing {}", path.display()), error))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::ModelStore;
+
+    #[test]
+    fn model_resolution_never_uses_another_variants_folder() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = ModelStore::new(directory.path());
+        let other = directory.path().join("z-image-turbo");
+        std::fs::create_dir_all(&other).expect("other variant");
+        std::fs::write(
+            other.join("meais-model.json"),
+            serde_json::to_vec(&json!({
+                "schema": "meais-model/1",
+                "id": "z-image-turbo-bf16-16gb",
+                "name": "Wrong variant folder",
+                "version": "1",
+                "kind": "diffusion",
+                "license": {"spdx": "apache-2.0"},
+                "files": [{
+                    "path": "weights.safetensors",
+                    "sha256": "ab".repeat(32),
+                    "size_bytes": 1
+                }]
+            }))
+            .expect("descriptor"),
+        )
+        .expect("descriptor file");
+        assert!(store.resolve_model_path("z-image-turbo-bf16-16gb").is_err());
+
+        let direct = directory.path().join("z-image-turbo-bf16-16gb");
+        std::fs::create_dir_all(&direct).expect("direct variant");
+        std::fs::copy(
+            other.join("meais-model.json"),
+            direct.join("meais-model.json"),
+        )
+        .expect("direct descriptor");
+        assert_eq!(
+            store
+                .resolve_model_path("z-image-turbo-bf16-16gb")
+                .expect("direct model"),
+            direct
+        );
+    }
 }
