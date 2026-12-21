@@ -283,7 +283,20 @@ class DubbingWorkerTests(unittest.TestCase):
         self.assertEqual(qwen.Qwen3ASRModel.from_pretrained.call_args.kwargs["dtype"], "bf16")
         self.assertEqual(model.model.devices, ["cpu"])
 
-    def test_missing_separation_passes_through_real_audio_without_accompaniment(self):
+    def test_unavailable_selected_separation_model_fails_without_outputs(self):
+        vocals = self.root / "vocals.wav"
+        accompaniment = self.root / "accompaniment.wav"
+        with self.assertRaisesRegex(DomainError, "tiger-dnr.*no output was written"):
+            dubbing_worker.stem_separate("request", {
+                "model_id": "tiger-dnr",
+                "input_audio": str(self.root / "source.wav"),
+                "vocals_output": str(vocals),
+                "accompaniment_output": str(accompaniment),
+            })
+        self.assertFalse(vocals.exists())
+        self.assertFalse(accompaniment.exists())
+
+    def test_no_separation_model_selected_passes_through_real_audio_without_accompaniment(self):
         source = self.root / "source.wav"
         with wave.open(str(source), "wb") as audio:
             audio.setnchannels(1)

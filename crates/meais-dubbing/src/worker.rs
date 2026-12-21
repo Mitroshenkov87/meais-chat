@@ -127,7 +127,7 @@ impl DubbingWorkerBridge {
         request: StemSeparateRequest,
         cancellation: CancellationToken,
     ) -> Result<StemSeparateResponse> {
-        validate_model_id(&request.model_id)?;
+        validate_stem_separation_model_id(&request.model_id)?;
         validate_path("stem separation input", &request.input_audio)?;
         validate_path("vocals output", &request.vocals_output)?;
         validate_path("accompaniment output", &request.accompaniment_output)?;
@@ -374,14 +374,22 @@ impl DubbingWorkerBridge {
         if cancellation.is_cancelled() {
             return Err(DubbingError::Cancelled);
         }
+        let envelope_model_id = if model_id.is_empty() {
+            None
+        } else {
+            Some(model_id.into())
+        };
+        let lock_model_id = envelope_model_id
+            .clone()
+            .unwrap_or_else(|| "original-audio-passthrough".into());
         let envelope = WorkerEnvelope::request(WorkerRequest {
             operation: operation.into(),
-            model_id: Some(model_id.into()),
+            model_id: envelope_model_id,
             input: serde_json::to_value(request)?,
             parameters,
         });
         let mut spec = self.spec.clone();
-        spec.model_id = Some(model_id.into());
+        spec.model_id = Some(lock_model_id);
         spec.requires_gpu = true;
         let supervisor = WorkerSupervisor::new(spec).with_gpu_lock(self.gpu_lock.clone());
         let mut handle = supervisor.spawn(envelope).await?;
@@ -460,6 +468,14 @@ fn validate_model_id(model_id: &str) -> Result<()> {
     })
 }
 
+fn validate_stem_separation_model_id(model_id: &str) -> Result<()> {
+    if model_id.is_empty() {
+        Ok(())
+    } else {
+        validate_model_id(model_id)
+    }
+}
+
 fn validate_path(kind: &str, path: &PathBuf) -> Result<()> {
     if path.as_os_str().is_empty() {
         Err(DubbingError::invalid_input(
@@ -483,8 +499,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DubbingWorkerBridge, StemSeparateRequest, StemSeparateResponse, SynthesizeTtsRequest,
-        TimeStretchAlignRequest, TimeStretchAlignResponse, TranslateRequest,
+        validate_stem_separation_model_id, DubbingWorkerBridge, StemSeparateRequest,
+        StemSeparateResponse, SynthesizeTtsRequest, TimeStretchAlignRequest,
+        TimeStretchAlignResponse, TranslateRequest,
     };
     use crate::{
         audio::{read_wav, write_wav, WavAudio},
@@ -513,6 +530,13 @@ mod tests {
         });
         assert_eq!(envelope.protocol, WORKER_PROTOCOL);
         assert!(matches!(envelope.message, WorkerMessage::Request(_)));
+    }
+
+    #[test]
+    fn empty_stem_separation_model_id_passes_validation() {
+        validate_stem_separation_model_id("").expect("empty separation model selects passthrough");
+        validate_stem_separation_model_id("tiger-dnr").expect("selected separation model");
+        assert!(validate_stem_separation_model_id("not valid").is_err());
     }
 
     #[test]

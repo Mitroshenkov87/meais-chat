@@ -47,8 +47,19 @@ def _object(data, name):
 
 
 def _tiger_separate(request_id, data, model_id):
-    if force_cpu() or not has_torch() or not has_package("look2hear") or not resolve_model_files(model_id, (".json", ".safetensors")):
-        return None
+    missing = []
+    if force_cpu():
+        missing.append("CPU-only mode")
+    if not has_torch():
+        missing.append("torch")
+    if not has_package("look2hear"):
+        missing.append("look2hear package")
+    if not resolve_model_files(model_id, (".json", ".safetensors")):
+        missing.append("model files")
+    if missing:
+        raise DomainError(
+            f"stem separation model `{model_id}` cannot run ({', '.join(missing)}); no output was written"
+        )
     try:
         import numpy as np
         import torch
@@ -95,6 +106,10 @@ def stem_separate(request_id, data, parameters=None):
     model_id = request_model_id(data, parameters, "model_id", default="")
     real = _tiger_separate(request_id, data, model_id) if model_id else None
     if real is None:
+        if model_id:
+            raise DomainError(
+                f"stem separation model `{model_id}` is unavailable; no output was written"
+            )
         emit_progress(request_id, 0.25, "separating", "original audio passthrough; no separation model selected")
         samples, rate = read_audio_samples(data.get("input_audio"), 44100)
         write_wav_samples(vocals, samples, rate)
