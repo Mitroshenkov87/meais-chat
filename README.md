@@ -2,7 +2,7 @@
 
 **MEAIS** (*making everything ai soft*) **Chat** is a unified, local-first AI desktop combine built in Rust.
 
-> **Status — Active Early Code Migration:** This repository is currently in active early Rust architecture and code construction. There are **no prebuilt binaries, builds, or installers yet**. Modules are being assembled across the workspace before entering the build, testing, and parity verification phase.
+> **Working area.** MEAIS Chat is being built here now. This repository is a work in progress, not a finished release.
 
 ## What MEAIS Chat Combines
 
