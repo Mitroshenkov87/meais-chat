@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::automode::{FULL_PRECISION_TURBO_MODEL, TURBO_16GB_MODEL, TURBO_BF16_MODEL};
+use crate::automode::{
+    BF16_RAM_MIN_MB, FULL_PRECISION_TURBO_MODEL, TURBO_16GB_MODEL, TURBO_BF16_MODEL,
+};
 use crate::hardware::HardwareProfile;
 use crate::mdl::{
     LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelStore, SuiteCatalog, SuiteMirror,
@@ -130,7 +132,7 @@ pub struct SetupRecommendation {
     pub notes: Vec<String>,
 }
 
-pub fn recommend_for_vram(total_vram_mb: u64) -> SetupRecommendation {
+pub fn recommend_for_vram(total_vram_mb: u64, total_ram_mb: u64) -> SetupRecommendation {
     const GIB_MB: u64 = 1024;
     let (tier, image_model_id, image_precision, image_steps, cpu_offload, tier_note) =
         if total_vram_mb < 16 * GIB_MB {
@@ -151,14 +153,23 @@ pub fn recommend_for_vram(total_vram_mb: u64) -> SetupRecommendation {
                 false,
                 "The 16 GB Z-Image-Turbo preset fits 16 GB and leaves room for the existing chat and dubbing defaults when sections run one at a time.",
             )
-        } else {
+        } else if total_ram_mb >= BF16_RAM_MIN_MB {
             (
                 VramTier::AtLeast24,
                 TURBO_BF16_MODEL,
                 "bf16",
                 8,
                 false,
-                "24 GB selects the BF16 Z-Image-Turbo transformer with the FP8 text encoder for better quality; components remain staged between RAM and VRAM.",
+                "24 GB VRAM and at least 64 GB system RAM select the BF16 Z-Image-Turbo transformer with the FP8 text encoder for better quality; components remain staged between RAM and VRAM.",
+            )
+        } else {
+            (
+                VramTier::AtLeast24,
+                TURBO_16GB_MODEL,
+                "fp8",
+                8,
+                false,
+                "24 GB VRAM with less than 64 GB system RAM selects the FP8 Z-Image-Turbo preset to avoid exhausting ordinary RAM during staging.",
             )
         };
     SetupRecommendation {
@@ -184,7 +195,8 @@ pub fn recommendation_for_profile(profile: Option<&HardwareProfile>) -> SetupRec
     let vram_mb = profile
         .and_then(|profile| profile.gpus.iter().map(|gpu| gpu.total_vram_mb).max())
         .unwrap_or(0);
-    recommend_for_vram(vram_mb)
+    let ram_mb = profile.map(|profile| profile.ram.total_mb).unwrap_or(0);
+    recommend_for_vram(vram_mb, ram_mb)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,27 +506,42 @@ mod tests {
 
     #[test]
     fn recommendations_cover_the_vram_tiers_and_exact_boundaries() {
-        assert_eq!(recommend_for_vram(0).tier, VramTier::Below16);
-        assert_eq!(recommend_for_vram(16 * 1024 - 1).tier, VramTier::Below16);
-        let sixteen = recommend_for_vram(16 * 1024);
+        assert_eq!(recommend_for_vram(0, 64 * 1024).tier, VramTier::Below16);
+        assert_eq!(
+            recommend_for_vram(16 * 1024 - 1, 64 * 1024).tier,
+            VramTier::Below16
+        );
+        let sixteen = recommend_for_vram(16 * 1024, 64 * 1024);
         assert_eq!(sixteen.tier, VramTier::From16To23);
         assert_eq!(sixteen.image_model_id, TURBO_16GB_MODEL);
         assert!(!sixteen.cpu_offload);
-        assert_eq!(recommend_for_vram(22 * 1024).tier, VramTier::From16To23);
-        assert_eq!(recommend_for_vram(22_999).tier, VramTier::From16To23);
-        assert_eq!(recommend_for_vram(23_000).tier, VramTier::AtLeast24);
-        assert_eq!(recommend_for_vram(23_028).tier, VramTier::AtLeast24);
-        let twenty_four = recommend_for_vram(24 * 1024);
+        assert_eq!(
+            recommend_for_vram(22 * 1024, 64 * 1024).tier,
+            VramTier::From16To23
+        );
+        assert_eq!(
+            recommend_for_vram(22_999, 64 * 1024).tier,
+            VramTier::From16To23
+        );
+        assert_eq!(
+            recommend_for_vram(23_000, 64 * 1024).tier,
+            VramTier::AtLeast24
+        );
+        assert_eq!(
+            recommend_for_vram(23_028, 64 * 1024).tier,
+            VramTier::AtLeast24
+        );
+        let twenty_four = recommend_for_vram(24 * 1024, 64 * 1024);
         assert_eq!(twenty_four.tier, VramTier::AtLeast24);
         assert_eq!(twenty_four.image_model_id, TURBO_BF16_MODEL);
         assert_eq!(twenty_four.image_precision, "bf16");
         assert!(twenty_four.notes[0].contains("BF16"));
 
         for recommendation in [
-            recommend_for_vram(8 * 1024),
-            recommend_for_vram(16 * 1024 - 1),
+            recommend_for_vram(8 * 1024, 64 * 1024),
+            recommend_for_vram(16 * 1024 - 1, 64 * 1024),
             sixteen.clone(),
-            recommend_for_vram(23_028),
+            recommend_for_vram(23_028, 64 * 1024),
             twenty_four,
         ] {
             assert_eq!(recommendation.chat_model_id, DEFAULT_CHAT_MODEL_ID);
@@ -528,10 +555,31 @@ mod tests {
             assert_ne!(recommendation.image_model_id, "z-image-turbo");
             assert_ne!(recommendation.image_model_id, "z-image");
         }
-        assert!(recommend_for_vram(12 * 1024).cpu_offload);
+        assert!(recommend_for_vram(12 * 1024, 64 * 1024).cpu_offload);
         assert_eq!(sixteen.image_steps, 8);
-        assert_eq!(recommend_for_vram(23_028).image_steps, 8);
-        assert_eq!(recommend_for_vram(8 * 1024).image_steps, 8);
+        assert_eq!(recommend_for_vram(23_028, 64 * 1024).image_steps, 8);
+        assert_eq!(recommend_for_vram(8 * 1024, 64 * 1024).image_steps, 8);
+    }
+
+    #[test]
+    fn recommendation_requires_64gb_ram_for_bf16() {
+        for (vram_mb, ram_mb, expected_model, expected_precision) in [
+            (24 * 1024, 32 * 1024, TURBO_16GB_MODEL, "fp8"),
+            (24 * 1024, 64 * 1024, TURBO_BF16_MODEL, "bf16"),
+            (16 * 1024, 64 * 1024, TURBO_16GB_MODEL, "fp8"),
+        ] {
+            let recommendation = recommend_for_vram(vram_mb, ram_mb);
+            assert_eq!(recommendation.image_model_id, expected_model);
+            assert_eq!(recommendation.image_precision, expected_precision);
+        }
+        assert_eq!(
+            recommend_for_vram(24 * 1024, BF16_RAM_MIN_MB - 1).image_model_id,
+            TURBO_16GB_MODEL
+        );
+        assert_eq!(
+            recommend_for_vram(24 * 1024, BF16_RAM_MIN_MB).image_model_id,
+            TURBO_BF16_MODEL
+        );
     }
 
     #[test]
@@ -586,7 +634,7 @@ mod tests {
         let paths = MeaisPaths::from_home(directory.path());
         let plan = model_download_plan_with(
             &paths,
-            &recommend_for_vram(16 * 1024),
+            &recommend_for_vram(16 * 1024, 64 * 1024),
             |descriptor, file| {
                 crate::mdl::resolve_suite_file_with(descriptor, file, |source| {
                     let revision = source.revision.as_deref().unwrap_or_default();
@@ -675,7 +723,7 @@ mod tests {
         let paths = MeaisPaths::from_home(directory.path());
         let plan = model_download_plan_with(
             &paths,
-            &recommend_for_vram(24 * 1024),
+            &recommend_for_vram(24 * 1024, 64 * 1024),
             |descriptor, file| {
                 crate::mdl::resolve_suite_file_with(descriptor, file, |source| {
                     let revision = source.revision.as_deref().unwrap_or_default();

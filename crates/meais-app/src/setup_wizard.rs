@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn recommendations_match_the_live_chat_and_dubbing_defaults() {
         for vram_mb in [8 * 1024, 16 * 1024, 24 * 1024] {
-            let recommendation = meais_core::setup::recommend_for_vram(vram_mb);
+            let recommendation = meais_core::setup::recommend_for_vram(vram_mb, 64 * 1024);
             assert_eq!(
                 recommendation.chat_model_id,
                 meais_chat_engine::DEFAULT_MODEL_ID

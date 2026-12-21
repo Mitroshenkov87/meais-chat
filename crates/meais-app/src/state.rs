@@ -254,6 +254,7 @@ pub enum AutomaticTask {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct AutomaticApplyKey {
     tier: HardwareTier,
+    total_ram_mb: u64,
     task: AutomaticTask,
     dataset_size: Option<usize>,
 }
@@ -513,6 +514,7 @@ impl AppState {
         };
         let key = AutomaticApplyKey {
             tier: capacity.tier(),
+            total_ram_mb: (capacity.total_ram_gib * 1024.0).round() as u64,
             task,
             dataset_size,
         };
@@ -527,8 +529,12 @@ impl AppState {
             .unwrap_or_default();
         match task {
             AutomaticTask::Canvas => {
-                let preset =
-                    generation_preset(capacity.tier(), capacity.memory_budget_gib(), &descriptors);
+                let preset = generation_preset(
+                    capacity.tier(),
+                    capacity.memory_budget_gib(),
+                    capacity.total_ram_gib,
+                    &descriptors,
+                );
                 self.right_panel.automatic_reason = preset.reason.clone();
                 self.right_panel.automatic_precision = preset.precision.into();
                 self.images.job.base_model_id = preset.model_id;
@@ -543,6 +549,7 @@ impl AppState {
                 let preset = lora_preset(
                     capacity.tier(),
                     capacity.memory_budget_gib(),
+                    capacity.total_ram_gib,
                     dataset_size,
                     &descriptors,
                 );
