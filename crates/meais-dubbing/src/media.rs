@@ -746,20 +746,18 @@ pub async fn run_command(
     let stdout_task = tokio::spawn(read_all(stdout));
     let stderr_task = tokio::spawn(read_all(stderr));
 
-    let status = loop {
-        tokio::select! {
-            _ = cancellation.cancelled() => {
-                child.kill().await.map_err(|error| {
-                    DubbingError::io(format!("killing {display}"), error)
-                })?;
-                let _ = child.wait().await;
-                return Err(DubbingError::Cancelled);
-            }
-            status = child.wait() => {
-                break status.map_err(|error| {
-                    DubbingError::io(format!("waiting for {display}"), error)
-                })?;
-            }
+    let status = tokio::select! {
+        _ = cancellation.cancelled() => {
+            child.kill().await.map_err(|error| {
+                DubbingError::io(format!("killing {display}"), error)
+            })?;
+            let _ = child.wait().await;
+            return Err(DubbingError::Cancelled);
+        }
+        status = child.wait() => {
+            status.map_err(|error| {
+                DubbingError::io(format!("waiting for {display}"), error)
+            })?
         }
     };
     let stdout = stdout_task.await??;

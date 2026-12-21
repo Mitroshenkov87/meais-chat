@@ -844,39 +844,35 @@ impl JobRuntime {
             .map(|active| active.parameters.clone())
             .unwrap_or(Value::Null);
         if let Some(active) = &mut self.ffmpeg {
-            loop {
-                match active.receiver.try_recv() {
-                    Ok(FfmpegEvent::Finished(result)) => {
-                        finished = true;
-                        match result {
-                            Ok(path) => {
-                                output = Some(path.clone());
-                                state.wizard.ffmpeg_path = Some(path);
-                                if let Some(progress) = &mut state.jobs.ffmpeg.progress {
-                                    progress.set_step("ffmpeg ready");
-                                    progress.complete(Instant::now());
-                                }
-                                state.success_toast("ffmpeg installation completed");
+            match active.receiver.try_recv() {
+                Ok(FfmpegEvent::Finished(result)) => {
+                    finished = true;
+                    match result {
+                        Ok(path) => {
+                            output = Some(path.clone());
+                            state.wizard.ffmpeg_path = Some(path);
+                            if let Some(progress) = &mut state.jobs.ffmpeg.progress {
+                                progress.set_step("ffmpeg ready");
+                                progress.complete(Instant::now());
                             }
-                            Err(error) => {
-                                state.dubbing.notice = Some(error.clone());
-                                if let Some(progress) = &mut state.jobs.ffmpeg.progress {
-                                    if error.to_ascii_lowercase().contains("cancel") {
-                                        progress.cancel(Instant::now());
-                                    } else {
-                                        history_error = Some(error.clone());
-                                        progress.fail(error, Instant::now());
-                                    }
+                            state.success_toast("ffmpeg installation completed");
+                        }
+                        Err(error) => {
+                            state.dubbing.notice = Some(error.clone());
+                            if let Some(progress) = &mut state.jobs.ffmpeg.progress {
+                                if error.to_ascii_lowercase().contains("cancel") {
+                                    progress.cancel(Instant::now());
+                                } else {
+                                    history_error = Some(error.clone());
+                                    progress.fail(error, Instant::now());
                                 }
                             }
                         }
-                        break;
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    disconnected = true;
                 }
             }
         }
