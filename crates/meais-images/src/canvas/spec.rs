@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::policy::AdultContext;
 use crate::{ImagesError, Result};
 
-pub const DEFAULT_BASE_MODEL_ID: &str = "z-image-turbo-fp8";
+pub const DEFAULT_BASE_MODEL_ID: &str = "z-image-turbo-bf16-16gb";
 pub const ENLARGE_CLI_PROGRAM: &str = "meais-enlarge-cli";
 pub const MAX_OUTPAINT_SIDE: u32 = 16_384;
 

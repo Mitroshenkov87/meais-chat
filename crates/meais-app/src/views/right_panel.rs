@@ -1,5 +1,5 @@
 use egui::{CollapsingHeader, Frame, Label, RichText, ScrollArea, TextEdit};
-use meais_core::automode::HardwareCapacity;
+use meais_core::automode::{HardwareCapacity, FULL_PRECISION_TURBO_MODEL};
 use meais_core::mdl::InstalledModel;
 use tokio::runtime::Runtime;
 
@@ -321,14 +321,23 @@ fn model_sources(
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for model in catalog.models.iter().filter(|model| {
-                                query.is_empty()
-                                    || model
-                                        .descriptor
-                                        .display_name
-                                        .to_ascii_lowercase()
-                                        .contains(&query)
-                                    || model.descriptor.id.to_ascii_lowercase().contains(&query)
-                                    || model.descriptor.task.to_ascii_lowercase().contains(&query)
+                                model.descriptor.id != FULL_PRECISION_TURBO_MODEL
+                                    && (query.is_empty()
+                                        || model
+                                            .descriptor
+                                            .display_name
+                                            .to_ascii_lowercase()
+                                            .contains(&query)
+                                        || model
+                                            .descriptor
+                                            .id
+                                            .to_ascii_lowercase()
+                                            .contains(&query)
+                                        || model
+                                            .descriptor
+                                            .task
+                                            .to_ascii_lowercase()
+                                            .contains(&query))
                             }) {
                                 let download = jobs
                                     .downloads

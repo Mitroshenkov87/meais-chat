@@ -14,18 +14,25 @@ pub struct ModelSpec {
 
 pub const MODELS: &[ModelSpec] = &[
     ModelSpec {
-        id: "z-image-turbo",
-        title: "Z-Image-Turbo",
+        id: "z-image-turbo-bf16-16gb",
+        title: "Z-Image-Turbo FP8 (16 GB)",
         licence: Some("Apache-2.0"),
         default: true,
-        summary: "The default model for generation (distilled Turbo).",
+        summary: "The optimized default model for generation and new LoRA training.",
+    },
+    ModelSpec {
+        id: "z-image-turbo-bf16",
+        title: "Z-Image-Turbo BF16 (24 GB)",
+        licence: Some("Apache-2.0"),
+        default: false,
+        summary: "The BF16 transformer and FP8 text encoder preset for 24 GB generation and new LoRA training.",
     },
     ModelSpec {
         id: "z-image",
         title: "Z-Image",
         licence: None,
         default: false,
-        summary: "Optional download; the LoRA training base for the Z-Image family.",
+        summary: "Optional full-precision base for explicit LoRA training and continuation.",
     },
 ];
 
@@ -40,11 +47,14 @@ pub fn list_models() -> &'static [ModelSpec] {
 }
 
 pub fn default_model() -> &'static str {
-    "z-image-turbo"
+    "z-image-turbo-bf16-16gb"
 }
 
 pub fn select_quant(model: &str, budget_gb: f64, mode: ModelMode) -> Result<&'static str> {
-    if !matches!(model, "moss" | "z-image" | "z-image-turbo") {
+    if !matches!(
+        model,
+        "moss" | "z-image" | "z-image-turbo" | "z-image-turbo-bf16" | "z-image-turbo-bf16-16gb"
+    ) {
         return Err(MeaisError::InvalidModelSelection(format!(
             "unknown model {model:?}"
         )));
@@ -81,7 +91,7 @@ pub fn select_quant_for_mode(model: &str, budget_gb: f64, mode: &str) -> Result<
 pub fn model_peak_gb(model: &str, mode: ModelMode, quant: &str) -> Option<f64> {
     let model_offset = match model {
         "moss" => 0.0,
-        "z-image" | "z-image-turbo" => -0.5,
+        "z-image" | "z-image-turbo" | "z-image-turbo-bf16" | "z-image-turbo-bf16-16gb" => -0.5,
         _ => return None,
     };
     let peak = match (mode, quant) {
@@ -103,7 +113,9 @@ pub fn normalize_base(tag: Option<&str>) -> Result<&'static str> {
         return Ok("z-image");
     };
     match tag.trim().to_ascii_lowercase().as_str() {
-        "" | "z-image" | "z-image-turbo" => Ok("z-image"),
+        "" | "z-image" | "z-image-turbo" | "z-image-turbo-bf16" | "z-image-turbo-bf16-16gb" => {
+            Ok("z-image")
+        }
         "moss" => Ok("moss"),
         _ => Err(MeaisError::InvalidModelSelection(format!(
             "unknown base tag {tag:?}"
@@ -113,7 +125,7 @@ pub fn normalize_base(tag: Option<&str>) -> Result<&'static str> {
 
 pub fn lora_base_matches(lora_base: Option<&str>, model: &str) -> Result<bool> {
     let family = match model {
-        "z-image" | "z-image-turbo" => "z-image",
+        "z-image" | "z-image-turbo" | "z-image-turbo-bf16" | "z-image-turbo-bf16-16gb" => "z-image",
         "moss" => "moss",
         _ => {
             return Err(MeaisError::InvalidModelSelection(format!(
@@ -136,10 +148,10 @@ mod tests {
         let models = list_models();
         assert_eq!(
             models.iter().map(|model| model.id).collect::<Vec<_>>(),
-            vec!["z-image-turbo", "z-image"]
+            vec!["z-image-turbo-bf16-16gb", "z-image-turbo-bf16", "z-image"]
         );
         assert_eq!(models.iter().filter(|model| model.default).count(), 1);
-        assert_eq!(default_model(), "z-image-turbo");
+        assert_eq!(default_model(), "z-image-turbo-bf16-16gb");
         assert_eq!(models[0].licence, Some("Apache-2.0"));
         assert_eq!(MEMORY_BUDGET_GB, 14.0);
         assert_eq!(QUANT_ORDER, &["bf16", "fp8", "int8", "nf4"]);
@@ -147,7 +159,13 @@ mod tests {
 
     #[test]
     fn default_budget_selects_best_fitting_quant() {
-        for model in ["moss", "z-image", "z-image-turbo"] {
+        for model in [
+            "moss",
+            "z-image",
+            "z-image-turbo",
+            "z-image-turbo-bf16",
+            "z-image-turbo-bf16-16gb",
+        ] {
             assert_eq!(
                 select_quant(model, MEMORY_BUDGET_GB, ModelMode::Generate)
                     .expect("generation quant"),
@@ -177,6 +195,14 @@ mod tests {
         assert_eq!(normalize_base(Some(" ")).expect("empty"), "z-image");
         assert_eq!(
             normalize_base(Some("Z-Image-Turbo")).expect("Turbo"),
+            "z-image"
+        );
+        assert_eq!(
+            normalize_base(Some("z-image-turbo-bf16")).expect("BF16 Turbo"),
+            "z-image"
+        );
+        assert_eq!(
+            normalize_base(Some("z-image-turbo-bf16-16gb")).expect("optimized Turbo"),
             "z-image"
         );
         assert_eq!(normalize_base(Some("MOSS")).expect("other family"), "moss");

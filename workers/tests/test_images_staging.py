@@ -386,10 +386,11 @@ class GenerationStagingTests(unittest.TestCase):
         self.assertEqual(denoising["transformer"], "cuda")
         self.assertEqual(denoising["text_encoder"], "cpu")
         self.assertEqual(denoising["vae"], "cpu")
+        self.assertTrue(all(device == "cuda" for name, device in pipe.events if name == "transformer"))
         self.assertEqual(denoised["transformer"], "cpu")
         self.assertEqual(denoised["vae"], "cuda")
         self.assertEqual(denoised["text_encoder"], "cpu")
-        self.assertEqual(info["memory"], "pinned")
+        self.assertEqual(info["memory"], "on_demand")
         self.assertEqual(pipe.devices(), {name: "cpu" for name in pipe.devices()})
         self.assertEqual(pipe.transformer.to_calls.count(("cuda", True)), 1)
         self.assertFalse(pipe.transformer.pre_hooks)
@@ -397,6 +398,13 @@ class GenerationStagingTests(unittest.TestCase):
         self.assertFalse(pipe.vae.encoder.pre_hooks)
         self.assertFalse(pipe.vae.decoder.pre_hooks)
         self.assertNotIn("encode_prompt", pipe.__dict__)
+
+    def test_denoiser_moves_once_across_multiple_steps(self):
+        pipe = FakePipeline()
+        with stage.ModelStaging(pipe, FakeTorch()):
+            pipe(prompt="hello")
+            self.assertEqual(pipe.transformer.forward_calls, 2)
+            self.assertEqual(pipe.transformer.to_calls, [("cuda", True), ("cpu", True)])
 
     def test_execution_device_is_cuda_only_during_staged_call(self):
         pipe = FakePipeline()
@@ -410,10 +418,12 @@ class GenerationStagingTests(unittest.TestCase):
         self.assertEqual(pipe.execution_devices, ["cuda"])
         self.assertEqual(pipe._execution_device, "cpu")
 
-    def test_prefetch_pins_pageable_cpu_weights_without_repinning_prepared_weights(self):
+    def test_prefetch_pins_only_on_demand_without_repinning_prepared_weights(self):
         pipe = FakePipeline()
         with stage.ModelStaging(pipe, FakeTorch()) as parking:
             data = pipe.transformer.parameters_list[0].data
+            self.assertEqual(len(data.pin_calls), 0)
+            parking.prefetch("transformer")
             self.assertEqual(len(data.pin_calls), 1)
             parking.prefetch("transformer")
             self.assertEqual(len(data.pin_calls), 1)
@@ -444,11 +454,23 @@ class GenerationStagingTests(unittest.TestCase):
         pipe = FakePipeline()
         with mock.patch.object(stage, "available_ram_bytes", return_value=0):
             with stage.ModelStaging(pipe, FakeTorch()) as parking:
+                pipe()
                 info = parking.staging_info()
         self.assertEqual(info["memory"], "pageable")
         self.assertIn("host RAM is insufficient", info["reason"])
         self.assertEqual(info["disk_reloads"], 0)
         self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+
+    def test_pinning_preserves_host_ram_headroom(self):
+        pipe = FakePipeline()
+        available = pipe.transformer.parameters_list[0].data.nbytes + stage.HOST_RAM_PIN_RESERVE - 1
+        with mock.patch.object(stage, "available_ram_bytes", return_value=available):
+            with stage.ModelStaging(pipe, FakeTorch()) as parking:
+                parking.prefetch("transformer")
+                info = parking.staging_info()
+                self.assertFalse(pipe.transformer.parameters_list[0].data.is_pinned())
+        self.assertEqual(info["memory"], "pageable")
+        self.assertIn("preserving 1 GiB", info["reason"])
 
     def test_error_removes_hooks_and_returns_components_to_cpu(self):
         pipe = FakePipeline()
@@ -557,6 +579,7 @@ class TrainingStagingTests(unittest.TestCase):
         original_call = pipe.transformer.__call__
 
         def checked_call(noisy, _timestep, encoder_hidden_states=None, return_dict=False):
+            self.assertEqual(pipe._execution_device, "cuda")
             self.assertEqual(pipe.vae.device, "cpu")
             self.assertEqual(pipe.text_encoder.device, "cpu")
             self.assertEqual(pipe.text_encoder_2.device, "cpu")
@@ -571,13 +594,15 @@ class TrainingStagingTests(unittest.TestCase):
 
         self.assertEqual(loss, 0.25)
         self.assertEqual(load_dtypes, ["bfloat16"])
-        self.assertEqual(info["mode"], "resident")
-        self.assertEqual(info["memory"], "pinned")
+        self.assertEqual(info["mode"], "staged")
+        self.assertEqual(info["memory"], "on_demand")
         self.assertEqual(pipe.transformer.parameters_list[-1].dtype, "float32")
         self.assertTrue(saved)
         network_events = [event for event in pipe.events if event[0] == "transformer"]
         self.assertEqual(len(network_events), 2)
         self.assertTrue(all(device == "cuda" for _name, device in network_events))
+        self.assertEqual(pipe.transformer.to_calls.count(("cuda", True)), 1)
+        self.assertEqual(pipe.transformer.to_calls.count(("cpu", True)), 1)
         self.assertTrue(all(call[0] == "cpu" for call in pipe.vae.to_calls[-1:]))
         self.assertTrue(any(source == "cuda" and target == "cpu" and non_blocking for source, target, _before, _after, non_blocking in pipe.text_encoder.parameters_list[0].data.transfers))
         self.assertIn(("cuda", "cpu", "bfloat16", "bfloat16", True), pipe.sample_transfers)
@@ -626,9 +651,10 @@ class TierTests(unittest.TestCase):
     def test_vram_tiers_and_fit(self):
         self.assertEqual(stage.select_staging_mode(12 * GIB, 4 * GIB), "staged")
         self.assertEqual(stage.select_staging_mode(16 * GIB, 4 * GIB), "staged")
-        self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "resident")
+        self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "staged")
         self.assertEqual(stage.select_staging_mode(24 * GIB, 20 * GIB), "staged")
-        self.assertEqual(stage.select_staging_mode(48 * GIB, 40 * GIB), "resident")
+        self.assertEqual(stage.select_staging_mode(48 * GIB, 40 * GIB), "staged")
+        self.assertEqual(stage.select_staging_mode(None, 0), "staged")
 
     def test_environment_override(self):
         with mock.patch.dict(stage.os.environ, {"MEAIS_IMAGE_STAGING": "resident"}):
@@ -636,7 +662,7 @@ class TierTests(unittest.TestCase):
         with mock.patch.dict(stage.os.environ, {"MEAIS_IMAGE_STAGING": "staged"}):
             self.assertEqual(stage.select_staging_mode(48 * GIB, 1 * GIB), "staged")
         with mock.patch.dict(stage.os.environ, {"MEAIS_IMAGE_STAGING": "auto"}):
-            self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "resident")
+            self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "staged")
 
 
 if __name__ == "__main__":

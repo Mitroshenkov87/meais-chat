@@ -3,9 +3,7 @@ import os
 from contextlib import contextmanager
 
 GIB = 1024 ** 3
-VRAM_HEADROOM = GIB
-ACTIVATION_RESERVE = 4 * GIB
-LOW_VRAM_LIMIT = 23 * GIB
+HOST_RAM_PIN_RESERVE = GIB
 
 _COMPONENT_NAMES = (
     "text_encoder",
@@ -117,16 +115,11 @@ def text_encoder_names(pipe):
     return [name for name in pipeline_components(pipe) if name.startswith("text_encoder")]
 
 
-def select_staging_mode(total_vram, weight_bytes, override=None):
+def select_staging_mode(_total_vram, _weight_bytes, override=None):
     override = (override or os.environ.get("MEAIS_IMAGE_STAGING", "auto")).strip().lower()
-    if override == "staged":
-        return "staged"
     if override == "resident":
         return "resident"
-    if total_vram is None or total_vram < LOW_VRAM_LIMIT:
-        return "staged"
-    required = int(weight_bytes) + VRAM_HEADROOM + ACTIVATION_RESERVE
-    return "resident" if required <= total_vram else "staged"
+    return "staged"
 
 
 def total_vram_bytes(torch):
@@ -191,9 +184,10 @@ class ModelStaging:
             self.prepare()
             if self.mode == "resident":
                 self.stage(*self.components)
-            elif self.generation:
+            else:
                 self._force_cuda_execution_device()
-                self._install_generation_hooks()
+                if self.generation:
+                    self._install_generation_hooks()
             return self
         except Exception:
             self.close()
@@ -210,8 +204,9 @@ class ModelStaging:
         return info
 
     def prepare(self):
-        for name in self.components:
-            self._pin_component(name)
+        if self.mode == "resident":
+            for name in self.components:
+                self._pin_component(name)
         self._update_memory_info()
 
     def prefetch(self, *names):
@@ -274,6 +269,8 @@ class ModelStaging:
             return
         if not force and device == "cpu" and name not in self._gpu:
             return
+        if device == "cuda":
+            self._pin_component(name)
         moved = component.to(device, non_blocking=True)
         if moved is not None and moved is not component:
             self.components[name] = moved
@@ -282,9 +279,8 @@ class ModelStaging:
             self._gpu.add(name)
         else:
             self._gpu.discard(name)
+            self._pinned.discard(name)
             if self._active and not self._closing:
-                self._pinned.discard(name)
-                self._pin_component(name)
                 self._update_memory_info()
 
     def pin_tensor(self, tensor, name):
@@ -295,8 +291,8 @@ class ModelStaging:
             return tensor
         size = tensor_nbytes(tensor)
         available = available_ram_bytes()
-        if size and available is not None and available < size:
-            self._reason(f"host RAM is insufficient to pin {name}; the cached tensor remains in pageable RAM")
+        if size and available is not None and available < size + HOST_RAM_PIN_RESERVE:
+            self._reason(f"host RAM is insufficient to pin {name} while preserving {HOST_RAM_PIN_RESERVE // GIB} GiB available; the cached tensor remains in pageable RAM")
             return tensor
         pin = getattr(tensor, "pin_memory", None)
         if not callable(pin):
@@ -323,9 +319,9 @@ class ModelStaging:
                 continue
             size = tensor_nbytes(data)
             available = available_ram_bytes()
-            if size and available is not None and available < size:
+            if size and available is not None and available < size + HOST_RAM_PIN_RESERVE:
                 complete = False
-                self._reason(f"host RAM is insufficient to pin {name}.{tensor_name}; weights remain resident in pageable RAM")
+                self._reason(f"host RAM is insufficient to pin {name}.{tensor_name} while preserving {HOST_RAM_PIN_RESERVE // GIB} GiB available; weights remain resident in pageable RAM")
                 continue
             pin = getattr(data, "pin_memory", None)
             if not callable(pin):
@@ -362,7 +358,12 @@ class ModelStaging:
             self._reasons.append(reason)
 
     def _update_memory_info(self):
-        self._info["memory"] = "pageable" if self._reasons or set(self.components) - self._pinned else "pinned"
+        if self._reasons:
+            self._info["memory"] = "pageable"
+        elif self.mode == "staged":
+            self._info["memory"] = "on_demand"
+        else:
+            self._info["memory"] = "pageable" if set(self.components) - self._pinned else "pinned"
         self._info["reason"] = "; ".join(self._reasons) or None
 
     def _install_generation_hooks(self):
@@ -385,8 +386,6 @@ class ModelStaging:
             self._hook(getattr(vae, "encoder", None), "register_forward_hook", lambda *_args: self.prefetch(denoiser_name(self.pipe)))
             self._hook(getattr(vae, "decoder", None), "register_forward_pre_hook", lambda *_args: self._before_decode())
             self._hook(getattr(vae, "decoder", None), "register_forward_hook", lambda *_args: self.offload("vae"))
-        if denoiser:
-            self.prefetch(denoiser)
 
     def _before_encode(self, names):
         self.stage(*names)

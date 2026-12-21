@@ -7,10 +7,12 @@ use crate::mdl::suite_index::SuiteModelDescriptor;
 pub const VRAM_8_GIB_MB: u64 = 8 * 1024;
 pub const VRAM_12_GIB_MB: u64 = 12 * 1024;
 pub const VRAM_16_GIB_MB: u64 = 16 * 1024;
+pub const VRAM_24_MIN_MB: u64 = 23_000;
 pub const LOW_RAM_THRESHOLD_MB: u64 = 8 * 1024;
-pub const LORA_BASE_MODEL: &str = "z-image";
-pub const TURBO_MODEL: &str = "z-image-turbo";
 pub const TURBO_16GB_MODEL: &str = "z-image-turbo-bf16-16gb";
+pub const TURBO_BF16_MODEL: &str = "z-image-turbo-bf16";
+pub const LORA_BASE_MODEL: &str = TURBO_16GB_MODEL;
+pub const FULL_PRECISION_TURBO_MODEL: &str = "z-image-turbo";
 pub const SMALL_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-0.6b-base";
 pub const LARGE_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-base";
 
@@ -90,7 +92,7 @@ pub fn classify_hardware(total_vram_mb: u64, total_ram_mb: u64) -> HardwareTier 
         HardwareTier::Vram8
     } else if total_vram_mb <= VRAM_12_GIB_MB {
         HardwareTier::Vram12
-    } else if total_vram_mb <= VRAM_16_GIB_MB {
+    } else if total_vram_mb < VRAM_24_MIN_MB {
         HardwareTier::Vram16
     } else {
         HardwareTier::Vram24Plus
@@ -191,22 +193,29 @@ pub fn lora_preset(
                 .clamp(values.min_steps, values.max_steps)
         })
         .unwrap_or(values.default_steps);
-    let selected = select_quant(LORA_BASE_MODEL, memory_budget_gib, ModelMode::Train);
+    let base_model = if tier == HardwareTier::Vram24Plus {
+        TURBO_BF16_MODEL
+    } else {
+        LORA_BASE_MODEL
+    };
+    let selected = select_quant(base_model, memory_budget_gib, ModelMode::Train);
     let precision = if tier == HardwareTier::CpuOnly {
         "nf4"
+    } else if tier == HardwareTier::Vram24Plus {
+        "bf16"
     } else {
         selected.unwrap_or("nf4")
     };
     let descriptor_reason = descriptors
         .iter()
-        .find(|descriptor| descriptor.id == LORA_BASE_MODEL)
+        .find(|descriptor| descriptor.id == base_model)
         .map(|descriptor| format!(
             " Its descriptor asks for {:.1} GiB minimum; {precision} and gradient accumulation reduce the active memory load.",
             descriptor.tier.min_vram_gib
         ))
         .unwrap_or_default();
     LoraPreset {
-        base_model: LORA_BASE_MODEL,
+        base_model,
         precision,
         rank: values.rank,
         steps,
@@ -324,36 +333,21 @@ pub fn generation_preset(
     memory_budget_gib: f64,
     descriptors: &[SuiteModelDescriptor],
 ) -> GenerationPreset {
-    let preferred = match tier {
-        HardwareTier::Vram16 => TURBO_16GB_MODEL,
-        HardwareTier::Vram24Plus => LORA_BASE_MODEL,
-        _ => TURBO_MODEL,
-    };
-    let preferred_min_vram = descriptors
-        .iter()
-        .find(|descriptor| descriptor.id == preferred)
-        .map(|descriptor| descriptor.tier.min_vram_gib);
-    let model_id = if matches!(tier, HardwareTier::Vram16 | HardwareTier::Vram24Plus)
-        && preferred_min_vram.is_some_and(|minimum| minimum > tier.vram_gib())
-    {
-        TURBO_MODEL
+    let model_id = if tier == HardwareTier::Vram24Plus {
+        TURBO_BF16_MODEL
     } else {
-        preferred
+        TURBO_16GB_MODEL
     };
-    let quant_model = if model_id == LORA_BASE_MODEL {
-        LORA_BASE_MODEL
-    } else {
-        TURBO_MODEL
-    };
-    let selected = select_quant(quant_model, memory_budget_gib, ModelMode::Generate);
+    let selected = select_quant(model_id, memory_budget_gib, ModelMode::Generate);
     let precision = if tier == HardwareTier::CpuOnly {
         "nf4"
+    } else if tier == HardwareTier::Vram24Plus {
+        "bf16"
     } else {
         selected.unwrap_or("nf4")
     };
-    let turbo = model_id != LORA_BASE_MODEL;
-    let steps = if turbo { 8 } else { 28 };
-    let guidance = if turbo { 1.0 } else { 4.0 };
+    let steps = 8;
+    let guidance = 1.0;
     let minimum = descriptors
         .iter()
         .find(|descriptor| descriptor.id == model_id)
@@ -370,11 +364,8 @@ pub fn generation_preset(
         steps,
         guidance,
         reason: format!(
-            "{} selects {model_id} with {minimum}. {precision} fits the available memory budget; {} steps and guidance {:.1} suit this {} model.",
+            "{} selects {model_id} with {minimum}. {precision} fits the available memory budget; {steps} steps and guidance {guidance:.1} suit this distilled model.",
             tier.label(),
-            steps,
-            guidance,
-            if turbo { "distilled" } else { "base" }
         ),
     }
 }
@@ -383,8 +374,9 @@ pub fn generation_preset(
 mod tests {
     use super::{
         classify_hardware, generation_preset, lora_preset, voice_preset, HardwareTier,
-        LARGE_TTS_MODEL, LORA_BASE_MODEL, LOW_RAM_THRESHOLD_MB, SMALL_TTS_MODEL, TURBO_16GB_MODEL,
-        TURBO_MODEL, VRAM_12_GIB_MB, VRAM_16_GIB_MB, VRAM_8_GIB_MB,
+        FULL_PRECISION_TURBO_MODEL, LARGE_TTS_MODEL, LOW_RAM_THRESHOLD_MB, SMALL_TTS_MODEL,
+        TURBO_16GB_MODEL, TURBO_BF16_MODEL, VRAM_12_GIB_MB, VRAM_16_GIB_MB, VRAM_24_MIN_MB,
+        VRAM_8_GIB_MB,
     };
     use crate::mdl::suite_index::{SuiteModelDescriptor, SuiteTier};
 
@@ -415,9 +407,10 @@ mod tests {
 
     fn image_descriptors() -> Vec<SuiteModelDescriptor> {
         vec![
-            descriptor(TURBO_MODEL, 15.5),
+            descriptor(FULL_PRECISION_TURBO_MODEL, 15.5),
             descriptor(TURBO_16GB_MODEL, 15.5),
-            descriptor(LORA_BASE_MODEL, 15.5),
+            descriptor(TURBO_BF16_MODEL, 23.5),
+            descriptor("z-image", 15.5),
         ]
     }
 
@@ -446,6 +439,14 @@ mod tests {
         );
         assert_eq!(
             classify_hardware(VRAM_16_GIB_MB + 1, 32 * 1024),
+            HardwareTier::Vram16
+        );
+        assert_eq!(
+            classify_hardware(VRAM_24_MIN_MB - 1, 32 * 1024),
+            HardwareTier::Vram16
+        );
+        assert_eq!(
+            classify_hardware(VRAM_24_MIN_MB, 32 * 1024),
             HardwareTier::Vram24Plus
         );
         assert_eq!(
@@ -458,7 +459,13 @@ mod tests {
     fn lora_presets_are_valid_and_dataset_aware_for_every_tier() {
         for tier in TIERS {
             let preset = lora_preset(tier, 24.0, Some(20), &image_descriptors());
-            assert_eq!(preset.base_model, LORA_BASE_MODEL);
+            let expected_base = if tier == HardwareTier::Vram24Plus {
+                TURBO_BF16_MODEL
+            } else {
+                TURBO_16GB_MODEL
+            };
+            assert_eq!(preset.base_model, expected_base);
+            assert_ne!(preset.base_model, "z-image");
             assert!(preset.rank > 0 && preset.steps > 0 && preset.grad_accum > 0);
             assert!(preset.learning_rate > 0.0);
             assert!(["bf16", "fp8", "int8", "nf4"].contains(&preset.precision));
@@ -471,10 +478,9 @@ mod tests {
             lora_preset(HardwareTier::Vram8, 8.0, None, &image_descriptors()).precision,
             "nf4"
         );
-        assert_eq!(
-            lora_preset(HardwareTier::Vram24Plus, 24.0, None, &image_descriptors()).precision,
-            "fp8"
-        );
+        let twenty_four = lora_preset(HardwareTier::Vram24Plus, 24.0, None, &image_descriptors());
+        assert_eq!(twenty_four.base_model, TURBO_BF16_MODEL);
+        assert_eq!(twenty_four.precision, "bf16");
     }
 
     #[test]
@@ -494,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_presets_use_descriptor_tiers_and_quant_budgets() {
+    fn generation_presets_use_optimized_turbo_and_quant_budgets() {
         let descriptors = image_descriptors();
         for tier in [
             HardwareTier::CpuOnly,
@@ -502,7 +508,7 @@ mod tests {
             HardwareTier::Vram12,
         ] {
             let preset = generation_preset(tier, 8.0, &descriptors);
-            assert_eq!(preset.model_id, TURBO_MODEL);
+            assert_eq!(preset.model_id, TURBO_16GB_MODEL);
             assert_eq!(preset.precision, "nf4");
             assert_eq!(preset.steps, 8);
         }
@@ -510,18 +516,40 @@ mod tests {
         assert_eq!(sixteen.model_id, TURBO_16GB_MODEL);
         assert_eq!(sixteen.precision, "fp8");
         let twenty_four = generation_preset(HardwareTier::Vram24Plus, 24.0, &descriptors);
-        assert_eq!(twenty_four.model_id, LORA_BASE_MODEL);
-        assert_eq!(twenty_four.precision, "fp8");
-        assert_eq!(twenty_four.steps, 28);
-        assert_eq!(twenty_four.guidance, 4.0);
+        assert_eq!(twenty_four.model_id, TURBO_BF16_MODEL);
+        assert_eq!(twenty_four.precision, "bf16");
+        assert_eq!(twenty_four.steps, 8);
+        assert_eq!(twenty_four.guidance, 1.0);
 
         let restricted = vec![
             descriptor(TURBO_16GB_MODEL, 20.0),
-            descriptor(TURBO_MODEL, 15.5),
+            descriptor(FULL_PRECISION_TURBO_MODEL, 15.5),
         ];
         assert_eq!(
             generation_preset(HardwareTier::Vram16, 16.0, &restricted).model_id,
-            TURBO_MODEL
+            TURBO_16GB_MODEL
         );
+    }
+
+    #[test]
+    fn generation_never_selects_full_precision_at_setup_vram_boundaries() {
+        let descriptors = image_descriptors();
+        for (vram_mb, memory_budget_gib, expected) in [
+            (8 * 1024, 8.0, TURBO_16GB_MODEL),
+            (16 * 1024 - 1, 15.0, TURBO_16GB_MODEL),
+            (16 * 1024, 16.0, TURBO_16GB_MODEL),
+            (22 * 1024, 22.0, TURBO_16GB_MODEL),
+            (23_000, 23.0, TURBO_BF16_MODEL),
+            (23_028, 24.0, TURBO_BF16_MODEL),
+        ] {
+            let preset = generation_preset(
+                classify_hardware(vram_mb, 32 * 1024),
+                memory_budget_gib,
+                &descriptors,
+            );
+            assert_eq!(preset.model_id, expected);
+            assert_ne!(preset.model_id, "z-image-turbo");
+            assert_ne!(preset.model_id, "z-image");
+        }
     }
 }

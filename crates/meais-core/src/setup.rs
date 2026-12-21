@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::automode::{LORA_BASE_MODEL, TURBO_16GB_MODEL, TURBO_MODEL};
+use crate::automode::{FULL_PRECISION_TURBO_MODEL, TURBO_16GB_MODEL, TURBO_BF16_MODEL};
 use crate::hardware::HardwareProfile;
 use crate::mdl::{
-    LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelStore, SuiteCatalog,
-    SuiteModelDescriptor, SuiteModelFile, SuiteSourceResolver,
+    LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelStore, SuiteCatalog, SuiteMirror,
+    SuiteMirrorKind, SuiteModelDescriptor, SuiteModelFile, SuiteSourceResolver,
 };
 use crate::persistence::{
     backup_path, read_json_with_backup, remove_with_backup, write_json_atomically,
@@ -136,11 +136,11 @@ pub fn recommend_for_vram(total_vram_mb: u64) -> SetupRecommendation {
         if total_vram_mb < 16 * GIB_MB {
             (
                 VramTier::Below16,
-                TURBO_MODEL,
+                TURBO_16GB_MODEL,
                 "nf4",
-                6,
+                8,
                 true,
-                "Use quantized Z-Image-Turbo with CPU offload, smaller images, and one GPU job at a time.",
+                "Use the optimized Z-Image-Turbo FP8 preset with CPU offload, smaller images, and one GPU job at a time.",
             )
         } else if total_vram_mb < 23_000 {
             (
@@ -154,11 +154,11 @@ pub fn recommend_for_vram(total_vram_mb: u64) -> SetupRecommendation {
         } else {
             (
                 VramTier::AtLeast24,
-                LORA_BASE_MODEL,
-                "fp8",
-                28,
+                TURBO_BF16_MODEL,
+                "bf16",
+                8,
                 false,
-                "24 GB adds headroom for the Z-Image base model, larger images, and less aggressive offloading.",
+                "24 GB selects the BF16 Z-Image-Turbo transformer with the FP8 text encoder for better quality; components remain staged between RAM and VRAM.",
             )
         };
     SetupRecommendation {
@@ -206,6 +206,78 @@ pub struct SetupModelPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_error: Option<String>,
     pub files: Vec<SetupDownloadFile>,
+}
+
+const Z_IMAGE_TURBO_MIRROR: &str = "Mitroshenkov87/meais-mirror-z-image-turbo";
+
+fn is_shared_image_file(path: &str) -> bool {
+    path == "model_index.json"
+        || path.starts_with("scheduler/")
+        || path.starts_with("tokenizer/")
+        || path.starts_with("vae/")
+}
+
+fn use_mirror_main(file: &mut SuiteModelFile) {
+    file.sources = vec![SuiteMirror {
+        kind: SuiteMirrorKind::Hf,
+        reference: Z_IMAGE_TURBO_MIRROR.into(),
+        revision: Some("main".into()),
+        path: None,
+    }];
+}
+
+fn image_download_descriptor(
+    catalog: &SuiteCatalog,
+    model_id: &str,
+) -> Result<SuiteModelDescriptor, String> {
+    let mut descriptor = catalog
+        .model(model_id)
+        .cloned()
+        .ok_or_else(|| format!("Model is not in the bundled suite catalog: {model_id}"))?;
+    if !matches!(model_id, TURBO_16GB_MODEL | TURBO_BF16_MODEL) {
+        return Ok(descriptor);
+    }
+
+    if model_id == TURBO_BF16_MODEL {
+        let fp8 = catalog
+            .model(TURBO_16GB_MODEL)
+            .ok_or_else(|| format!("Missing FP8 text encoder source: {TURBO_16GB_MODEL}"))?;
+        descriptor.files.extend(
+            fp8.files
+                .iter()
+                .filter(|file| file.path.starts_with("text_encoder/"))
+                .cloned(),
+        );
+    }
+    let shared = catalog
+        .model(FULL_PRECISION_TURBO_MODEL)
+        .ok_or_else(|| "Missing signed Z-Image shared-file metadata".to_owned())?
+        .files
+        .iter()
+        .filter(|file| is_shared_image_file(&file.path))
+        .cloned()
+        .collect::<Vec<_>>();
+    for file in &mut descriptor.files {
+        if is_shared_image_file(&file.path)
+            || matches!(
+                file.path.as_str(),
+                "text_encoder/config.json" | "text_encoder/generation_config.json"
+            )
+        {
+            use_mirror_main(file);
+        }
+    }
+    for mut file in shared {
+        if !descriptor
+            .files
+            .iter()
+            .any(|current| current.path == file.path)
+        {
+            use_mirror_main(&mut file);
+            descriptor.files.push(file);
+        }
+    }
+    Ok(descriptor)
 }
 
 pub fn model_download_plan(
@@ -260,7 +332,9 @@ where
         .filter(|(id, _)| seen.insert(id.clone()))
         .map(|(id, purpose)| {
             let installed = installed.iter().any(|model| model.descriptor.id == id);
-            let descriptor = catalog.as_ref().and_then(|catalog| catalog.model(&id));
+            let descriptor = catalog
+                .as_ref()
+                .and_then(|catalog| image_download_descriptor(catalog, &id).ok());
             descriptor.map_or_else(
                 || SetupModelPlan {
                     id,
@@ -272,7 +346,7 @@ where
                     files: Vec::new(),
                 },
                 |descriptor| {
-                    suite_model_plan_with(paths, descriptor, purpose, installed, &mut resolve)
+                    suite_model_plan_with(paths, &descriptor, purpose, installed, &mut resolve)
                 },
             )
         })
@@ -284,14 +358,17 @@ pub fn catalog_model_download_plan(
     model_id: &str,
     purpose: &str,
 ) -> Result<SetupModelPlan, String> {
+    if model_id == FULL_PRECISION_TURBO_MODEL {
+        return Err(format!(
+            "The full-precision {FULL_PRECISION_TURBO_MODEL} package is not available for download; use {TURBO_16GB_MODEL} instead"
+        ));
+    }
     let paths = paths.clone();
     let model_id = model_id.to_owned();
     let purpose = purpose.to_owned();
     outside_tokio_runtime(move || {
         let catalog = SuiteCatalog::bundled().map_err(|error| error.to_string())?;
-        let descriptor = catalog
-            .model(&model_id)
-            .ok_or_else(|| format!("Model is not in the bundled suite catalog: {model_id}"))?;
+        let descriptor = image_download_descriptor(&catalog, &model_id)?;
         let installed = ModelStore::new(paths.models())
             .list_installed()
             .unwrap_or_default()
@@ -300,7 +377,7 @@ pub fn catalog_model_download_plan(
         let mut resolver = SuiteSourceResolver::new();
         Ok(suite_model_plan_with(
             &paths,
-            descriptor,
+            &descriptor,
             &purpose,
             installed,
             |descriptor, file| resolver.resolve_file(descriptor, file),
@@ -346,9 +423,10 @@ where
 
 pub fn finalize_model_if_ready(paths: &MeaisPaths, model_id: &str) -> io::Result<bool> {
     let catalog = SuiteCatalog::bundled().map_err(io::Error::other)?;
-    let Some(descriptor) = catalog.model(model_id) else {
+    if catalog.model(model_id).is_none() {
         return Ok(false);
-    };
+    }
+    let descriptor = image_download_descriptor(&catalog, model_id).map_err(io::Error::other)?;
     let root = paths.models().join(model_id);
     let ready = descriptor.files.iter().all(|file| {
         std::fs::metadata(root.join(&file.path))
@@ -357,7 +435,7 @@ pub fn finalize_model_if_ready(paths: &MeaisPaths, model_id: &str) -> io::Result
     if !ready {
         return Ok(false);
     }
-    let model_descriptor = runtime_descriptor(descriptor);
+    let model_descriptor = runtime_descriptor(&descriptor);
     write_json_atomically(
         &root.join(crate::mdl::types::MODEL_DESCRIPTOR_FILE),
         &model_descriptor,
@@ -424,19 +502,36 @@ mod tests {
         assert!(!sixteen.cpu_offload);
         assert_eq!(recommend_for_vram(22 * 1024).tier, VramTier::From16To23);
         assert_eq!(recommend_for_vram(22_999).tier, VramTier::From16To23);
+        assert_eq!(recommend_for_vram(23_000).tier, VramTier::AtLeast24);
         assert_eq!(recommend_for_vram(23_028).tier, VramTier::AtLeast24);
         let twenty_four = recommend_for_vram(24 * 1024);
         assert_eq!(twenty_four.tier, VramTier::AtLeast24);
-        assert_eq!(twenty_four.image_model_id, LORA_BASE_MODEL);
-        assert!(twenty_four.notes[0].contains("headroom"));
+        assert_eq!(twenty_four.image_model_id, TURBO_BF16_MODEL);
+        assert_eq!(twenty_four.image_precision, "bf16");
+        assert!(twenty_four.notes[0].contains("BF16"));
 
-        for recommendation in [recommend_for_vram(8 * 1024), sixteen.clone(), twenty_four] {
+        for recommendation in [
+            recommend_for_vram(8 * 1024),
+            recommend_for_vram(16 * 1024 - 1),
+            sixteen.clone(),
+            recommend_for_vram(23_028),
+            twenty_four,
+        ] {
             assert_eq!(recommendation.chat_model_id, DEFAULT_CHAT_MODEL_ID);
             assert_eq!(recommendation.dubbing_model_ids, DEFAULT_DUBBING_MODEL_IDS);
-            assert!(recommendation.image_model_id.contains("z-image"));
+            let expected = if recommendation.tier == VramTier::AtLeast24 {
+                TURBO_BF16_MODEL
+            } else {
+                TURBO_16GB_MODEL
+            };
+            assert_eq!(recommendation.image_model_id, expected);
+            assert_ne!(recommendation.image_model_id, "z-image-turbo");
+            assert_ne!(recommendation.image_model_id, "z-image");
         }
         assert!(recommend_for_vram(12 * 1024).cpu_offload);
         assert_eq!(sixteen.image_steps, 8);
+        assert_eq!(recommend_for_vram(23_028).image_steps, 8);
+        assert_eq!(recommend_for_vram(8 * 1024).image_steps, 8);
     }
 
     #[test]
@@ -473,6 +568,16 @@ mod tests {
         assert_eq!(store.load().expect("empty after reset"), None);
         assert!(!store.backup_path().exists());
         store.reset().expect("idempotent reset");
+    }
+
+    #[test]
+    fn full_precision_turbo_catalog_download_is_rejected() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = MeaisPaths::from_home(directory.path());
+        let error = catalog_model_download_plan(&paths, FULL_PRECISION_TURBO_MODEL, "Images")
+            .expect_err("full-precision Turbo must not be offered");
+        assert!(error.contains(TURBO_16GB_MODEL));
+        assert!(!paths.models().exists());
     }
 
     #[test]
@@ -537,10 +642,97 @@ mod tests {
                 && file.url.contains("meais-z-image-turbo-bf16")
                 && !file.url.contains("/fp8/")
         }));
+        for path in [
+            "model_index.json",
+            "scheduler/scheduler_config.json",
+            "tokenizer/tokenizer.json",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ] {
+            let file = image
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("missing shared file {path}"));
+            assert!(file.url.contains(Z_IMAGE_TURBO_MIRROR), "{}", file.url);
+            assert!(file.url.contains("/resolve/main/"), "{}", file.url);
+        }
+        assert!(image.files.iter().all(|file| {
+            !file
+                .url
+                .contains("097de9bed91ab31e143aa0920c3c32c6a7eddbec")
+        }));
         assert!(plan
             .iter()
             .find(|model| model.id == DEFAULT_CHAT_MODEL_ID)
             .is_some_and(|model| !model.download_available));
         assert!(!paths.models().exists());
+    }
+
+    #[test]
+    fn bf16_plan_combines_bf16_transformer_fp8_encoder_and_main_shared_files() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = MeaisPaths::from_home(directory.path());
+        let plan = model_download_plan_with(
+            &paths,
+            &recommend_for_vram(24 * 1024),
+            |descriptor, file| {
+                crate::mdl::resolve_suite_file_with(descriptor, file, |source| {
+                    let revision = source.revision.as_deref().unwrap_or_default();
+                    let quantized = revision == "111b2548fc0ef370976c9b43d1aed976cb7a2cf2"
+                        && file.path != "transformer/config.json";
+                    let remote_path = if quantized {
+                        format!("fp8/{}", file.path)
+                    } else {
+                        file.path.clone()
+                    };
+                    Ok(vec![crate::mdl::SuiteRemoteFile {
+                        path: remote_path,
+                        size: file.size,
+                        lfs_oid: file
+                            .path
+                            .ends_with(".safetensors")
+                            .then(|| file.sha256.clone()),
+                    }])
+                })
+            },
+        );
+        let image = plan
+            .iter()
+            .find(|model| model.id == TURBO_BF16_MODEL)
+            .expect("BF16 image plan");
+        assert!(image.download_available, "{:?}", image.download_error);
+        assert!(image.files.iter().any(|file| {
+            file.path == "transformer/diffusion_pytorch_model-00001-of-00003.safetensors"
+                && file.url.contains("meais-z-image-turbo-bf16")
+        }));
+        assert!(image.files.iter().any(|file| {
+            file.path == "text_encoder/model-00001-of-00003.safetensors"
+                && file.url.contains(Z_IMAGE_TURBO_MIRROR)
+                && file.url.contains("/fp8/")
+        }));
+        assert!(!image.files.iter().any(|file| {
+            file.path == "text_encoder/model-00001-of-00003.safetensors"
+                && file.url.contains("/resolve/main/text_encoder/")
+        }));
+        for path in [
+            "model_index.json",
+            "scheduler/scheduler_config.json",
+            "tokenizer/tokenizer.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ] {
+            let file = image
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("missing shared file {path}"));
+            assert!(file.url.contains("/resolve/main/"), "{}", file.url);
+        }
+        assert!(image.files.iter().all(|file| {
+            !file
+                .url
+                .contains("097de9bed91ab31e143aa0920c3c32c6a7eddbec")
+                && !file.url.contains("Tongyi-MAI")
+        }));
     }
 }

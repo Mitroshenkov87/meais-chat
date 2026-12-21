@@ -94,7 +94,7 @@ meais gui action wizard-example <chat|books|canvas|forge|dubbing|viewer>
 
 The wizard opens automatically when `<data>/setup/wizard.json` is absent. Skip and Finish persist `skipped` and `completed` outcomes respectively; Theme & Settings can reopen the wizard without deleting that marker. `setup reset` removes the marker and its backup so the next GUI launch counts as a first run. All three `setup` subcommands work without a running GUI.
 
-`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. The 16 GiB tier selects the 16 GB Z-Image-Turbo preset; the 24 GiB tier describes the extra headroom for the Z-Image base model. Chat and dubbing retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
+`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. Tiers below 24 GB select the optimized `z-image-turbo-bf16-16gb` FP8 preset; systems with at least 23,000 MB of VRAM select `z-image-turbo-bf16`, combining the BF16 transformer with the FP8 text encoder. Image downloads also include the scheduler, tokenizer, VAE, and pipeline metadata from the Turbo mirror's `main` branch. Chat and dubbing retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
 
 The Downloads step lists the recommended models, known package sizes, installation state, and ffmpeg. A model Download action queues each verified catalog file as a separate resumable background job with SHA-256 verification. The ffmpeg action uses the pinned ffmpeg installer. Both appear in the job progress UI and persisted Job log, and both are cancellable. Merely opening the wizard, changing steps, or requesting a plan never queues a download. Skip remains available during transfers.
 
@@ -124,7 +124,7 @@ The Job log stores the last 500 terminal jobs in `<data>/jobs/history.json`, wit
 meais export project --output ./meais-project.zip [--json]
 meais export project --output ./meais-project.zip \
   --books-dir ./books --images-dir ./canvas-output --dubbing-dir ./dubbing-output
-meais export project --output ./meais-project.zip --model z-image-turbo --language ru
+meais export project --output ./meais-project.zip --model z-image-turbo-bf16-16gb --language ru
 meais gui action export-project [path]
 ```
 

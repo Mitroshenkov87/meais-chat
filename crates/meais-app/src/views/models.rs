@@ -1,5 +1,5 @@
 use egui::{CollapsingHeader, Grid, RichText, ScrollArea, TextEdit};
-use meais_core::automode::HardwareCapacity;
+use meais_core::automode::{HardwareCapacity, FULL_PRECISION_TURBO_MODEL};
 use meais_core::mdl::ModelDescriptor;
 use meais_core::MeaisPaths;
 
@@ -250,10 +250,10 @@ pub fn show(
                     }
                     if let Some(catalog) = &state.bundled_catalog {
                         for suite in catalog.models.iter().filter(|suite| {
-                            !state
-                                .installed
-                                .iter()
-                                .any(|model| model.descriptor.id == suite.descriptor.id)
+                            suite.descriptor.id != FULL_PRECISION_TURBO_MODEL
+                                && !state.installed.iter().any(|model| {
+                                    model.descriptor.id == suite.descriptor.id
+                                })
                         }) {
                             let descriptor = meais_core::setup::runtime_descriptor(&suite.descriptor);
                             if !matches_filter(&descriptor, &state.filter) {

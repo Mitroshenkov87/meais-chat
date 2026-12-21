@@ -154,10 +154,12 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
         emit_progress(request_id, 0.15, "generating", model_id)
         with staged_pipeline(pipe, torch) as parking:
             staging_info = parking.staging_info()
-            if staging_info["memory"] == "pageable":
+            if staging_info["mode"] == "staged" or staging_info["memory"] == "pageable":
                 emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
             result = pipe(**kwargs)
             staging_info = parking.staging_info()
+            if staging_info["memory"] == "pageable":
+                emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
         image = result.images[0]
         check_cancelled()
         return image, width, height, runtime_info("diffusers", "cuda", model_id) | {"loras": adapters, "staging": staging_info}
@@ -183,7 +185,7 @@ def canvas_generate(request_id, data, parameters):
     seed = data.get("seed", 0)
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise InvalidRequest("seed must be a nonnegative integer")
-    model_id = request_model_id(data, parameters, "base_model_id", "model_id", default="z-image-turbo-fp8")
+    model_id = request_model_id(data, parameters, "base_model_id", "model_id", default="z-image-turbo-bf16-16gb")
     real = _canvas_model_generate(request_id, data, parameters, model_id)
     output_path = _output_path(data, parameters, job_id, real is not None)
     if real is None:
@@ -519,7 +521,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         cached = []
         with ModelStaging(pipe, torch, generation=False) as parking:
             staging_info = parking.staging_info()
-            if staging_info["memory"] == "pageable":
+            if staging_info["mode"] == "staged" or staging_info["memory"] == "pageable":
                 emit_progress(request_id, 0.05, "staging", json.dumps(staging_info, sort_keys=True))
             encoders = text_encoder_names(pipe)
             for index, path in enumerate(paths):
@@ -615,7 +617,7 @@ def train_lora(request_id, data, parameters=None):
         raise InvalidRequest("steps must be a positive integer")
     base = config.get("base_model")
     base_id = base.get("model_id") if isinstance(base, dict) else base
-    model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-fp8")
+    model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-bf16-16gb")
     mode, source_lora = _validate_training_request(config, data, model_id, checkpoint)
     real_loss = _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora)
     staging_info = None
