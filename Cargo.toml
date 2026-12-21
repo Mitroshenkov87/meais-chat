@@ -43,7 +43,7 @@ uuid = { version = "1.12", features = ["v4", "serde"] }
 directories = "6.0"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "stream", "rustls-tls"] }
 futures-util = "0.3"
-eframe = "0.38"
+eframe = { version = "0.38", features = ["glow"] }
 egui = "0.38"
 clap = { version = "4.5", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "avif", "gif", "bmp", "tiff"] }
