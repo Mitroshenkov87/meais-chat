@@ -8,7 +8,7 @@ import os
 import threading
 from pathlib import Path
 
-from _meais_stage import ModelStaging, denoiser_name, staged_pipeline, text_encoder_names
+from _meais_stage import ModelStaging, denoiser_name, staged_pipeline, tensor_nbytes, text_encoder_names
 from _meais_models import (
     force_cpu,
     has_cuda,
@@ -20,7 +20,231 @@ from _meais_models import (
     resolve_model_files,
     runtime_info,
 )
-from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, check_cancelled, emit_progress, run_worker_main
+from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, WorkerFailure, check_cancelled, emit_progress, run_worker_main
+
+
+_PRECISION_ALIASES = {
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+    "fp8": "fp8",
+    "float8": "fp8",
+    "float8_e4m3fn": "fp8",
+    "float8-e4m3fn": "fp8",
+    "e4m3fn": "fp8",
+}
+FP8_WEIGHTS_FALLBACK_NOTE = "torch lacks float8_e4m3fn; using bfloat16 compute/weights dtype for fp8 preset"
+OFFLOAD_MODES = ("none", "model", "sequential", "staged")
+DEFAULT_LATENT_CACHE_BUDGET_MB = 2048
+
+
+def _lookup_option(sources, *names, default=None):
+    for source in sources:
+        if isinstance(source, dict):
+            for name in names:
+                if name in source and source[name] is not None:
+                    return source[name]
+    return default
+
+
+def _as_bool(value, default=True):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "disabled")
+    return bool(value)
+
+
+def resolve_precision_name(data=None, parameters=None):
+    raw = _lookup_option((data, parameters), "precision", "dtype", default=None)
+    text = "bf16" if raw is None else str(raw).strip().lower().replace("torch.", "")
+    return _PRECISION_ALIASES.get(text, "bf16")
+
+
+def precision_torch_dtype(precision_name, torch_module):
+    if precision_name == "fp8":
+        fp8_dtype = getattr(torch_module, "float8_e4m3fn", None)
+        if fp8_dtype is not None:
+            return fp8_dtype
+    return torch_module.bfloat16
+
+
+def resolve_offload_mode(data=None, parameters=None):
+    raw = _lookup_option((data, parameters), "offload", "offload_mode", default=None)
+    if raw is None:
+        cpu_offload = _lookup_option((data, parameters), "cpu_offload", default=None)
+        if cpu_offload is True or (isinstance(cpu_offload, str) and cpu_offload.strip().lower() in ("true", "1", "yes", "on")):
+            return "model"
+        return "staged"
+    if isinstance(raw, bool):
+        return "model" if raw else "staged"
+    text = str(raw).strip().lower().replace("-", "_")
+    if text in ("none", "off", "no", "false", "0", "resident"):
+        return "none"
+    if text in ("model", "cpu_offload", "model_cpu_offload", "cpu", "true", "1", "on"):
+        return "model"
+    if text in ("sequential", "sequential_cpu_offload", "sequential_offload"):
+        return "sequential"
+    return "staged"
+
+
+def _apply_vae_memory_options(pipe, data=None, parameters=None):
+    sources = (data, parameters)
+    if _as_bool(_lookup_option(sources, "vae_tiling", "enable_vae_tiling", default=True)):
+        tiling = getattr(pipe, "enable_vae_tiling", None)
+        if callable(tiling):
+            tiling()
+    if _as_bool(_lookup_option(sources, "vae_slicing", "enable_vae_slicing", default=True)):
+        slicing = getattr(pipe, "enable_vae_slicing", None)
+        if callable(slicing):
+            slicing()
+
+
+def _apply_pipeline_options(pipe, data=None, parameters=None, offload_mode=None):
+    offload_mode = offload_mode or resolve_offload_mode(data, parameters)
+    if offload_mode == "model":
+        method = getattr(pipe, "enable_model_cpu_offload", None)
+        if callable(method):
+            method()
+    elif offload_mode == "sequential":
+        method = getattr(pipe, "enable_sequential_cpu_offload", None)
+        if callable(method):
+            method()
+    _apply_vae_memory_options(pipe, data, parameters)
+    return offload_mode
+
+
+def _is_cuda_oom(error, torch_module=None):
+    oom_type = None
+    if torch_module is not None:
+        oom_type = getattr(getattr(torch_module, "cuda", None), "OutOfMemoryError", None) or getattr(torch_module, "OutOfMemoryError", None)
+    if oom_type is None:
+        try:
+            import torch as imported_torch
+
+            oom_type = getattr(getattr(imported_torch, "cuda", None), "OutOfMemoryError", None)
+        except Exception:
+            oom_type = None
+    if oom_type is not None and isinstance(oom_type, type) and isinstance(error, oom_type):
+        return True
+    return isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
+
+
+def _recover_cuda_oom(torch_module=None):
+    unload_pipelines()
+    gc.collect()
+    try:
+        module = torch_module
+        if module is None:
+            import torch as imported_torch
+
+            module = imported_torch
+        module.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _raise_cuda_oom(context, error, torch_module=None):
+    _recover_cuda_oom(torch_module)
+    raise WorkerFailure(
+        f"{context} ran out of CUDA memory: {error}",
+        code="cuda_oom",
+        retryable=True,
+    ) from error
+
+
+class LatentRamCache:
+    def __init__(self, budget_bytes=DEFAULT_LATENT_CACHE_BUDGET_MB * 1024 * 1024):
+        self.budget_bytes = max(0, int(budget_bytes))
+        self.total_bytes = 0
+        self.peak_bytes = 0
+        self.evictions = 0
+        self._entries = []
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __getitem__(self, index):
+        return self._entries[index][0]
+
+    def add(self, item, size_bytes):
+        size = max(0, int(size_bytes))
+        while self._entries and self.total_bytes + size > self.budget_bytes:
+            _old_item, old_size = self._entries.pop(0)
+            self.total_bytes -= old_size
+            self.evictions += 1
+        self._entries.append((item, size))
+        self.total_bytes += size
+        self.peak_bytes = max(self.peak_bytes, self.total_bytes)
+
+
+def _tensor_tree_nbytes(value):
+    if isinstance(value, (list, tuple)):
+        return sum(_tensor_tree_nbytes(item) for item in value)
+    return tensor_nbytes(value)
+
+
+def _latent_cache_budget_bytes(config, data):
+    raw = _lookup_option((config, data), "latent_cache_budget_mb", default=DEFAULT_LATENT_CACHE_BUDGET_MB)
+    if isinstance(raw, bool):
+        return DEFAULT_LATENT_CACHE_BUDGET_MB * 1024 * 1024
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_LATENT_CACHE_BUDGET_MB * 1024 * 1024
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_LATENT_CACHE_BUDGET_MB * 1024 * 1024
+    return int(value * 1024 * 1024)
+
+
+def _enable_gradient_checkpointing(module):
+    enable = getattr(module, "enable_gradient_checkpointing", None)
+    if not callable(enable):
+        return False
+    try:
+        enable()
+        return True
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _apply_training_gradient_checkpointing(pipe, network, denoiser_module, enabled):
+    if not enabled:
+        return []
+    targets = []
+    denoiser_enabled = _enable_gradient_checkpointing(denoiser_module)
+    targets.append(("denoiser", denoiser_module, denoiser_enabled))
+    if not denoiser_enabled and network is not denoiser_module:
+        targets.append(("denoiser_wrapper", network, _enable_gradient_checkpointing(network)))
+    for name in ("text_encoder", "text_encoder_2"):
+        component = getattr(pipe, name, None)
+        if component is not None:
+            targets.append((name, component, _enable_gradient_checkpointing(component)))
+    enabled_names = []
+    seen = set()
+    for label, _module, ok in targets:
+        if ok and label not in seen:
+            seen.add(label)
+            enabled_names.append(label)
+    return enabled_names
+
+
+def _create_training_optimizer(config, parameters, torch, request_id):
+    learning_rate = float(config.get("learning_rate", 1e-4))
+    name = str(config.get("optimizer", "adamw8bit")).strip().lower().replace("-", "")
+    if name in ("adamw8bit", "adamw8bit32bit", "8bit"):
+        try:
+            from bitsandbytes.optim import AdamW8bit
+
+            return AdamW8bit(parameters, lr=learning_rate), "adamw8bit"
+        except Exception as error:
+            emit_progress(
+                request_id,
+                0.05,
+                "optimizer",
+                f"bitsandbytes AdamW8bit unavailable ({error}); falling back to torch.optim.AdamW",
+            )
+            return torch.optim.AdamW(parameters, lr=learning_rate), "adamw"
+    return torch.optim.AdamW(parameters, lr=learning_rate), "adamw"
 
 
 def _path(value, name):
@@ -76,8 +300,11 @@ _PIPELINE_CACHE_LOCK = threading.RLock()
 
 
 def unload_pipelines():
+    from _meais_stage import flush_pinned_pool
+
     with _PIPELINE_CACHE_LOCK:
         _PIPELINE_CACHE.clear()
+    flush_pinned_pool()
     gc.collect()
     if has_torch() and has_cuda():
         try:
@@ -88,9 +315,9 @@ def unload_pipelines():
             pass
 
 
-def _cached_diffusion_pipeline(model_id, mode, data):
-    precision = "bfloat16" if has_cuda() else "cpu"
-    offload = str(data.get("offload") or "staged")
+def _cached_diffusion_pipeline(model_id, mode, data, parameters=None):
+    precision = resolve_precision_name(data, parameters)
+    offload = resolve_offload_mode(data, parameters)
     key = (model_id, mode, precision, offload)
     with _PIPELINE_CACHE_LOCK:
         check_cancelled()
@@ -100,18 +327,20 @@ def _cached_diffusion_pipeline(model_id, mode, data):
         if _PIPELINE_CACHE:
             unload_pipelines()
         check_cancelled()
-        pipe = _load_diffusion_pipeline(model_id, mode)
+        pipe = _load_diffusion_pipeline(model_id, mode, data, parameters)
         check_cancelled()
         _PIPELINE_CACHE[key] = pipe
         return pipe
 
 
-def _load_diffusion_pipeline(model_id, mode):
+def _load_diffusion_pipeline(model_id, mode, data=None, parameters=None):
     import torch
     import diffusers
 
     root = str(resolve_model_dir(model_id))
-    dtype = torch.bfloat16 if has_cuda() else torch.float32
+    precision_name = resolve_precision_name(data, parameters)
+    dtype = precision_torch_dtype(precision_name, torch)
+    offload_mode = resolve_offload_mode(data, parameters)
     common = {"local_files_only": True, "torch_dtype": dtype}
     errors = []
     if mode in ("inpaint", "region_refine", "outpaint"):
@@ -125,11 +354,14 @@ def _load_diffusion_pipeline(model_id, mode):
         if cls is None:
             continue
         try:
-            return getattr(cls, method)(root, **common)
+            pipe = getattr(cls, method)(root, **common)
         except (Cancelled, InvalidRequest):
             raise
         except Exception as error:
             errors.append(f"{class_name}: {error}")
+            continue
+        _apply_pipeline_options(pipe, data, parameters, offload_mode=offload_mode)
+        return pipe
     raise DomainError(f"could not load diffusion model `{model_id}`: {'; '.join(errors)}")
 
 
@@ -155,13 +387,16 @@ def _apply_loras(pipe, entries):
 def _canvas_model_generate(request_id, data, parameters, model_id):
     if force_cpu() or not has_torch() or not has_cuda() or not has_package("diffusers") or not resolve_model_files(model_id):
         return None
+    torch = None
     try:
         import torch
 
         mode = data.get("mode", "text_to_image")
+        offload_mode = resolve_offload_mode(data, parameters)
+        precision_name = resolve_precision_name(data, parameters)
         width, height = int(data.get("width", 1024)), int(data.get("height", 1024))
         source, mask, width, height = _prepare_canvas_images(data, width, height)
-        pipe = _cached_diffusion_pipeline(model_id, mode, data)
+        pipe = _cached_diffusion_pipeline(model_id, mode, data, parameters)
         adapters = _apply_loras(pipe, data.get("loras"))
         sampler = data.get("sampler") or {}
         generator = torch.Generator(device="cuda").manual_seed(int(data.get("seed", 0)))
@@ -191,22 +426,26 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
 
         kwargs["callback_on_step_end"] = cancel_callback
         emit_progress(request_id, 0.15, "generating", model_id)
-        with staged_pipeline(pipe, torch) as parking:
-            staging_info = parking.staging_info()
-            if staging_info["mode"] == "staged" or staging_info["memory"] == "pageable":
-                emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
+        if offload_mode in ("model", "sequential"):
             result = pipe(**kwargs)
-            staging_info = parking.staging_info()
-            if staging_info["memory"] == "pageable":
-                emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
+            staging_info = {"mode": offload_mode, "memory": "cpu_offload", "reason": None, "disk_reloads": 0}
+        else:
+            with staged_pipeline(pipe, torch) as parking:
+                staging_info = parking.staging_info()
+                if staging_info["mode"] == "staged" or staging_info["memory"] == "pageable":
+                    emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
+                result = pipe(**kwargs)
+                staging_info = parking.staging_info()
+                if staging_info["memory"] == "pageable":
+                    emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
         image = result.images[0]
         check_cancelled()
-        return image, width, height, runtime_info("diffusers", "cuda", model_id) | {"loras": adapters, "staging": staging_info}
-    except DomainError:
-        raise
-    except (Cancelled, InvalidRequest):
+        return image, width, height, runtime_info("diffusers", "cuda", model_id) | {"loras": adapters, "staging": staging_info, "precision": precision_name, "offload": offload_mode}
+    except WorkerFailure:
         raise
     except Exception as error:
+        if _is_cuda_oom(error, torch):
+            _raise_cuda_oom("canvas inference", error, torch)
         raise DomainError(f"canvas inference failed: {error}") from error
 
 
@@ -276,7 +515,7 @@ def _caption_model(data, parameters):
             if cls is None:
                 continue
             try:
-                model = cls.from_pretrained(root, local_files_only=True, trust_remote_code=True, dtype=torch.bfloat16 if has_cuda() else torch.float32)
+                model = cls.from_pretrained(root, local_files_only=True, trust_remote_code=True, dtype=torch.bfloat16)
                 break
             except (Cancelled, InvalidRequest):
                 raise
@@ -559,6 +798,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
     paths = _dataset_images(config, data)
     if not paths:
         raise DomainError("LoRA training found no dataset images")
+    torch = None
     try:
         import random
         import numpy as np
@@ -571,9 +811,11 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
 
         root = str(resolve_model_dir(model_id))
         pipe = DiffusionPipeline.from_pretrained(root, local_files_only=True, torch_dtype=torch.bfloat16)
+        _apply_vae_memory_options(pipe, data, config)
         network = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
         if network is None or not hasattr(pipe, "vae"):
             raise RuntimeError("the diffusion pipeline has no trainable denoiser and VAE")
+        denoiser_module = network
         for component in (pipe.vae, getattr(pipe, "text_encoder", None), getattr(pipe, "text_encoder_2", None)):
             if component is not None:
                 component.eval()
@@ -593,11 +835,18 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             set_peft_model_state_dict(network, source_state, adapter_name="default")
             emit_progress(request_id, 0.05, "loading_source", f"loaded {len(source_state)} source LoRA tensors")
         network.train()
-        optimizer = torch.optim.AdamW((p for p in network.parameters() if p.requires_grad), lr=float(config.get("learning_rate", 1e-4)))
+        trainable_parameters = [p for p in network.parameters() if p.requires_grad]
+        optimizer, optimizer_label = _create_training_optimizer(config, trainable_parameters, torch, request_id)
+        gradient_checkpointing_targets = _apply_training_gradient_checkpointing(
+            pipe,
+            network,
+            denoiser_module,
+            _as_bool(_lookup_option((config, data), "gradient_checkpointing", default=True), True),
+        )
         scheduler = pipe.scheduler
         vae_scale = getattr(pipe.vae.config, "scaling_factor", 1.0)
         vae_dtype = next((parameter.dtype for parameter in pipe.vae.parameters()), torch.bfloat16)
-        cached = []
+        cached = LatentRamCache(_latent_cache_budget_bytes(config, data))
         with ModelStaging(pipe, torch, generation=False) as parking:
             staging_info = parking.staging_info()
             if staging_info["mode"] == "staged" or staging_info["memory"] == "pageable":
@@ -622,7 +871,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                     embeds = encoded[0] if isinstance(encoded, tuple) else encoded
                 embeds = _cache_training_tensors(parking, embeds, f"prompt embeddings {index + 1}")
                 parking.offload(*encoders)
-                cached.append((latent, embeds))
+                cached.add((latent, embeds), _tensor_tree_nbytes(latent) + _tensor_tree_nbytes(embeds))
                 parking.prefetch(denoiser)
                 emit_progress(request_id, 0.2 * (index + 1) / len(paths), "caching_latents", f"latent {index + 1}/{len(paths)}")
             parking.offload()
@@ -679,10 +928,21 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
             save_file(state, str(checkpoint), metadata=metadata)
             staging_info = parking.staging_info()
+        staging_info.update({
+            "optimizer": optimizer_label,
+            "gradient_checkpointing": gradient_checkpointing_targets,
+            "latent_cache_budget_bytes": cached.budget_bytes,
+            "latent_cache_peak_bytes": cached.peak_bytes,
+            "latent_cache_evictions": cached.evictions,
+        })
         return final_loss, staging_info
-    except (Cancelled, InvalidRequest):
+    except WorkerFailure:
         raise
     except Exception as error:
+        if _is_cuda_oom(error, torch):
+            pipe = None
+            network = None
+            _raise_cuda_oom("diffusion LoRA training", error, torch)
         raise DomainError(f"diffusion LoRA training failed: {error}") from error
 
 

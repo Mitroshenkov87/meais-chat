@@ -6,12 +6,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::automode::{
-    BF16_RAM_MIN_MB, FULL_PRECISION_TURBO_MODEL, TURBO_16GB_MODEL, TURBO_BF16_MODEL,
+    classify_hardware, image_memory_preset, BF16_RAM_MIN_GIB, FULL_PRECISION_TURBO_MODEL,
+    TURBO_16GB_MODEL, TURBO_BF16_MODEL, VRAM_16_GIB_MB, VRAM_24_MIN_MB,
 };
 use crate::hardware::HardwareProfile;
 use crate::mdl::{
-    LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelStore, SuiteCatalog, SuiteMirror,
-    SuiteMirrorKind, SuiteModelDescriptor, SuiteModelFile, SuiteSourceResolver,
+    LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelMode, ModelStore, SuiteCatalog,
+    SuiteMirror, SuiteMirrorKind, SuiteModelDescriptor, SuiteModelFile, SuiteSourceResolver,
 };
 use crate::persistence::{
     backup_path, read_json_with_backup, remove_with_backup, write_json_atomically,
@@ -133,50 +134,41 @@ pub struct SetupRecommendation {
 }
 
 pub fn recommend_for_vram(total_vram_mb: u64, total_ram_mb: u64) -> SetupRecommendation {
-    const GIB_MB: u64 = 1024;
-    let (tier, image_model_id, image_precision, image_steps, cpu_offload, tier_note) =
-        if total_vram_mb < 16 * GIB_MB {
-            (
-                VramTier::Below16,
-                TURBO_16GB_MODEL,
-                "nf4",
-                8,
-                true,
-                "Use the optimized Z-Image-Turbo FP8 preset with CPU offload, smaller images, and one GPU job at a time.",
-            )
-        } else if total_vram_mb < 23_000 {
-            (
-                VramTier::From16To23,
-                TURBO_16GB_MODEL,
-                "fp8",
-                8,
-                false,
-                "The 16 GB Z-Image-Turbo preset fits 16 GB and leaves room for the catalog chat and dubbing defaults when sections run one at a time.",
-            )
-        } else if total_ram_mb >= BF16_RAM_MIN_MB {
-            (
-                VramTier::AtLeast24,
-                TURBO_BF16_MODEL,
-                "bf16",
-                8,
-                false,
-                "24 GB VRAM and at least 64 GB system RAM select the BF16 Z-Image-Turbo transformer with the FP8 text encoder for better quality; components remain staged between RAM and VRAM.",
-            )
-        } else {
-            (
-                VramTier::AtLeast24,
-                TURBO_16GB_MODEL,
-                "fp8",
-                8,
-                false,
-                "24 GB VRAM with less than 64 GB system RAM selects the FP8 Z-Image-Turbo preset to avoid exhausting ordinary RAM during staging.",
-            )
-        };
+    let hw_tier = classify_hardware(total_vram_mb, total_ram_mb);
+    let preset = image_memory_preset(
+        hw_tier,
+        total_vram_mb as f64 / 1024.0,
+        total_ram_mb as f64 / 1024.0,
+        ModelMode::Generate,
+    );
+    let tier = if total_vram_mb < VRAM_16_GIB_MB {
+        VramTier::Below16
+    } else if total_vram_mb < VRAM_24_MIN_MB {
+        VramTier::From16To23
+    } else {
+        VramTier::AtLeast24
+    };
+    let cpu_offload = matches!(tier, VramTier::Below16);
+    let precision_label = preset.precision.to_uppercase();
+    let tier_note = match tier {
+        VramTier::Below16 => format!(
+            "Use the optimized Z-Image-Turbo {precision_label} preset with CPU offload, smaller images, and one GPU job at a time."
+        ),
+        VramTier::From16To23 => format!(
+            "The 16 GB Z-Image-Turbo {precision_label} preset fits 16 GB and leaves room for the catalog chat and dubbing defaults when sections run one at a time."
+        ),
+        VramTier::AtLeast24 if preset.precision == "bf16" => format!(
+            "24 GB VRAM and at least {BF16_RAM_MIN_GIB} GiB system RAM select the BF16 Z-Image-Turbo transformer with the FP8 text encoder for better quality; components remain staged between RAM and VRAM."
+        ),
+        VramTier::AtLeast24 => format!(
+            "24 GB VRAM with less than {BF16_RAM_MIN_GIB} GiB system RAM selects the {precision_label} Z-Image-Turbo preset to avoid exhausting ordinary RAM during staging."
+        ),
+    };
     SetupRecommendation {
         tier,
-        image_model_id: image_model_id.into(),
-        image_precision: image_precision.into(),
-        image_steps,
+        image_model_id: preset.model_id.into(),
+        image_precision: preset.precision.into(),
+        image_steps: preset.steps,
         cpu_offload,
         chat_model_id: DEFAULT_CHAT_MODEL_ID.into(),
         dubbing_model_ids: DEFAULT_DUBBING_MODEL_IDS
@@ -184,7 +176,7 @@ pub fn recommend_for_vram(total_vram_mb: u64, total_ram_mb: u64) -> SetupRecomme
             .map(str::to_owned)
             .collect(),
         notes: vec![
-            tier_note.into(),
+            tier_note,
             "Chat uses a quantized GGUF catalog model; dubbing uses catalog ASR, diarization, TTS, and translation models. Run GPU-heavy sections separately."
                 .into(),
         ],
@@ -503,6 +495,9 @@ pub fn runtime_descriptor(descriptor: &SuiteModelDescriptor) -> ModelDescriptor 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::automode::{
+        generation_preset, BF16_RAM_MIN_MB, TURBO_16GB_PRECISION, TURBO_BF16_PRECISION,
+    };
 
     #[test]
     fn recommendations_cover_the_vram_tiers_and_exact_boundaries() {
@@ -580,6 +575,42 @@ mod tests {
             recommend_for_vram(24 * 1024, BF16_RAM_MIN_MB).image_model_id,
             TURBO_BF16_MODEL
         );
+    }
+
+    #[test]
+    fn setup_recommendations_share_automode_tiers_precision_and_labels() {
+        assert_eq!(TURBO_16GB_PRECISION, "fp8");
+        assert_eq!(TURBO_BF16_PRECISION, "bf16");
+        assert_eq!(BF16_RAM_MIN_MB, BF16_RAM_MIN_GIB * 1024);
+        for (vram_mb, ram_mb) in [
+            (8 * 1024, 32 * 1024),
+            (16 * 1024 - 1, 64 * 1024),
+            (16 * 1024, 64 * 1024),
+            (23_000 - 1, 64 * 1024),
+            (23_000, BF16_RAM_MIN_MB - 1),
+            (23_028, BF16_RAM_MIN_MB - 1),
+            (23_028, BF16_RAM_MIN_MB),
+            (24 * 1024, 64 * 1024),
+        ] {
+            let recommendation = recommend_for_vram(vram_mb, ram_mb);
+            let tier = classify_hardware(vram_mb, ram_mb);
+            let automatic = generation_preset(tier, vram_mb as f64 / 1024.0, ram_mb as f64 / 1024.0, &[]);
+            assert_eq!(recommendation.image_model_id, automatic.model_id);
+            assert_eq!(recommendation.image_precision, automatic.precision);
+            assert_eq!(recommendation.image_steps, automatic.steps);
+            assert_eq!(recommendation.image_precision == "bf16", recommendation.image_model_id == TURBO_BF16_MODEL);
+            assert!(!matches!(recommendation.image_precision.as_str(), "fp32" | "float32" | "fp16" | "float16"));
+            assert!(recommendation.notes[0].contains(&recommendation.image_precision.to_uppercase()));
+            if recommendation.tier == VramTier::Below16 {
+                assert!(recommendation.cpu_offload);
+            } else {
+                assert!(!recommendation.cpu_offload);
+            }
+        }
+        let note_16 = &recommend_for_vram(16 * 1024, 64 * 1024).notes[0];
+        assert!(note_16.contains("FP8"), "{note_16}");
+        let note_24_low_ram = &recommend_for_vram(24 * 1024, 32 * 1024).notes[0];
+        assert!(note_24_low_ram.contains(&format!("{BF16_RAM_MIN_GIB} GiB")), "{note_24_low_ram}");
     }
 
     #[test]

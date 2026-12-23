@@ -33,6 +33,10 @@ class FakeTensor:
             raise RuntimeError(self.pin_error)
         return FakeTensor(self.shape, self.dtype, "cpu", True, self.transfers, self.pin_error, self.pin_calls)
 
+    def copy_(self, source):
+        self.value = getattr(source, "value", self.value)
+        return self
+
     def is_pinned(self):
         return self.pinned
 
@@ -452,17 +456,19 @@ class GenerationStagingTests(unittest.TestCase):
 
     def test_prefetch_pins_only_on_demand_without_repinning_prepared_weights(self):
         pipe = FakePipeline()
-        with stage.ModelStaging(pipe, FakeTorch()) as parking:
+        pool = stage.PinnedBufferPool()
+        with stage.ModelStaging(pipe, FakeTorch(), pool=pool) as parking:
             data = pipe.transformer.parameters_list[0].data
             self.assertEqual(len(data.pin_calls), 0)
             parking.prefetch("transformer")
             self.assertEqual(len(data.pin_calls), 1)
+            allocated = pool.allocated_count
             parking.prefetch("transformer")
             self.assertEqual(len(data.pin_calls), 1)
+            self.assertEqual(pool.allocated_count, allocated)
             pipe.transformer.parameters_list[0].data = FakeTensor(pin_calls=data.pin_calls)
             parking.prefetch("transformer")
             self.assertTrue(pipe.transformer.parameters_list[0].data.is_pinned())
-            self.assertEqual(len(data.pin_calls), 2)
 
     def test_cached_tensor_pin_failure_is_reported(self):
         pipe = FakePipeline()
@@ -572,7 +578,7 @@ class GenerationStagingTests(unittest.TestCase):
 
 
 class TrainingStagingTests(unittest.TestCase):
-    def _run_training(self, pipe, torch):
+    def _run_training(self, pipe, torch, config_extra=None, dataset_count=1, extra_modules=None):
         loss_inputs = []
 
         def mse_loss(prediction, noise):
@@ -615,16 +621,22 @@ class TrainingStagingTests(unittest.TestCase):
             "safetensors": types.SimpleNamespace(),
             "safetensors.torch": types.SimpleNamespace(load_file=lambda *_args, **_kwargs: {}, save_file=save_file),
         }
-        data = {"dataset": {"entries": [{"path": "image.png"}]}}
+        if extra_modules:
+            modules.update(extra_modules)
+        data = {"dataset": {"entries": [{"path": f"image-{index}.png"} for index in range(dataset_count)]}}
         config = {"rank": 4, "steps": 2, "training_seed": 3}
+        if config_extra:
+            config.update(config_extra)
+        paths = [entry["path"] for entry in data["dataset"]["entries"]]
+        progress = []
         with mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(images_worker, "force_cpu", return_value=False), \
                 mock.patch.object(images_worker, "has_cuda", return_value=True), \
                 mock.patch.object(images_worker, "has_package", return_value=True), \
                 mock.patch.object(images_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
                 mock.patch.object(images_worker, "resolve_model_dir", return_value=Path("model")), \
-                mock.patch.object(images_worker, "_dataset_images", return_value=["image.png"]), \
-                mock.patch.object(images_worker, "emit_progress"):
+                mock.patch.object(images_worker, "_dataset_images", return_value=paths), \
+                mock.patch.object(images_worker, "emit_progress", side_effect=lambda *args: progress.append(args)):
             loss, info = images_worker._train_diffusion("request", data, config, "model", 2, Path("output.safetensors"), "new", None)
         return loss, info, load_dtypes, saved, loss_inputs
 
@@ -715,6 +727,227 @@ class TrainingStagingTests(unittest.TestCase):
             self.assertTrue(0.0 < timestep.value < 1.0)
             self.assertNotEqual(timestep.value, round(timestep.value))
         self.assertTrue(all(target.device == "cuda" for _prediction, target in loss_inputs))
+
+
+class TrainingMemoryControlTests(unittest.TestCase):
+    def _run_training(self, pipe, torch, **kwargs):
+        return TrainingStagingTests._run_training(self, pipe, torch, **kwargs)
+
+    def test_gradient_checkpointing_enabled_by_default_and_disabled_on_request(self):
+        pipe = FakePipeline()
+        pipe.transformer.enable_gradient_checkpointing = mock.Mock()
+        pipe.text_encoder.enable_gradient_checkpointing = mock.Mock()
+        pipe.text_encoder_2.enable_gradient_checkpointing = mock.Mock()
+        _loss, info, _dtypes, _saved, _inputs = self._run_training(pipe, FakeTorch())
+        pipe.transformer.enable_gradient_checkpointing.assert_called_once_with()
+        pipe.text_encoder.enable_gradient_checkpointing.assert_called_once_with()
+        pipe.text_encoder_2.enable_gradient_checkpointing.assert_called_once_with()
+        self.assertIn("denoiser", info["gradient_checkpointing"])
+
+        disabled_pipe = FakePipeline()
+        disabled_pipe.transformer.enable_gradient_checkpointing = mock.Mock()
+        self._run_training(disabled_pipe, FakeTorch(), config_extra={"gradient_checkpointing": False})
+        disabled_pipe.transformer.enable_gradient_checkpointing.assert_not_called()
+
+    def test_adamw8bit_selected_when_bitsandbytes_is_installed(self):
+        bnb_calls = []
+
+        class FakeBnbAdamW:
+            def __init__(self, params, lr=None):
+                bnb_calls.append((list(params), lr))
+
+            def step(self):
+                return None
+
+            def zero_grad(self, set_to_none=True):
+                return None
+
+        bnb_package = types.ModuleType("bitsandbytes")
+        bnb_optim = types.ModuleType("bitsandbytes.optim")
+        bnb_optim.AdamW8bit = FakeBnbAdamW
+        bnb_package.optim = bnb_optim
+        torch = FakeTorch()
+        torch.optim.AdamW = mock.Mock(side_effect=AssertionError("8-bit optimizer must be used when installed"))
+        pipe = FakePipeline()
+        _loss, info, _d, _s, _i = self._run_training(
+            pipe,
+            torch,
+            config_extra={"optimizer": "adamw8bit"},
+            extra_modules={"bitsandbytes": bnb_package, "bitsandbytes.optim": bnb_optim},
+        )
+        self.assertEqual(len(bnb_calls), 1)
+        self.assertEqual(info["optimizer"], "adamw8bit")
+        self.assertEqual(info["latent_cache_budget_bytes"], images_worker.DEFAULT_LATENT_CACHE_BUDGET_MB * 1024 * 1024)
+
+    def test_adamw8bit_falls_back_to_torch_adamw_with_note(self):
+        adamw_instances = []
+
+        class RecordingAdamW:
+            def __init__(self, params, lr=None):
+                adamw_instances.append((list(params), lr))
+
+            def step(self):
+                return None
+
+            def zero_grad(self, set_to_none=True):
+                return None
+
+        torch = FakeTorch()
+        torch.optim.AdamW = RecordingAdamW
+        pipe = FakePipeline()
+        config_extra = {"optimizer": "adamw8bit"}
+        data = {"dataset": {"entries": [{"path": "image.png"}]}}
+        config = {"rank": 4, "learning_rate": 5e-5, **config_extra}
+        notes = []
+        functional = types.SimpleNamespace(mse_loss=lambda p, n: FakeTensor(dtype="float32", device=p.device))
+        torch.nn = types.SimpleNamespace(functional=functional)
+        modules = {
+            "torch": torch,
+            "torch.nn": types.SimpleNamespace(),
+            "torch.nn.functional": functional,
+            "diffusers": types.SimpleNamespace(DiffusionPipeline=type("L", (), {"from_pretrained": classmethod(lambda cls, root, **kw: pipe)})()),
+            "peft": types.SimpleNamespace(
+                LoraConfig=lambda **kw: object(),
+                get_peft_model=lambda net, cfg: net,
+                get_peft_model_state_dict=lambda net: {"a": net.parameters_list[0].data},
+                set_peft_model_state_dict=lambda *a, **k: None,
+            ),
+            "PIL": types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1))),
+            "numpy": types.SimpleNamespace(asarray=lambda *a, **k: FakeArray(), float32="float32"),
+            "safetensors": types.SimpleNamespace(),
+            "safetensors.torch": types.SimpleNamespace(load_file=lambda *a, **k: {}, save_file=lambda *a, **k: None),
+        }
+        with mock.patch.dict(sys.modules, {**modules, "bitsandbytes": None, "bitsandbytes.optim": None}), \
+                mock.patch.object(images_worker, "force_cpu", return_value=False), \
+                mock.patch.object(images_worker, "has_cuda", return_value=True), \
+                mock.patch.object(images_worker, "has_package", return_value=True), \
+                mock.patch.object(images_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                mock.patch.object(images_worker, "resolve_model_dir", return_value=Path("model")), \
+                mock.patch.object(images_worker, "_dataset_images", return_value=["image.png"]), \
+                mock.patch.object(images_worker, "emit_progress", side_effect=lambda *a: notes.append(a)):
+            _loss, info = images_worker._train_diffusion("request", data, config, "model", 2, Path("out.safetensors"), "new", None)
+        self.assertEqual(len(adamw_instances), 1)
+        self.assertEqual(adamw_instances[0][1], 5e-5)
+        self.assertEqual(info["optimizer"], "adamw")
+        self.assertTrue(any("bitsandbytes" in str(args[3]) and "AdamW" in str(args[3]) for args in notes if len(args) > 3))
+
+    def test_bounded_latent_cache_evicts_oldest_entries(self):
+        pipe = FakePipeline()
+        budget_mb = 0.0005
+        _loss, info, _d, _s, _i = self._run_training(
+            pipe, FakeTorch(), config_extra={"latent_cache_budget_mb": budget_mb}, dataset_count=6
+        )
+        self.assertEqual(info["latent_cache_budget_bytes"], int(budget_mb * 1024 * 1024))
+        self.assertEqual(info["latent_cache_evictions"], 4)
+        self.assertLessEqual(info["latent_cache_peak_bytes"], 2 * 256)
+
+    def test_cuda_oom_maps_to_retryable_cuda_oom_failure_and_clears_caches(self):
+        pipe = FakePipeline()
+        torch = FakeTorch()
+        torch.cuda.OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
+
+        def explode(*_args, **_kwargs):
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+        pipe.transformer.forward = explode
+        images_worker._PIPELINE_CACHE[("stale", "text_to_image", "bf16", "staged")] = object()
+        functional = types.SimpleNamespace(mse_loss=lambda p, n: FakeTensor(dtype="float32"))
+        torch.nn = types.SimpleNamespace(functional=functional)
+        modules = {
+            "torch": torch,
+            "torch.nn": types.SimpleNamespace(),
+            "torch.nn.functional": functional,
+            "diffusers": types.SimpleNamespace(DiffusionPipeline=type("L", (), {"from_pretrained": classmethod(lambda cls, root, **kw: pipe)})()),
+            "peft": types.SimpleNamespace(
+                LoraConfig=lambda **kw: object(),
+                get_peft_model=lambda net, cfg: net,
+                get_peft_model_state_dict=lambda net: {"a": net.parameters_list[0].data},
+                set_peft_model_state_dict=lambda *a, **k: None,
+            ),
+            "PIL": types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1))),
+            "numpy": types.SimpleNamespace(asarray=lambda *a, **k: FakeArray(), float32="float32"),
+            "safetensors": types.SimpleNamespace(),
+            "safetensors.torch": types.SimpleNamespace(load_file=lambda *a, **k: {}, save_file=lambda *a, **k: None),
+        }
+        with mock.patch.dict(sys.modules, modules), \
+                mock.patch.object(images_worker, "force_cpu", return_value=False), \
+                mock.patch.object(images_worker, "has_cuda", return_value=True), \
+                mock.patch.object(images_worker, "has_package", return_value=True), \
+                mock.patch.object(images_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                mock.patch.object(images_worker, "resolve_model_dir", return_value=Path("model")), \
+                mock.patch.object(images_worker, "_dataset_images", return_value=["image.png"]), \
+                mock.patch.object(images_worker, "emit_progress"):
+            with self.assertRaises(images_worker.WorkerFailure) as raised:
+                images_worker._train_diffusion("request", {"dataset": {}}, {"rank": 4}, "model", 2, Path("out.safetensors"), "new", None)
+        self.assertEqual(raised.exception.code, "cuda_oom")
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual(images_worker._PIPELINE_CACHE, {})
+        self.assertGreater(torch.cuda.empty_calls, 0)
+
+
+class PinnedBufferPoolTests(unittest.TestCase):
+    def test_pool_recycles_released_buffers_keyed_by_size_and_dtype(self):
+        pool = stage.PinnedBufferPool(max_bytes=10_000)
+        source_a = FakeTensor(dtype="bfloat16")
+        source_b = FakeTensor(dtype="bfloat16")
+        buffer_a = pool.acquire(source_a)
+        pool.release(buffer_a)
+        allocated = pool.allocated_count
+
+        buffer_b = pool.acquire(source_b)
+        self.assertIs(buffer_b, buffer_a)
+        self.assertEqual(pool.allocated_count, allocated)
+        self.assertGreaterEqual(pool.reuse_count, 1)
+        pool.release(buffer_b)
+
+        other_dtype = pool.acquire(FakeTensor(dtype="float32"))
+        self.assertIsNot(other_dtype, buffer_a)
+        pool.release(other_dtype)
+        self.assertGreaterEqual(pool.allocated_count, allocated + 1)
+
+    def test_pool_budget_and_max_buffers_are_bounded(self):
+        pool = stage.PinnedBufferPool(max_bytes=200, max_buffers=2, max_idle_per_key=4)
+        first = pool.acquire(FakeTensor())
+        second = pool.acquire(FakeTensor())
+        self.assertIsNotNone(first)
+        self.assertIsNone(second, "second 128-byte buffer must exceed the 200-byte pool budget")
+        self.assertIsNone(pool.acquire(FakeTensor()))
+        pool.release(first)
+        reused = pool.acquire(FakeTensor())
+        self.assertIs(reused, first)
+        self.assertEqual(pool.allocated_count, 1)
+        pool.release(reused)
+        pool.clear()
+        self.assertEqual(pool.allocated_bytes, 0)
+
+    def test_staging_reuses_pool_across_offload_cycles_without_repining(self):
+        pipe = FakePipeline()
+        torch = FakeTorch()
+        pool = stage.PinnedBufferPool(max_bytes=1024 * 1024)
+        with stage.ModelStaging(pipe, torch, pool=pool) as parking:
+            for _ in range(4):
+                parking.stage("transformer")
+                self.assertIn("transformer", parking.staging_info()["pinned_components"])
+                parking.offload("transformer")
+                self.assertNotIn("transformer", parking.staging_info()["pinned_components"])
+            allocated_after_cycles = pool.allocated_count
+            self.assertEqual(allocated_after_cycles, 1)
+            self.assertGreaterEqual(pool.reuse_count, 3)
+        self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+
+    def test_no_per_move_or_per_phase_empty_cache_only_explicit_flush(self):
+        pipe = FakePipeline()
+        torch = FakeTorch()
+        pool = stage.PinnedBufferPool()
+        with stage.ModelStaging(pipe, torch, pool=pool) as parking:
+            pipe(prompt="one", callback_on_step_end=lambda: {})
+            pipe(prompt="two", callback_on_step_end=lambda: {})
+            parking.stage("vae")
+            parking.offload("vae")
+            self.assertEqual(torch.cuda.empty_calls, 0)
+            parking.flush_cache()
+            self.assertEqual(torch.cuda.empty_calls, 1)
+        self.assertEqual(torch.cuda.empty_calls, 1)
 
 
 class TierTests(unittest.TestCase):

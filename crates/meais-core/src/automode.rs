@@ -9,9 +9,13 @@ pub const VRAM_12_GIB_MB: u64 = 12 * 1024;
 pub const VRAM_16_GIB_MB: u64 = 16 * 1024;
 pub const VRAM_24_MIN_MB: u64 = 23_000;
 pub const LOW_RAM_THRESHOLD_MB: u64 = 8 * 1024;
-pub const BF16_RAM_MIN_MB: u64 = 60_000;
+pub const BF16_RAM_MIN_GIB: u64 = 64;
+pub const BF16_RAM_MIN_MB: u64 = BF16_RAM_MIN_GIB * 1024;
 pub const TURBO_16GB_MODEL: &str = "z-image-turbo-bf16-16gb";
+// The 16 GB pack ships FP8 shards despite the legacy `bf16` segment in its id.
+pub const TURBO_16GB_PRECISION: &str = "fp8";
 pub const TURBO_BF16_MODEL: &str = "z-image-turbo-bf16";
+pub const TURBO_BF16_PRECISION: &str = "bf16";
 pub const LORA_BASE_MODEL: &str = TURBO_16GB_MODEL;
 pub const FULL_PRECISION_TURBO_MODEL: &str = "z-image-turbo";
 pub const SMALL_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-0.6b-base";
@@ -177,6 +181,43 @@ fn use_turbo_bf16(tier: HardwareTier, total_ram_gib: f64) -> bool {
     tier == HardwareTier::Vram24Plus && total_ram_gib * 1024.0 >= BF16_RAM_MIN_MB as f64
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageMemoryPreset {
+    pub model_id: &'static str,
+    pub precision: &'static str,
+    pub steps: u32,
+    pub guidance: f32,
+    pub cpu_offload: bool,
+}
+
+pub fn image_memory_preset(
+    tier: HardwareTier,
+    memory_budget_gib: f64,
+    total_ram_gib: f64,
+    mode: ModelMode,
+) -> ImageMemoryPreset {
+    let bf16 = use_turbo_bf16(tier, total_ram_gib);
+    let model_id = if bf16 {
+        TURBO_BF16_MODEL
+    } else {
+        TURBO_16GB_MODEL
+    };
+    let precision = if tier == HardwareTier::CpuOnly {
+        "nf4"
+    } else if bf16 {
+        TURBO_BF16_PRECISION
+    } else {
+        select_quant(model_id, memory_budget_gib, mode).unwrap_or("nf4")
+    };
+    ImageMemoryPreset {
+        model_id,
+        precision,
+        steps: 8,
+        guidance: 1.0,
+        cpu_offload: tier < HardwareTier::Vram16,
+    }
+}
+
 pub fn lora_preset(
     tier: HardwareTier,
     memory_budget_gib: f64,
@@ -199,20 +240,9 @@ pub fn lora_preset(
                 .clamp(values.min_steps, values.max_steps)
         })
         .unwrap_or(values.default_steps);
-    let bf16 = use_turbo_bf16(tier, total_ram_gib);
-    let base_model = if bf16 {
-        TURBO_BF16_MODEL
-    } else {
-        LORA_BASE_MODEL
-    };
-    let selected = select_quant(base_model, memory_budget_gib, ModelMode::Train);
-    let precision = if tier == HardwareTier::CpuOnly {
-        "nf4"
-    } else if bf16 {
-        "bf16"
-    } else {
-        selected.unwrap_or("nf4")
-    };
+    let shared = image_memory_preset(tier, memory_budget_gib, total_ram_gib, ModelMode::Train);
+    let base_model = shared.model_id;
+    let precision = shared.precision;
     let descriptor_reason = descriptors
         .iter()
         .find(|descriptor| descriptor.id == base_model)
@@ -332,6 +362,7 @@ pub struct GenerationPreset {
     pub precision: &'static str,
     pub steps: u32,
     pub guidance: f32,
+    pub cpu_offload: bool,
     pub reason: String,
 }
 
@@ -341,22 +372,11 @@ pub fn generation_preset(
     total_ram_gib: f64,
     descriptors: &[SuiteModelDescriptor],
 ) -> GenerationPreset {
-    let bf16 = use_turbo_bf16(tier, total_ram_gib);
-    let model_id = if bf16 {
-        TURBO_BF16_MODEL
-    } else {
-        TURBO_16GB_MODEL
-    };
-    let selected = select_quant(model_id, memory_budget_gib, ModelMode::Generate);
-    let precision = if tier == HardwareTier::CpuOnly {
-        "nf4"
-    } else if bf16 {
-        "bf16"
-    } else {
-        selected.unwrap_or("nf4")
-    };
-    let steps = 8;
-    let guidance = 1.0;
+    let shared = image_memory_preset(tier, memory_budget_gib, total_ram_gib, ModelMode::Generate);
+    let model_id = shared.model_id;
+    let precision = shared.precision;
+    let steps = shared.steps;
+    let guidance = shared.guidance;
     let minimum = descriptors
         .iter()
         .find(|descriptor| descriptor.id == model_id)
@@ -372,6 +392,7 @@ pub fn generation_preset(
         precision,
         steps,
         guidance,
+        cpu_offload: shared.cpu_offload,
         reason: format!(
             "{} selects {model_id} with {minimum}. {precision} fits the available memory budget; {steps} steps and guidance {guidance:.1} suit this distilled model.",
             tier.label(),
@@ -563,7 +584,33 @@ mod tests {
             assert_eq!(lora.base_model, expected_model);
             assert_eq!(lora.precision, expected_precision);
         }
-        assert_eq!(BF16_RAM_MIN_MB, 60_000);
+        assert_eq!(BF16_RAM_MIN_MB, 64 * 1024);
+    }
+
+    #[test]
+    fn shared_image_preset_drives_generation_and_lora_with_matching_precision_labels() {
+        use super::{image_memory_preset, BF16_RAM_MIN_GIB, ModelMode};
+        for (vram_mb, ram_mb, budget_gib) in [
+            (12 * 1024, 32 * 1024, 12.0),
+            (16 * 1024, 64 * 1024, 16.0),
+            (23_028, BF16_RAM_MIN_MB - 1024, 22.0),
+            (24 * 1024, BF16_RAM_MIN_GIB * 1024, 24.0),
+        ] {
+            let tier = classify_hardware(vram_mb, ram_mb);
+            let generation = generation_preset(tier, budget_gib, ram_mb as f64 / 1024.0, &image_descriptors());
+            let shared = image_memory_preset(tier, budget_gib, ram_mb as f64 / 1024.0, ModelMode::Generate);
+            assert_eq!(generation.model_id, shared.model_id);
+            assert_eq!(generation.precision, shared.precision);
+            assert_eq!(generation.cpu_offload, shared.cpu_offload);
+            assert!(!matches!(generation.precision, "fp32" | "float32"));
+            assert_ne!(generation.precision, "float32");
+            let lora = lora_preset(tier, budget_gib, ram_mb as f64 / 1024.0, None, &image_descriptors());
+            assert_eq!(lora.precision == "bf16", lora.base_model == TURBO_BF16_MODEL);
+        }
+        let sixteen = image_memory_preset(HardwareTier::Vram16, 16.0, 64.0, ModelMode::Generate);
+        assert_eq!(sixteen.model_id, TURBO_16GB_MODEL);
+        assert_eq!(sixteen.precision, "fp8");
+        assert!(!sixteen.cpu_offload);
     }
 
     #[test]

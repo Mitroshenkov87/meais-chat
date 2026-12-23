@@ -314,6 +314,66 @@ mod tests {
     }
 
     #[test]
+    fn unified_vram_tiers_produce_optimized_worker_precision_and_offload() {
+        use meais_core::automode::{
+            classify_hardware, generation_preset, HardwareTier, BF16_RAM_MIN_MB, TURBO_16GB_MODEL,
+            TURBO_BF16_MODEL, VRAM_16_GIB_MB, VRAM_24_MIN_MB,
+        };
+        use meais_core::setup::{recommend_for_vram, VramTier};
+
+        for (vram_mb, ram_mb, budget_gib, expected_tier) in [
+            (12 * 1024, 32 * 1024, 12.0, VramTier::Below16),
+            (VRAM_16_GIB_MB, 64 * 1024, 16.0, VramTier::From16To23),
+            (VRAM_24_MIN_MB - 1, 64 * 1024, 22.0, VramTier::From16To23),
+            (VRAM_24_MIN_MB, BF16_RAM_MIN_MB - 1, 22.5, VramTier::AtLeast24),
+            (24 * 1024, BF16_RAM_MIN_MB, 24.0, VramTier::AtLeast24),
+        ] {
+            let recommendation = recommend_for_vram(vram_mb, ram_mb);
+            assert_eq!(recommendation.tier, expected_tier);
+            let hw_tier = classify_hardware(vram_mb, ram_mb);
+            let automatic = generation_preset(hw_tier, budget_gib, ram_mb as f64 / 1024.0, &[]);
+            assert_eq!(recommendation.image_model_id, automatic.model_id);
+            assert_eq!(recommendation.image_precision, automatic.precision);
+            assert!(!matches!(recommendation.image_precision.as_str(), "fp32" | "float32"));
+
+            let mut job = CanvasJobSpec::new("a portrait");
+            job.base_model_id = recommendation.image_model_id.clone();
+            job.parameters.insert(
+                "precision".into(),
+                serde_json::Value::String(recommendation.image_precision.clone()),
+            );
+            job.parameters.insert(
+                "cpu_offload".into(),
+                serde_json::Value::Bool(recommendation.cpu_offload),
+            );
+            let request = bridge(30.0).worker_request(&job).expect("worker request");
+            assert_eq!(
+                request.parameters["precision"].as_str(),
+                Some(recommendation.image_precision.as_str())
+            );
+            assert_eq!(
+                request.parameters["cpu_offload"].as_bool(),
+                Some(recommendation.cpu_offload)
+            );
+        }
+
+        let sixteen = recommend_for_vram(VRAM_16_GIB_MB, 64 * 1024);
+        assert_eq!(sixteen.image_model_id, TURBO_16GB_MODEL);
+        assert_eq!(sixteen.image_precision, "fp8");
+        assert!(!sixteen.cpu_offload);
+        assert_eq!(
+            classify_hardware(VRAM_16_GIB_MB, 64 * 1024),
+            HardwareTier::Vram16
+        );
+        let twenty_four_bf16 = recommend_for_vram(24 * 1024, BF16_RAM_MIN_MB);
+        assert_eq!(twenty_four_bf16.image_model_id, TURBO_BF16_MODEL);
+        assert_eq!(twenty_four_bf16.image_precision, "bf16");
+        let twenty_four_fp8 = recommend_for_vram(24 * 1024, BF16_RAM_MIN_MB - 1);
+        assert_eq!(twenty_four_fp8.image_model_id, TURBO_16GB_MODEL);
+        assert_eq!(twenty_four_fp8.image_precision, "fp8");
+    }
+
+    #[test]
     fn canvas_worker_request_uses_absolute_output_directories() {
         let mut job = CanvasJobSpec::new("a portrait");
         let default_request = bridge(30.0).worker_request(&job).expect("worker request");

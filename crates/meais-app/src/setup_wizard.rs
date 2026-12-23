@@ -428,6 +428,10 @@ impl AppState {
                     "precision".into(),
                     serde_json::Value::String(self.wizard.recommendation.image_precision.clone()),
                 );
+                self.images.job.parameters.insert(
+                    "cpu_offload".into(),
+                    serde_json::Value::Bool(self.wizard.recommendation.cpu_offload),
+                );
                 self.images.notice = Some(
                     t(
                         language,
@@ -734,6 +738,69 @@ mod tests {
         assert_eq!(
             sample.file_name().and_then(|name| name.to_str()),
             Some("wizard-sample.png")
+        );
+    }
+
+    #[test]
+    fn setup_and_automatic_vram_tiers_and_parameters_stay_aligned() {
+        use meais_core::automode::{
+            classify_hardware, generation_preset, BF16_RAM_MIN_GIB, BF16_RAM_MIN_MB, TURBO_16GB_MODEL,
+            TURBO_BF16_MODEL,
+        };
+        use meais_core::setup::{recommend_for_vram, VramTier};
+
+        for (vram_mb, ram_mb) in [
+            (16 * 1024, 32 * 1024),
+            (16 * 1024, 64 * 1024),
+            (23_028, BF16_RAM_MIN_MB - 1),
+            (23_028, BF16_RAM_MIN_MB),
+            (24 * 1024, 64 * 1024),
+        ] {
+            let recommendation = recommend_for_vram(vram_mb, ram_mb);
+            let automatic = generation_preset(
+                classify_hardware(vram_mb, ram_mb),
+                vram_mb as f64 / 1024.0,
+                ram_mb as f64 / 1024.0,
+                &[],
+            );
+            assert_eq!(recommendation.image_model_id, automatic.model_id);
+            assert_eq!(recommendation.image_precision, automatic.precision);
+            assert_eq!(recommendation.image_steps, automatic.steps);
+            assert!(matches!(
+                recommendation.image_precision.as_str(),
+                "bf16" | "fp8" | "int8" | "nf4"
+            ));
+            assert_eq!(
+                recommendation.image_model_id == TURBO_BF16_MODEL,
+                recommendation.image_precision == "bf16"
+            );
+            if recommendation.image_model_id == TURBO_16GB_MODEL {
+                assert_ne!(recommendation.image_precision, "fp32");
+            }
+            if recommendation.tier == VramTier::From16To23 {
+                assert_eq!(recommendation.image_precision, "fp8");
+                assert!(!recommendation.cpu_offload);
+            }
+        }
+        assert!(recommend_for_vram(24 * 1024, BF16_RAM_MIN_GIB * 1024 - 1).notes[0]
+            .contains(&format!("{BF16_RAM_MIN_GIB} GiB")));
+
+        let (_directory, paths) = paths();
+        let hardware = HardwareSnapshot {
+            profile: None,
+            error: None,
+        };
+        let mut state = AppState::new(paths.clone());
+        state.wizard = SetupWizardState::new(&paths, &hardware);
+        state.wizard.recommendation = recommend_for_vram(12 * 1024, 64 * 1024);
+        state.open_wizard_example(WizardExample::Canvas).expect("canvas example");
+        assert_eq!(
+            state.images.job.parameters.get("precision").and_then(|v| v.as_str()),
+            Some(state.wizard.recommendation.image_precision.as_str())
+        );
+        assert_eq!(
+            state.images.job.parameters.get("cpu_offload").and_then(|v| v.as_bool()),
+            Some(true)
         );
     }
 

@@ -1,10 +1,12 @@
 import ctypes
 import os
 import sys
+import threading
 from contextlib import contextmanager
 
 GIB = 1024 ** 3
 HOST_RAM_PIN_RESERVE = GIB
+PINNED_POOL_DEFAULT_MAX_BYTES = 2 * GIB
 
 _COMPONENT_NAMES = (
     "text_encoder",
@@ -162,10 +164,125 @@ def _empty_cache(torch):
         pass
 
 
+class PinnedBufferPool:
+    def __init__(self, max_bytes=PINNED_POOL_DEFAULT_MAX_BYTES, max_buffers=512, max_idle_per_key=16):
+        self.max_bytes = max(0, int(max_bytes))
+        self.max_buffers = max(1, int(max_buffers))
+        self.max_idle_per_key = max(0, int(max_idle_per_key))
+        self._lock = threading.Lock()
+        self._idle = {}
+        self._leased = {}
+        self._sizes = {}
+        self._keys = {}
+        self.allocated_bytes = 0
+        self.allocated_count = 0
+        self.reuse_count = 0
+
+    @staticmethod
+    def _key(tensor):
+        return (tensor_nbytes(tensor), str(getattr(tensor, "dtype", None)))
+
+    def _forget_locked(self, key_id):
+        size = self._sizes.pop(key_id, 0)
+        self._keys.pop(key_id, None)
+        self.allocated_bytes = max(0, self.allocated_bytes - size)
+
+    def acquire(self, source_tensor):
+        size = tensor_nbytes(source_tensor)
+        if size <= 0:
+            return None
+        key = self._key(source_tensor)
+        copy_into = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            if bucket:
+                buffer = bucket.pop()
+                copy_into = buffer
+                self._leased[id(buffer)] = buffer
+            else:
+                if len(self._sizes) >= self.max_buffers or self.allocated_bytes + size > self.max_bytes:
+                    return None
+                buffer = source_tensor.pin_memory()
+                buffer_size = tensor_nbytes(buffer) or size
+                if buffer_size > size and self.allocated_bytes + buffer_size > self.max_bytes:
+                    return None
+                self._sizes[id(buffer)] = buffer_size
+                self._keys[id(buffer)] = key
+                self.allocated_bytes += buffer_size
+                self.allocated_count += 1
+                self._leased[id(buffer)] = buffer
+        if copy_into is not None:
+            copy = getattr(copy_into, "copy_", None)
+            if not callable(copy):
+                self.release(copy_into, reuse=False)
+                return self.acquire_fresh(source_tensor)
+            try:
+                copy(source_tensor)
+            except Exception:
+                self.release(copy_into, reuse=False)
+                raise
+            self.reuse_count += 1
+        return buffer
+
+    def acquire_fresh(self, source_tensor):
+        return self._allocate_tracked(source_tensor)
+
+    def _allocate_tracked(self, source_tensor):
+        size = tensor_nbytes(source_tensor)
+        with self._lock:
+            if len(self._sizes) >= self.max_buffers or self.allocated_bytes + size > self.max_bytes:
+                return None
+            buffer = source_tensor.pin_memory()
+            buffer_size = tensor_nbytes(buffer) or size
+            self._sizes[id(buffer)] = buffer_size
+            self._keys[id(buffer)] = self._key(source_tensor)
+            self.allocated_bytes += buffer_size
+            self.allocated_count += 1
+            self._leased[id(buffer)] = buffer
+            return buffer
+
+    def release(self, buffer, reuse=True):
+        if buffer is None:
+            return
+        key_id = id(buffer)
+        with self._lock:
+            if self._leased.pop(key_id, None) is None:
+                return
+            key = self._keys.get(key_id)
+            if reuse and key is not None:
+                bucket = self._idle.setdefault(key, [])
+                if len(bucket) < self.max_idle_per_key:
+                    bucket.append(buffer)
+                    return
+            self._forget_locked(key_id)
+
+    def clear(self):
+        with self._lock:
+            self._idle.clear()
+            self._leased.clear()
+            self._sizes.clear()
+            self._keys.clear()
+            self.allocated_bytes = 0
+
+
+_DEFAULT_PINNED_POOL = PinnedBufferPool()
+
+
+def pinned_buffer_pool():
+    return _DEFAULT_PINNED_POOL
+
+
+def flush_pinned_pool(torch=None):
+    _DEFAULT_PINNED_POOL.clear()
+    if torch is not None:
+        _empty_cache(torch)
+
+
 class ModelStaging:
-    def __init__(self, pipe, torch, mode=None, generation=True):
+    def __init__(self, pipe, torch, mode=None, generation=True, pool=None):
         self.pipe = pipe
         self.torch = torch
+        self.pool = PinnedBufferPool() if pool is None else pool
         self.generation = generation
         self.components = pipeline_components(pipe)
         self.weight_bytes = sum(component_nbytes(component) for component in self.components.values())
@@ -176,6 +293,7 @@ class ModelStaging:
         self._reasons = []
         self._pinned = set()
         self._prepared = set()
+        self._leases = {}
         self._active = False
         self._closing = False
         self._original_class = None
@@ -234,15 +352,26 @@ class ModelStaging:
         for name in names:
             if name in wanted:
                 self._move(name, "cuda")
-        if offloaded:
-            _empty_cache(self.torch)
 
     def offload(self, *names):
         targets = set(names) if names else set(self._gpu)
         for name in list(targets):
             self._move(name, "cpu")
-        if targets:
-            _empty_cache(self.torch)
+
+    def flush_cache(self):
+        self._release_all_leases()
+        _empty_cache(self.torch)
+
+    def _release_leases(self, name):
+        if self.pool is None:
+            self._leases.pop(name, None)
+            return
+        for buffer in self._leases.pop(name, []):
+            self.pool.release(buffer)
+
+    def _release_all_leases(self):
+        for name in list(self._leases):
+            self._release_leases(name)
 
     def close(self):
         self._closing = True
@@ -267,7 +396,7 @@ class ModelStaging:
             self._original_class = None
         for name in list(self.components):
             self._move(name, "cpu", force=True)
-        _empty_cache(self.torch)
+        self._release_all_leases()
         self._active = False
 
     def _move(self, name, device, force=False):
@@ -286,9 +415,11 @@ class ModelStaging:
             setattr(self.pipe, name, moved)
         if device == "cuda":
             self._gpu.add(name)
+            self._release_leases(name)
         else:
             self._gpu.discard(name)
             self._pinned.discard(name)
+            self._release_leases(name)
             if self._active and not self._closing:
                 self._update_memory_info()
 
@@ -338,7 +469,16 @@ class ModelStaging:
                 self._reason(f"{name}.{tensor_name} cannot be pinned; weights remain resident in pageable RAM")
                 continue
             try:
-                tensor.data = pin()
+                pooled = self.pool.acquire(data) if self.pool is not None else None
+                if pooled is not None:
+                    try:
+                        tensor.data = pooled
+                    except Exception:
+                        self.pool.release(pooled, reuse=False)
+                        raise
+                    self._leases.setdefault(name, []).append(pooled)
+                else:
+                    tensor.data = pin()
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
                 complete = False
                 self._reason(f"pinning failed for {name}.{tensor_name}: {error}; weights remain resident in pageable RAM")

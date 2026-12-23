@@ -592,6 +592,10 @@ impl AppState {
                     "precision".into(),
                     serde_json::Value::String(preset.precision.into()),
                 );
+                self.images.job.parameters.insert(
+                    "cpu_offload".into(),
+                    serde_json::Value::Bool(preset.cpu_offload),
+                );
             }
             AutomaticTask::ImageLora => {
                 let preset = lora_preset(
