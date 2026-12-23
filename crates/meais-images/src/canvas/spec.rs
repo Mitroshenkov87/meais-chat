@@ -32,6 +32,8 @@ pub enum OutputFormat {
     #[default]
     Webp,
     Jpeg,
+    Png,
+    Avif,
 }
 
 impl OutputFormat {
@@ -39,6 +41,8 @@ impl OutputFormat {
         match self {
             Self::Webp => "webp",
             Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Avif => "avif",
         }
     }
 
@@ -52,6 +56,8 @@ impl OutputFormat {
         match extension.as_str() {
             "webp" => Ok(Self::Webp),
             "jpg" | "jpeg" => Ok(Self::Jpeg),
+            "png" => Ok(Self::Png),
+            "avif" => Ok(Self::Avif),
             _ => Err(ImagesError::invalid_input(
                 "output format",
                 format!("unsupported image extension `{extension}`"),
@@ -584,7 +590,15 @@ mod tests {
     }
 
     #[test]
-    fn only_webp_and_jpeg_are_output_formats() {
+    fn webp_is_default_and_png_jpeg_avif_are_explicit_formats() {
+        assert_eq!(OutputFormat::default(), OutputFormat::Webp);
+        assert_eq!(OutputFormat::default().extension(), "webp");
+        assert_eq!(crate::forge::training::PREVIEW_FORMAT.extension(), "webp");
+        let job = CanvasJobSpec::new("default");
+        assert_eq!(
+            job.output_path("out"),
+            PathBuf::from("out").join(format!("{}.webp", job.id))
+        );
         assert_eq!(
             OutputFormat::from_path("result.webp").expect("WebP"),
             OutputFormat::Webp
@@ -593,6 +607,14 @@ mod tests {
             OutputFormat::from_path("result.jpeg").expect("JPEG"),
             OutputFormat::Jpeg
         );
-        assert!(OutputFormat::from_path("result.png").is_err());
+        assert_eq!(
+            OutputFormat::from_path("result.png").expect("PNG"),
+            OutputFormat::Png
+        );
+        assert_eq!(
+            OutputFormat::from_path("result.AVIF").expect("AVIF"),
+            OutputFormat::Avif
+        );
+        assert!(OutputFormat::from_path("result.bmp").is_err());
     }
 }

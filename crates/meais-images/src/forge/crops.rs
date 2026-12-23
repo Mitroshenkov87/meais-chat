@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::forge::dataset::{technical_issues, TechnicalIssue, MIN_IMAGE_SIDE};
+use crate::forge::dataset::{is_supported_image, technical_issues, TechnicalIssue, MIN_IMAGE_SIDE};
 use crate::{ImagesError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -540,7 +540,7 @@ pub fn dataset_sources(root: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let mut sources = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {
         let entry = entry?;
-        if entry.file_type().is_file() {
+        if entry.file_type().is_file() && is_supported_image(entry.path()) {
             sources.push(entry.into_path());
         }
     }
@@ -554,8 +554,8 @@ mod tests {
     use image::{DynamicImage, Rgba, RgbaImage};
 
     use super::{
-        image_id, prepare_dataset, prepare_dataset_with_hints, prepared_path, probe_webp, CropKind,
-        FaceHint, PhotoSource, PreparedFormat,
+        dataset_sources, image_id, prepare_dataset, prepare_dataset_with_hints, prepared_path,
+        probe_webp, CropKind, FaceHint, PhotoSource, PreparedFormat,
     };
     use crate::forge::dataset::TechnicalIssue;
 
@@ -646,6 +646,19 @@ mod tests {
             .photos
             .iter()
             .all(|photo| photo.crops[0].format == PreparedFormat::Webp));
+    }
+
+    #[test]
+    fn dataset_sources_discovers_avif_and_skips_non_images() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        fs::write(directory.path().join("one.avif"), b"avif bytes").expect("write AVIF");
+        fs::write(directory.path().join("two.AVIF"), b"avif bytes").expect("write AVIF");
+        fs::write(directory.path().join("three.png"), b"png bytes").expect("write PNG");
+        fs::write(directory.path().join("notes.txt"), b"text").expect("write text");
+        let sources = dataset_sources(directory.path()).expect("dataset sources");
+        assert_eq!(sources.len(), 3);
+        assert!(sources.iter().any(|path| path.ends_with("one.avif")));
+        assert!(sources.iter().any(|path| path.ends_with("two.AVIF")));
     }
 
     #[test]

@@ -161,12 +161,21 @@ pub fn scan_dataset(root: impl AsRef<Path>, mode: DatasetMode) -> Result<Dataset
         let bytes = fs::read(&path)
             .map_err(|error| ImagesError::io(format!("reading {}", path.display()), error))?;
         let sha256 = hex::encode(Sha256::digest(&bytes));
-        let reader = ImageReader::open(&path)
-            .map_err(|error| ImagesError::io(format!("opening {}", path.display()), error))?
-            .with_guessed_format()?;
-        let (width, height) = reader.into_dimensions()?;
-        let decoded = image::open(&path)?;
-        let mut technical_issues = technical_issues(&decoded);
+        let is_avif = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("avif"));
+        let (width, height, mut technical_issues) = if is_avif {
+            inspect_avif(&path, &bytes)?
+        } else {
+            let reader = ImageReader::open(&path)
+                .map_err(|error| ImagesError::io(format!("opening {}", path.display()), error))?
+                .with_guessed_format()?;
+            let (width, height) = reader.into_dimensions()?;
+            let decoded = image::open(&path)?;
+            let issues = technical_issues(&decoded);
+            (width, height, issues)
+        };
         if hashes.insert(sha256.clone(), path.clone()).is_some() {
             technical_issues.push(TechnicalIssue::DuplicateHash);
         }
@@ -191,7 +200,7 @@ pub fn scan_dataset(root: impl AsRef<Path>, mode: DatasetMode) -> Result<Dataset
     Ok(manifest)
 }
 
-fn is_supported_image(path: &Path) -> bool {
+pub(crate) fn is_supported_image(path: &Path) -> bool {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
@@ -201,6 +210,76 @@ fn is_supported_image(path: &Path) -> bool {
         extension.as_str(),
         "webp" | "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "avif"
     )
+}
+
+fn inspect_avif(path: &Path, bytes: &[u8]) -> Result<(u32, u32, Vec<TechnicalIssue>)> {
+    if let Ok(decoded) = image::open(path) {
+        let issues = technical_issues(&decoded);
+        return Ok((decoded.width(), decoded.height(), issues));
+    }
+    let (width, height) = avif_dimensions(bytes)?;
+    let mut issues = Vec::new();
+    if width.min(height) < MIN_IMAGE_SIDE {
+        issues.push(TechnicalIssue::TooSmall);
+    }
+    Ok((width, height, issues))
+}
+
+fn avif_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    let invalid = || {
+        ImagesError::invalid_input(
+            "AVIF dataset image",
+            "the file is not a valid AVIF container with an ispe box",
+        )
+    };
+    let brand_match = |slice: &[u8]| {
+        slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|brand| brand == b"avif" || brand == b"avis")
+    };
+    let ftyp = find_bmff_box(bytes, b"ftyp").ok_or_else(invalid)?;
+    if !ftyp.get(..4).is_some_and(&brand_match) && !brand_match(ftyp.get(8..).unwrap_or(&[])) {
+        return Err(invalid());
+    }
+    let meta = find_bmff_box(bytes, b"meta").ok_or_else(invalid)?;
+    let iprp = find_bmff_box(meta.get(4..).ok_or_else(invalid)?, b"iprp").ok_or_else(invalid)?;
+    let ipco = find_bmff_box(iprp, b"ipco").ok_or_else(invalid)?;
+    let ispe = find_bmff_box(ipco, b"ispe").ok_or_else(invalid)?;
+    let ispe_payload = ispe.get(4..12).ok_or_else(invalid)?;
+    let width = u32::from_be_bytes(ispe_payload[..4].try_into().map_err(|_| invalid())?);
+    let height = u32::from_be_bytes(ispe_payload[4..].try_into().map_err(|_| invalid())?);
+    if width == 0 || height == 0 {
+        return Err(invalid());
+    }
+    Ok((width, height))
+}
+
+fn find_bmff_box<'a>(bytes: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut position = 0_usize;
+    while position.checked_add(8)? <= bytes.len() {
+        let size32 = u32::from_be_bytes(bytes[position..position + 4].try_into().ok()?);
+        let name: &[u8] = &bytes[position + 4..position + 8];
+        let (header, size) = if size32 == 1 {
+            let largesize =
+                u64::from_be_bytes(bytes.get(position + 8..position + 16)?.try_into().ok()?);
+            (16_usize, usize::try_from(largesize).ok()?)
+        } else if size32 == 0 {
+            (8_usize, bytes.len() - position)
+        } else {
+            (8_usize, size32 as usize)
+        };
+        let end = position.checked_add(size)?;
+        if size < header || end > bytes.len() {
+            return None;
+        }
+        if name == target {
+            return Some(&bytes[position + header..end]);
+        }
+        position = end;
+    }
+    None
 }
 
 pub(crate) fn technical_issues(image: &DynamicImage) -> Vec<TechnicalIssue> {
@@ -344,12 +423,13 @@ fn pixel_difference(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use image::{DynamicImage, GrayImage, Luma, Rgba, RgbaImage};
 
     use super::{
-        has_collage_seams, laplacian_variance, scan_dataset, technical_issues, DatasetMode,
-        TechnicalIssue, MIN_IMAGE_SIDE,
+        avif_dimensions, has_collage_seams, laplacian_variance, scan_dataset, technical_issues,
+        DatasetMode, TechnicalIssue, MIN_IMAGE_SIDE,
     };
 
     #[test]
@@ -391,6 +471,82 @@ mod tests {
         assert_eq!(manifest.entries.len(), 5);
         assert_eq!(manifest.training_images().count(), 5);
         assert_eq!(manifest.issue_count(TechnicalIssue::DuplicateHash), 1);
+    }
+
+    #[test]
+    fn scanner_discovers_avif_images_alongside_png_jpeg_and_webp() {
+        use image::codecs::avif::AvifEncoder;
+        use image::ImageEncoder;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for (index, (size, name)) in [
+            (512, "0.avif"),
+            (128, "1.avif"),
+            (128, "2.AVIF"),
+            (128, "3.avif"),
+            (128, "4.avif"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let image = RgbaImage::from_fn(size, size, |x, y| {
+                Rgba([
+                    ((x + index as u32) % 251) as u8,
+                    (y % 239) as u8,
+                    (x ^ y) as u8,
+                    255,
+                ])
+            });
+            let mut encoded = Vec::new();
+            AvifEncoder::new_with_speed_quality(&mut encoded, 10, 80)
+                .write_image(image.as_raw(), size, size, image::ExtendedColorType::Rgba8)
+                .expect("AVIF encoding");
+            assert_eq!(
+                avif_dimensions(&encoded).expect("AVIF dimensions"),
+                (size, size)
+            );
+            fs::write(directory.path().join(name), encoded).expect("write AVIF");
+        }
+        RgbaImage::new(600, 600)
+            .save(directory.path().join("extra.png"))
+            .expect("PNG image");
+        DynamicImage::ImageRgba8(RgbaImage::new(600, 600))
+            .to_rgb8()
+            .save(directory.path().join("extra.jpg"))
+            .expect("JPEG image");
+        RgbaImage::new(600, 600)
+            .save(directory.path().join("extra.webp"))
+            .expect("WebP image");
+        fs::write(directory.path().join("notes.txt"), b"not an image").expect("text file");
+
+        let manifest = scan_dataset(directory.path(), DatasetMode::Expert).expect("dataset scan");
+        assert_eq!(manifest.entries.len(), 8);
+        let avif_entries: Vec<_> = manifest
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .relative_path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("avif"))
+            })
+            .collect();
+        assert_eq!(avif_entries.len(), 5);
+        let large = avif_entries
+            .iter()
+            .find(|entry| entry.relative_path == Path::new("0.avif"))
+            .copied()
+            .expect("large AVIF entry");
+        for entry in avif_entries
+            .iter()
+            .filter(|entry| entry.relative_path != Path::new("0.avif"))
+        {
+            assert!(entry.has_issue(TechnicalIssue::TooSmall));
+        }
+        assert_eq!((large.width, large.height), (512, 512));
+        assert!(!large.has_issue(TechnicalIssue::TooSmall));
+        assert_eq!(large.sha256.len(), 64);
     }
 
     #[test]
