@@ -132,6 +132,7 @@ pub enum Overlay {
     Models,
     JobLog,
     Settings,
+    About,
     CommandPalette,
     Shortcuts,
     SetupWizard,

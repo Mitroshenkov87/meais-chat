@@ -1,5 +1,7 @@
 # MEAIS Chat
 
+[![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+
 **MEAIS** (*making everything ai soft*) **Chat** is a unified, local-first AI desktop combine built in Rust.
 
 > **Working area.** MEAIS Chat is being built here now. This repository is a work in progress, not a finished release.
@@ -19,7 +21,7 @@ MEAIS Chat merges five integrated workflows into one desktop application, one sh
 - **Rust-first workspace** with integrated `crates/meais-core` (directly absorbing `meais-common` internals: paths, MDL model store & Ed25519 verification, cross-process GPU lock, hardware probing & VRAM budgeting, JSON-lines worker protocol v1, provenance metadata, license gate, and toolkit-agnostic theme tokens).
 - **Isolated Python workers** supervised behind the shared GPU lock over a strict JSON-lines protocol (`schemas/worker-protocol-v1.schema.json`).
 - **Desktop shell** built with `eframe` / `egui` (`crates/meais-app`) plus a unified `clap` CLI (`crates/meais-cli`) with `--json` output mode.
-- **100% local & permissive**: licensed under Apache-2.0 with the NO CLAUDE exclusion (LicenseRef-Apache-2.0-NO-CLAUDE), permissive dependencies only, zero cloud telemetry, and zero third-party cloud LLM SDKs.
+- **100% local & permissive**: licensed under Apache 2.0-NC (Apache License 2.0 with the NO CLAUDE exclusion, https://no-claude.com/, SPDX `LicenseRef-Apache-2.0-NC`), permissive dependencies only, zero cloud telemetry, and zero third-party cloud LLM SDKs.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the workspace crate map and protocol contracts, [`docs/CLI.md`](docs/CLI.md) for terminal control of workflows and the running GUI, and [`ATTRIBUTION.md`](ATTRIBUTION.md) for architectural credits and license hygiene.
 
@@ -29,4 +31,4 @@ Use separate virtual environments for the image and Qwen TTS Python dependencies
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under **Apache 2.0-NC** — the Apache License, Version 2.0 with the [NO CLAUDE exclusion](https://no-claude.com/) (SPDX `LicenseRef-Apache-2.0-NC`). See [LICENSE](LICENSE) for the full license text.

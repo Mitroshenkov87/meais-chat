@@ -4,7 +4,7 @@ use meais_core::MeaisPaths;
 
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, OrbIcon};
-use crate::state::AppState;
+use crate::state::{AppState, Overlay};
 use crate::theme::{
     page_header, pill, section_header, show_card, BORDER, CANVAS, DEEP_HONEY, ELEVATED, ERROR,
     HONEY, PANEL, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
@@ -71,6 +71,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
         );
         if icon_text_button(ui, OrbIcon::Info, tr("Open setup wizard")).clicked() {
             state.open_setup_wizard();
+        }
+        if icon_text_button(ui, OrbIcon::Info, tr("About")).clicked() {
+            state.toggle_overlay(Overlay::About);
         }
     });
     ui.add_space(SPACE_3);

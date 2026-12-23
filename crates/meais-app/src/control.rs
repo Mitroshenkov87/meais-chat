@@ -427,6 +427,7 @@ fn overlay_name(overlay: Overlay) -> &'static str {
         Overlay::Models => "models",
         Overlay::JobLog => "jobs",
         Overlay::Settings => "settings",
+        Overlay::About => "about",
         Overlay::CommandPalette => "command-palette",
         Overlay::Shortcuts => "shortcuts",
         Overlay::SetupWizard => "setup-wizard",

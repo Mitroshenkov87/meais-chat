@@ -470,6 +470,11 @@ impl MeaisApp {
                         self.state.open_command_palette();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::icons::icon_text_button(ui, OrbIcon::Info, t(language, "About"))
+                            .clicked()
+                        {
+                            self.state.toggle_overlay(Overlay::About);
+                        }
                         let open = !self.state.right_panel.collapsed;
                         if icon_button_with_shortcut(
                             ui,
@@ -627,7 +632,7 @@ impl MeaisApp {
                 self.apply_wizard_actions(actions);
                 return;
             }
-            Overlay::Models | Overlay::JobLog | Overlay::Settings => {}
+            Overlay::Models | Overlay::JobLog | Overlay::Settings | Overlay::About => {}
         }
         let language = self.state.settings.language;
         let mut open = true;
@@ -635,12 +640,21 @@ impl MeaisApp {
             Overlay::Models => t(language, "Model Manager · MDL"),
             Overlay::JobLog => t(language, "Job log"),
             Overlay::Settings => t(language, "Theme & Settings"),
+            Overlay::About => t(language, "About"),
             Overlay::CommandPalette | Overlay::Shortcuts | Overlay::SetupWizard => unreachable!(),
         };
         let screen = ctx.content_rect();
         let max_size = (screen.size() - Vec2::splat(64.0)).max(Vec2::new(320.0, 240.0));
-        let default_size = (screen.size() * 0.8).min(max_size);
-        let min_size = Vec2::new(700.0, 480.0).min(max_size);
+        let (default_size, min_size) = match overlay {
+            Overlay::About => (
+                Vec2::new(500.0, 300.0).min(max_size),
+                Vec2::new(440.0, 260.0).min(max_size),
+            ),
+            _ => (
+                (screen.size() * 0.8).min(max_size),
+                Vec2::new(700.0, 480.0).min(max_size),
+            ),
+        };
         let mut frame = nested_panel_frame();
         frame.fill = frame.fill.gamma_multiply(opacity);
         egui::Window::new(RichText::new(title).color(TEXT_PRIMARY.gamma_multiply(opacity)))
@@ -672,6 +686,7 @@ impl MeaisApp {
                             self.apply_settings_action(action);
                         }
                     }
+                    Overlay::About => views::about::show(ui, language),
                     Overlay::CommandPalette | Overlay::Shortcuts | Overlay::SetupWizard => {
                         unreachable!()
                     }

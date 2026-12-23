@@ -1,3 +1,4 @@
+pub mod about;
 pub mod books;
 pub mod chat;
 pub mod command_palette;
