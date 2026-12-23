@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use meais_chat_engine::CancellationToken;
 use meais_core::{
@@ -476,7 +479,7 @@ fn validate_stem_separation_model_id(model_id: &str) -> Result<()> {
     }
 }
 
-fn validate_path(kind: &str, path: &PathBuf) -> Result<()> {
+fn validate_path(kind: &str, path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         Err(DubbingError::invalid_input(
             kind,

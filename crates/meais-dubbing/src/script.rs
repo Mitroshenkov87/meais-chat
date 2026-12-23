@@ -573,14 +573,14 @@ pub fn shorten_text(text: &str, language: &str, min_keep: f64) -> Vec<String> {
         }
     }
     if !clauses.is_empty() && start < shortened.len() {
-        let candidate = format!("{}.", clauses[..clauses.len() - 0].join(" ").trim_end_matches([',', ';', ':', ' ']));
+        let candidate = format!("{}.", clauses.join(" ").trim_end_matches([',', ';', ':', ' ']));
         add(candidate, &mut output);
     }
     output
 }
 
 pub fn split_breath_groups(lines: &[ScriptLine]) -> Vec<Vec<ScriptLine>> {
-    let mut sorted: Vec<_> = lines.iter().cloned().collect();
+    let mut sorted: Vec<_> = lines.to_vec();
     sorted.sort_by(|left, right| {
         left.start_sec
             .total_cmp(&right.start_sec)

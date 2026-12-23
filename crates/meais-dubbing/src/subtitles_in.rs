@@ -61,8 +61,7 @@ pub fn parse_vtt(text: &str) -> Vec<SubtitleCue> {
             let uppercase = block.trim_start().to_ascii_uppercase();
             !uppercase.starts_with("NOTE") && !uppercase.starts_with("STYLE") && !uppercase.starts_with("REGION")
         })
-        .map(|block| parse_srt(block))
-        .flatten()
+        .flat_map(parse_srt)
         .collect()
 }
 
@@ -160,7 +159,7 @@ pub fn decode_subtitle_bytes(data: &[u8]) -> String {
 }
 
 fn decode_utf16(data: &[u8], little_endian: bool) -> String {
-    let units = data.chunks_exact(2).map(|pair| {
+    let units = data.as_chunks::<2>().0.iter().map(|pair| {
         if little_endian {
             u16::from_le_bytes([pair[0], pair[1]])
         } else {
@@ -173,7 +172,7 @@ fn decode_utf16(data: &[u8], little_endian: bool) -> String {
 }
 
 fn decode_cp1251(data: &[u8]) -> Option<String> {
-    data.iter().map(|byte| cp1251_char(*byte).map(char::from)).collect()
+    data.iter().map(|byte| cp1251_char(*byte)).collect()
 }
 
 fn cp1251_char(byte: u8) -> Option<char> {
@@ -460,7 +459,7 @@ pub fn language_matches(name: &str, language: &str) -> bool {
         _ => &[language],
     };
     name.to_lowercase()
-        .split(|character: char| matches!(character, ' ' | '.' | '_' | '-' | '[' | ']' | '(' | ')'))
+        .split([' ', '.', '_', '-', '[', ']', '(', ')'])
         .any(|token| aliases.iter().any(|alias| token.eq_ignore_ascii_case(alias)))
 }
 

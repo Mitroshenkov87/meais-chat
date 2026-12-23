@@ -38,19 +38,10 @@ impl BookFormat {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IngestOptions {
     pub metadata: BookMetadata,
     pub format: Option<BookFormat>,
-}
-
-impl Default for IngestOptions {
-    fn default() -> Self {
-        Self {
-            metadata: BookMetadata::default(),
-            format: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]

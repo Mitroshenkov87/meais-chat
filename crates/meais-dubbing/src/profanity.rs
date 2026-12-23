@@ -355,7 +355,7 @@ mod tests {
         assert!("other".parse::<ProfanityMode>().is_err());
         assert_eq!(apply_profanity_policy("fuck", ProfanityMode::Keep, "en"), "fuck");
         assert_eq!(apply_profanity_policy("fuck", ProfanityMode::Soften, "en"), "heck");
-        assert!(contains_profanity(" Scheiße ", "de") == false);
+        assert!(!contains_profanity(" Scheiße ", "de"));
         assert_eq!(soften_profanity("fuck", "de"), "fuck");
         assert!(!contains_profanity("ordinary text", "en"));
     }

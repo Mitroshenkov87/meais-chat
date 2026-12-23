@@ -64,23 +64,19 @@ impl From<LanguageCode> for String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", content = "value", rename_all = "snake_case")]
 pub enum AudioTrackSelector {
+    #[default]
     First,
     Index(u32),
     Language(LanguageCode),
 }
 
-impl Default for AudioTrackSelector {
-    fn default() -> Self {
-        Self::First
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubtitleFormat {
+    #[default]
     Srt,
     Ass,
 }
@@ -98,12 +94,6 @@ impl SubtitleFormat {
             Self::Srt => "srt",
             Self::Ass => "ass",
         }
-    }
-}
-
-impl Default for SubtitleFormat {
-    fn default() -> Self {
-        Self::Srt
     }
 }
 
@@ -152,17 +142,12 @@ impl Default for MixConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeStretchMode {
+    #[default]
     PureRust,
     Worker,
-}
-
-impl Default for TimeStretchMode {
-    fn default() -> Self {
-        Self::PureRust
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

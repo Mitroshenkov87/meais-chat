@@ -553,8 +553,10 @@ mod tests {
         let path = directory.path().join("checkpoint.json");
         let mut state = state();
         state.begin_stage(PipelineStage::Probe).expect("begin");
-        let mut artifacts = StageArtifacts::default();
-        artifacts.source_audio = Some(PathBuf::from("source.wav"));
+        let artifacts = StageArtifacts {
+            source_audio: Some(PathBuf::from("source.wav")),
+            ..StageArtifacts::default()
+        };
         state.complete_stage(PipelineStage::Probe, artifacts).expect("complete");
         state.save(&path).expect("first save");
         state.save(&path).expect("replacement");

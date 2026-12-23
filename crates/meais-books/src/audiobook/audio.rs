@@ -1,9 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rubato::{
+    audioadapter_buffers::direct::InterleavedSlice, Async, FixedAsync, Resampler,
+    SincInterpolationParameters,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{BooksError, Result};
+
+const RUBATO_CHUNK_SIZE: usize = 1_024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioBuffer {
@@ -20,7 +26,7 @@ impl AudioBuffer {
                 "sample rate and channel count must be positive",
             ));
         }
-        if samples.len() % usize::from(channels) != 0 {
+        if !samples.len().is_multiple_of(usize::from(channels)) {
             return Err(BooksError::invalid_input(
                 "audio buffer",
                 "interleaved samples do not contain a whole number of frames",
@@ -60,7 +66,11 @@ impl AudioBuffer {
                 "sample rate and channel count must be positive",
             ));
         }
-        if self.samples.len() % usize::from(self.channels) != 0 {
+        if !self
+            .samples
+            .len()
+            .is_multiple_of(usize::from(self.channels))
+        {
             return Err(BooksError::invalid_input(
                 "audio buffer",
                 "interleaved samples do not contain a whole number of frames",
@@ -151,7 +161,9 @@ pub fn read_wav_bytes(bytes: &[u8]) -> Result<AudioBuffer> {
         encoding_tag = u16_at(format, 24)?;
     }
     if channels == 0 || sample_rate == 0 || block_align == 0 {
-        return Err(parse_error("invalid sample rate, channel count, or block alignment"));
+        return Err(parse_error(
+            "invalid sample rate, channel count, or block alignment",
+        ));
     }
     let frame_bytes = usize::from(channels) * usize::from(bits.div_ceil(8));
     if frame_bytes == 0 || block_align < frame_bytes {
@@ -194,7 +206,11 @@ pub fn read_wav_bytes(bytes: &[u8]) -> Result<AudioBuffer> {
                         frame[offset + 2],
                         frame[offset + 3],
                     ]);
-                    if value.is_finite() { value } else { 0.0 }
+                    if value.is_finite() {
+                        value
+                    } else {
+                        0.0
+                    }
                 }
                 (1, bits) => {
                     return Err(parse_error(format!(
@@ -221,10 +237,12 @@ pub fn pcm16_bytes(audio: &AudioBuffer) -> Result<Vec<u8>> {
         .len()
         .checked_mul(2)
         .and_then(|length| u32::try_from(length).ok())
-        .ok_or_else(|| BooksError::invalid_input("WAV output", "audio exceeds the RIFF size limit"))?;
-    let riff_len = 36_u32
-        .checked_add(data_len)
-        .ok_or_else(|| BooksError::invalid_input("WAV output", "audio exceeds the RIFF size limit"))?;
+        .ok_or_else(|| {
+            BooksError::invalid_input("WAV output", "audio exceeds the RIFF size limit")
+        })?;
+    let riff_len = 36_u32.checked_add(data_len).ok_or_else(|| {
+        BooksError::invalid_input("WAV output", "audio exceeds the RIFF size limit")
+    })?;
     let mut output = Vec::with_capacity(riff_len as usize + 8);
     output.extend_from_slice(b"RIFF");
     output.extend_from_slice(&riff_len.to_le_bytes());
@@ -260,15 +278,13 @@ pub fn write_wav(path: impl AsRef<Path>, audio: &AudioBuffer) -> Result<()> {
 pub fn write_pcm16_wav(path: impl AsRef<Path>, audio: &AudioBuffer) -> Result<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            BooksError::io(format!("creating {}", parent.display()), error)
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
     }
     let bytes = pcm16_bytes(audio)?;
     let temporary = path.with_extension(format!("{}.tmp.wav", uuid::Uuid::new_v4()));
-    fs::write(&temporary, bytes).map_err(|error| {
-        BooksError::io(format!("writing WAV {}", temporary.display()), error)
-    })?;
+    fs::write(&temporary, bytes)
+        .map_err(|error| BooksError::io(format!("writing WAV {}", temporary.display()), error))?;
     fs::rename(&temporary, path).map_err(|error| {
         let _ = fs::remove_file(&temporary);
         BooksError::io(format!("publishing WAV {}", path.display()), error)
@@ -342,13 +358,15 @@ pub fn trim_silence_detailed(audio: &AudioBuffer, config: TrimConfig) -> Result<
             return false;
         }
         let values = &audio.samples[start * channels..end * channels];
-        let rms = (values.iter().map(|sample| sample * sample).sum::<f32>()
-            / values.len() as f32)
-            .sqrt();
+        let rms =
+            (values.iter().map(|sample| sample * sample).sum::<f32>() / values.len() as f32).sqrt();
         rms > threshold
     };
     let first = (0..frames).step_by(analysis).find(|start| loud(*start));
-    let last = (0..frames).step_by(analysis).rev().find(|start| loud(*start));
+    let last = (0..frames)
+        .step_by(analysis)
+        .rev()
+        .find(|start| loud(*start));
     let (Some(first), Some(last)) = (first, last) else {
         return Ok(TrimmedAudio {
             audio: audio.clone(),
@@ -362,8 +380,8 @@ pub fn trim_silence_detailed(audio: &AudioBuffer, config: TrimConfig) -> Result<
     let end = (speech_end + padding).min(frames);
     let mut samples = audio.samples[start * channels..end * channels].to_vec();
     let output_frames = end - start;
-    let fade = ((audio.sample_rate as u64 * config.fade_ms / 1_000) as usize)
-        .min(output_frames / 2);
+    let fade =
+        ((audio.sample_rate as u64 * config.fade_ms / 1_000) as usize).min(output_frames / 2);
     for index in 0..fade {
         let gain = index as f32 / fade.max(1) as f32;
         for channel in 0..channels {
@@ -414,7 +432,11 @@ pub fn normalize_rms(audio: &AudioBuffer, target_dbfs: f32) -> AudioBuffer {
     if !target_dbfs.is_finite() {
         return audio.clone();
     }
-    let rms = (audio.samples.iter().map(|sample| sample * sample).sum::<f32>()
+    let rms = (audio
+        .samples
+        .iter()
+        .map(|sample| sample * sample)
+        .sum::<f32>()
         / audio.samples.len().max(1) as f32)
         .sqrt();
     if rms <= f32::EPSILON {
@@ -477,8 +499,7 @@ pub fn resample_linear(audio: &AudioBuffer, sample_rate: u32) -> Result<AudioBuf
     let channels = usize::from(audio.channels);
     let mut samples = vec![0.0; output_frames * channels];
     for output_index in 0..output_frames {
-        let position = output_index as f64 * f64::from(audio.sample_rate)
-            / f64::from(sample_rate);
+        let position = output_index as f64 * f64::from(audio.sample_rate) / f64::from(sample_rate);
         let left = (position.floor() as usize).min(source_frames - 1);
         let right = (left + 1).min(source_frames - 1);
         let fraction = (position - left as f64) as f32;
@@ -491,8 +512,52 @@ pub fn resample_linear(audio: &AudioBuffer, sample_rate: u32) -> Result<AudioBuf
     AudioBuffer::new(samples, sample_rate, audio.channels)
 }
 
+pub fn resample_audio(audio: &AudioBuffer, sample_rate: u32) -> Result<AudioBuffer> {
+    if sample_rate == 0 || sample_rate == audio.sample_rate || audio.frame_count() == 0 {
+        return resample_linear(audio, sample_rate);
+    }
+
+    audio.validate()?;
+    let channels = usize::from(audio.channels);
+    let parameters = SincInterpolationParameters::default();
+    let mut resampler = Async::<f32>::new_sinc(
+        f64::from(sample_rate) / f64::from(audio.sample_rate),
+        1.0,
+        &parameters,
+        RUBATO_CHUNK_SIZE,
+        channels,
+        FixedAsync::Input,
+    )
+    .map_err(|error| {
+        BooksError::invalid_input(
+            "audio resampling",
+            format!("failed to initialize rubato: {error}"),
+        )
+    })?;
+    if audio.frame_count() < resampler.input_frames_next() {
+        return resample_linear(audio, sample_rate);
+    }
+
+    let input =
+        InterleavedSlice::new(&audio.samples, channels, audio.frame_count()).map_err(|error| {
+            BooksError::invalid_input(
+                "audio resampling",
+                format!("failed to prepare rubato input: {error}"),
+            )
+        })?;
+    let output = resampler
+        .process_all(&input, audio.frame_count(), None)
+        .map_err(|error| {
+            BooksError::invalid_input(
+                "audio resampling",
+                format!("rubato processing failed: {error}"),
+            )
+        })?;
+    AudioBuffer::new(output.take_data(), sample_rate, audio.channels)
+}
+
 pub fn convert_audio(audio: &AudioBuffer, sample_rate: u32, channels: u16) -> Result<AudioBuffer> {
-    resample_linear(&convert_channels(audio, channels)?, sample_rate)
+    resample_audio(&convert_channels(audio, channels)?, sample_rate)
 }
 
 pub fn silence_ms(duration_ms: u64, sample_rate: u32, channels: u16) -> AudioBuffer {
@@ -534,10 +599,7 @@ pub fn concat_wavs(
     sample_rate: u32,
     channels: u16,
 ) -> Result<AudioBuffer> {
-    let buffers = paths
-        .iter()
-        .map(read_wav)
-        .collect::<Result<Vec<_>>>()?;
+    let buffers = paths.iter().map(read_wav).collect::<Result<Vec<_>>>()?;
     let joined = concat_buffers(&buffers, gaps_ms, sample_rate, channels)?;
     write_wav(output, &joined)?;
     Ok(joined)
@@ -571,10 +633,9 @@ pub fn join_chunks(
                 .unwrap_or(0);
             let desired = (u128::from(rate) * u128::from(pause_ms) / 1_000) as usize;
             let extra = desired.saturating_sub(trailing_frames + trimmed.leading_frames);
-            joined.samples.resize(
-                joined.samples.len() + extra * usize::from(channels),
-                0.0,
-            );
+            joined
+                .samples
+                .resize(joined.samples.len() + extra * usize::from(channels), 0.0);
         }
         trailing_frames = trimmed.trailing_frames;
         joined.samples.extend(trimmed.audio.samples);
@@ -634,7 +695,10 @@ fn wav_encoding(bytes: &[u8]) -> Option<AudioEncoding> {
 
 pub fn inspect_flac_bytes(bytes: &[u8]) -> Result<AudioMetadata> {
     if !is_flac_bytes(bytes) || bytes.len() < 42 {
-        return Err(BooksError::parse("FLAC audio", "missing FLAC STREAMINFO header"));
+        return Err(BooksError::parse(
+            "FLAC audio",
+            "missing FLAC STREAMINFO header",
+        ));
     }
     let mut cursor = 4;
     let streaminfo = loop {
@@ -652,7 +716,10 @@ pub fn inspect_flac_bytes(bytes: &[u8]) -> Result<AudioMetadata> {
             .ok_or_else(|| BooksError::parse("FLAC audio", "invalid metadata block length"))?;
         if block_type == 0 {
             if length < 34 {
-                return Err(BooksError::parse("FLAC audio", "STREAMINFO block is too short"));
+                return Err(BooksError::parse(
+                    "FLAC audio",
+                    "STREAMINFO block is too short",
+                ));
             }
             break &bytes[start..end];
         }
@@ -692,6 +759,86 @@ mod tests {
     }
 
     #[test]
+    fn rubato_resampling_preserves_sine_quality() {
+        let source_rate = 48_000;
+        let target_rate = 44_100;
+        let frequency = 440.0_f64;
+        let samples = (0..source_rate as usize)
+            .map(|index| {
+                (2.0 * std::f64::consts::PI * frequency * index as f64 / f64::from(source_rate))
+                    .sin() as f32
+            })
+            .collect();
+        let audio = AudioBuffer::new(samples, source_rate, 1).expect("source audio");
+        let output = resample_audio(&audio, target_rate).expect("rubato resampling");
+        assert_eq!(output.sample_rate, target_rate);
+        assert_eq!(output.frame_count(), target_rate as usize);
+        let measured = output
+            .samples
+            .iter()
+            .enumerate()
+            .skip(1_024)
+            .take(40_000)
+            .map(|(index, sample)| {
+                // The 256-tap filter has 117.5 output frames of delay at this
+                // ratio; process_all can only trim the 117 whole-frame portion.
+                let expected = (2.0 * std::f64::consts::PI * frequency * (index as f64 + 0.5)
+                    / f64::from(target_rate))
+                .sin() as f32;
+                f64::from((sample - expected).powi(2))
+            })
+            .sum::<f64>();
+        let error = (measured / 40_000.0).sqrt();
+        assert!(error < 0.005, "sine-wave RMSE was {error}");
+    }
+
+    #[test]
+    fn rubato_resampling_preserves_stereo_channels() {
+        let mono_samples: Vec<f32> = (0..2_048)
+            .map(|index| (index as f32 * 0.05).sin())
+            .collect();
+        let stereo_samples = mono_samples
+            .iter()
+            .flat_map(|sample| [*sample, -*sample])
+            .collect();
+        let stereo = AudioBuffer::new(stereo_samples, 48_000, 2).expect("stereo audio");
+        let mono = AudioBuffer::new(mono_samples, 48_000, 1).expect("mono audio");
+        let stereo_output = resample_audio(&stereo, 32_000).expect("stereo resampling");
+        let mono_output = resample_audio(&mono, 32_000).expect("mono resampling");
+        assert_eq!(stereo_output.channels, 2);
+        assert_eq!(stereo_output.frame_count(), mono_output.frame_count());
+        for (frame, expected) in stereo_output
+            .samples
+            .as_chunks::<2>().0.iter()
+            .zip(mono_output.samples)
+        {
+            assert!((frame[0] - expected).abs() < 1e-6);
+            assert!((frame[1] + expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn short_buffer_resampling_uses_linear_fallback() {
+        let empty = AudioBuffer::new(Vec::new(), 48_000, 1).expect("empty audio");
+        assert!(resample_audio(&empty, 16_000)
+            .expect("empty resampling")
+            .samples
+            .is_empty());
+        let short = AudioBuffer::new(vec![0.0, 1.0], 2, 1).expect("short audio");
+        assert_eq!(
+            resample_audio(&short, 4).expect("short resampling"),
+            resample_linear(&short, 4).expect("linear compatibility")
+        );
+        let single = AudioBuffer::new(vec![0.75], 4, 1).expect("single-frame audio");
+        assert_eq!(
+            resample_audio(&single, 8)
+                .expect("single-frame resampling")
+                .samples,
+            vec![0.75, 0.75]
+        );
+    }
+
+    #[test]
     fn wav_round_trip_and_format_decoding() {
         let original = tone(1_000, 24_000, 2);
         let bytes = pcm16_bytes(&original).unwrap();
@@ -719,7 +866,10 @@ mod tests {
         }
         let float_size = float.len() as u32 - 8;
         float[4..8].copy_from_slice(&float_size.to_le_bytes());
-        assert_eq!(read_wav_bytes(&float).unwrap().samples, vec![0.0, 0.5, -0.5, 1.0]);
+        assert_eq!(
+            read_wav_bytes(&float).unwrap().samples,
+            vec![0.0, 0.5, -0.5, 1.0]
+        );
     }
 
     #[test]

@@ -847,8 +847,10 @@ mod tests {
         let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         writer.start_file(MIMETYPE_MEMBER, stored).expect("mimetype");
         writer.write_all(DUB_ARCHIVE_MIME.as_bytes()).expect("write MIME");
-        let mut manifest = DubArchiveManifest::default();
-        manifest.schema = schema;
+        let manifest = DubArchiveManifest {
+            schema,
+            ..DubArchiveManifest::default()
+        };
         writer.start_file("manifest.json", stored).expect("manifest");
         writer
             .write_all(serde_json::to_string(&manifest).expect("JSON").as_bytes())

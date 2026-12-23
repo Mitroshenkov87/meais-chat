@@ -351,7 +351,7 @@ impl PlotProject {
                 chapter_count: project.drafts.len(),
             });
         }
-        projects.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        projects.sort_by_key(|project| std::cmp::Reverse(project.updated_at));
         Ok(projects)
     }
 }

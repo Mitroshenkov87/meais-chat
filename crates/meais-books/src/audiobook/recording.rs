@@ -61,7 +61,7 @@ pub fn frame_rms_dbfs(audio: &AudioBuffer, frame_ms: u64) -> Result<Vec<f32>> {
         .samples
         .chunks(channels * hop)
         .filter(|frame| !frame.is_empty())
-        .map(|frame| rms_dbfs(frame))
+        .map(rms_dbfs)
         .collect())
 }
 
