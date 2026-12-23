@@ -85,6 +85,11 @@ class _CancelState:
         with self.lock:
             return self.reason or "request cancelled"
 
+    def reset(self):
+        with self.lock:
+            self.reason = None
+            self.event.clear()
+
 
 def configure_streams():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -297,14 +302,30 @@ def _stdin_reader(state, messages):
         messages.put(("eof", None, None))
 
 
-def run_worker(dispatch_fn, target_name):
+def _idle_timeout_seconds():
+    raw = os.environ.get("MEAIS_WORKER_IDLE_TIMEOUT_SECS")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
+def run_worker(dispatch_fn, target_name, unload_fn=None):
     global _ACTIVE_CANCEL
     configure_streams()
     state = _CancelState()
     _ACTIVE_CANCEL = state
     messages = queue.Queue()
+    interrupted = False
 
     def handle_signal(signum, _frame):
+        nonlocal interrupted
+        interrupted = True
         reason = f"received signal {signum}"
         state.set(reason)
         messages.put(("cancel", None, reason))
@@ -325,16 +346,31 @@ def run_worker(dispatch_fn, target_name):
     reader.start()
     current_request_id = NIL_UUID
     keep_alive = os.environ.get("MEAIS_WORKER_KEEP_ALIVE") == "1"
+    idle_timeout = _idle_timeout_seconds() if keep_alive else None
 
     try:
         while True:
-            kind, value, reason = messages.get()
+            if keep_alive and interrupted:
+                return EXIT_CANCELLED
+            try:
+                if idle_timeout is not None:
+                    kind, value, reason = messages.get(timeout=idle_timeout)
+                else:
+                    kind, value, reason = messages.get()
+            except queue.Empty:
+                if unload_fn is not None:
+                    unload_fn()
+                return EXIT_OK
             if kind == "eof":
                 return EXIT_CANCELLED if state.event.is_set() else EXIT_OK
             if kind == "reader_error":
                 emit_error(current_request_id, "invalid_request", value)
                 return EXIT_INVALID_REQUEST
             if kind == "cancel":
+                if keep_alive and value is not None and not interrupted:
+                    state.reset()
+                    if current_request_id == NIL_UUID:
+                        continue
                 request_id = current_request_id
                 if request_id == NIL_UUID and value is not None:
                     request_id = value
@@ -347,6 +383,13 @@ def run_worker(dispatch_fn, target_name):
                     raise InvalidRequest("only request and cancel envelopes are accepted")
                 check_cancelled()
                 payload = envelope["payload"]
+                if keep_alive and payload["operation"] in ("_unload", "unload"):
+                    if unload_fn is not None:
+                        unload_fn()
+                    emit_result(current_request_id, {"unloaded": True}, [])
+                    current_request_id = NIL_UUID
+                    state.reset()
+                    continue
                 emit_progress(current_request_id, 0.0, "starting", target_name)
                 parameters = dict(payload["parameters"])
                 if payload.get("model_id") is not None:
@@ -365,14 +408,22 @@ def run_worker(dispatch_fn, target_name):
                 emit_progress(current_request_id, 1.0, "completed")
                 emit_result(current_request_id, output, artifacts)
                 current_request_id = NIL_UUID
-                if not keep_alive:
+                if keep_alive:
+                    state.reset()
+                else:
                     return EXIT_OK
             except Cancelled as error:
                 emit_error(current_request_id, error.code, error.message)
-                return EXIT_CANCELLED
+                current_request_id = NIL_UUID
+                if not keep_alive or interrupted:
+                    return EXIT_CANCELLED
+                state.reset()
             except (ValueError, InvalidRequest) as error:
                 emit_error(current_request_id, "invalid_request", str(error))
-                return EXIT_INVALID_REQUEST
+                current_request_id = NIL_UUID
+                if not keep_alive:
+                    return EXIT_INVALID_REQUEST
+                state.reset()
             except WorkerFailure as error:
                 emit_error(
                     current_request_id,
@@ -381,7 +432,10 @@ def run_worker(dispatch_fn, target_name):
                     error.retryable,
                     error.details,
                 )
-                return error.exit_code
+                current_request_id = NIL_UUID
+                if not keep_alive:
+                    return error.exit_code
+                state.reset()
             except Exception as error:
                 emit_error(
                     current_request_id,
@@ -389,7 +443,10 @@ def run_worker(dispatch_fn, target_name):
                     str(error) or error.__class__.__name__,
                     details={"target": target_name},
                 )
-                return EXIT_DOMAIN_ERROR
+                current_request_id = NIL_UUID
+                if not keep_alive:
+                    return EXIT_DOMAIN_ERROR
+                state.reset()
     finally:
         _ACTIVE_CANCEL = None
         for signum, previous in previous_handlers.items():
@@ -397,6 +454,13 @@ def run_worker(dispatch_fn, target_name):
                 signal.signal(signum, previous)
             except (ValueError, OSError):
                 pass
+
+
+def run_worker_main(dispatch_fn, target_name, unload_fn=None):
+    code = run_worker(dispatch_fn, target_name, unload_fn=unload_fn)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def write_pcm_wav(path, duration_sec=0.5, sample_rate=24000, freq_hz=0.0):

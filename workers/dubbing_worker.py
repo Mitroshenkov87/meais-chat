@@ -20,7 +20,7 @@ from _meais_models import (
     runtime_info,
     write_wav_samples,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker
+from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker_main
 
 
 def _path(value, name):
@@ -577,4 +577,4 @@ def dispatch(request_id, operation, data, parameters):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_worker(dispatch, "meais_dubbing"))
+    run_worker_main(dispatch, "meais_dubbing")

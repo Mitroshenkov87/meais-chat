@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -494,6 +494,298 @@ async fn run_worker(
     Ok(exit_code)
 }
 
+const DEFAULT_PERSISTENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const STDERR_RING_LINES: usize = 100;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersistentWorkerResponse {
+    pub pid: u32,
+    pub result: WorkerResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerPoolKey {
+    program: PathBuf,
+    args: Vec<String>,
+    current_dir: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct WarmWorker {
+    key: WorkerPoolKey,
+    child: Child,
+    pid: u32,
+    stdin: Option<ChildStdin>,
+    lines: Lines<BufReader<ChildStdout>>,
+    stderr_lines: Arc<StdMutex<VecDeque<String>>>,
+    stderr_task: JoinHandle<()>,
+}
+
+impl WarmWorker {
+    async fn spawn(spec: &WorkerSpec, idle_timeout: Duration) -> Result<Self> {
+        let mut command = Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .envs(&spec.env)
+            .env("MEAIS_WORKER_KEEP_ALIVE", "1")
+            .env(
+                "MEAIS_WORKER_IDLE_TIMEOUT_SECS",
+                format!("{}", idle_timeout.as_secs_f64()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(directory) = &spec.current_dir {
+            command.current_dir(directory);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| MeaisError::io(format!("spawning {}", spec.program.display()), error))?;
+        let pid = child.id().unwrap_or(0);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| MeaisError::WorkerProtocol("worker standard input was not piped".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MeaisError::WorkerProtocol("worker standard output was not piped".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| MeaisError::WorkerProtocol("worker standard error was not piped".into()))?;
+        let stderr_lines = Arc::new(StdMutex::new(VecDeque::new()));
+        let stderr_buffer = Arc::clone(&stderr_lines);
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(mut buffer) = stderr_buffer.lock() {
+                    if buffer.len() >= STDERR_RING_LINES {
+                        buffer.pop_front();
+                    }
+                    buffer.push_back(line);
+                }
+            }
+        });
+        Ok(Self {
+            key: WorkerPoolKey {
+                program: spec.program.clone(),
+                args: spec.args.clone(),
+                current_dir: spec.current_dir.clone(),
+            },
+            child,
+            pid,
+            stdin: Some(stdin),
+            lines: BufReader::new(stdout).lines(),
+            stderr_lines,
+            stderr_task,
+        })
+    }
+
+    fn stderr_tail(&self) -> String {
+        let Ok(buffer) = self.stderr_lines.lock() else {
+            return String::new();
+        };
+        let tail: Vec<&str> = buffer
+            .iter()
+            .rev()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!(" (stderr: {})", tail.join(" | "))
+        }
+    }
+
+    async fn round_trip(&mut self, request: &WorkerEnvelope) -> Result<WorkerResult> {
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            MeaisError::WorkerProtocol("persistent worker stdin is closed".into())
+        })?;
+        write_envelope(stdin, request).await?;
+        loop {
+            tokio::select! {
+                biased;
+                line = self.lines.next_line() => {
+                    let line = line.map_err(MeaisError::from)?.ok_or_else(|| {
+                        MeaisError::WorkerProtocol(format!(
+                            "persistent worker closed stdout{}",
+                            self.stderr_tail()
+                        ))
+                    })?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(envelope) = WorkerEnvelope::from_json_line(&line) else {
+                        continue;
+                    };
+                    if envelope.request_id != request.request_id {
+                        return Err(MeaisError::WorkerProtocol(format!(
+                            "persistent worker response request ID {} does not match {}",
+                            envelope.request_id, request.request_id
+                        )));
+                    }
+                    match envelope.message {
+                        WorkerMessage::Result(result) => return Ok(result),
+                        WorkerMessage::Error(error) => {
+                            return Err(MeaisError::WorkerTask(format!(
+                                "worker error {}: {}{}",
+                                error.code,
+                                error.message,
+                                self.stderr_tail()
+                            )));
+                        }
+                        _ => continue,
+                    }
+                }
+                status = self.child.wait() => {
+                    let status = status.map_err(MeaisError::from)?;
+                    return Err(MeaisError::WorkerTask(format!(
+                        "persistent worker exited with code {:?}{}",
+                        status.code(),
+                        self.stderr_tail()
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn shutdown(mut self, kill_timeout: Duration) {
+        drop(self.stdin.take());
+        let exited = matches!(
+            tokio::time::timeout(kill_timeout, self.child.wait()).await,
+            Ok(Ok(_))
+        );
+        if !exited {
+            let _ = kill_and_reap(&mut self.child).await;
+        }
+        self.stderr_task.abort();
+    }
+}
+
+#[derive(Debug)]
+pub struct PersistentWorkerPool {
+    inner: Mutex<Option<WarmWorker>>,
+    gpu_lock: Option<GpuLock>,
+    idle_timeout: Duration,
+}
+
+impl Default for PersistentWorkerPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PersistentWorkerPool {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+            gpu_lock: None,
+            idle_timeout: DEFAULT_PERSISTENT_IDLE_TIMEOUT,
+        }
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn with_gpu_lock(mut self, gpu_lock: GpuLock) -> Self {
+        self.gpu_lock = Some(gpu_lock);
+        self
+    }
+
+    pub async fn execute(
+        &self,
+        spec: WorkerSpec,
+        request: WorkerRequest,
+    ) -> Result<PersistentWorkerResponse> {
+        let envelope = WorkerEnvelope::request(request);
+        envelope.validate()?;
+        let spec = resolve_worker_python(spec).await?;
+        let _gpu_guard = if spec.requires_gpu {
+            let lock = self
+                .gpu_lock
+                .as_ref()
+                .ok_or(MeaisError::MissingGpuLock)?;
+            let model_id = spec.model_id.clone().ok_or_else(|| {
+                MeaisError::InvalidWorkerRequest("a GPU worker requires a model identifier".into())
+            })?;
+            let metadata = GpuLockMetadata::new(
+                spec.app.clone(),
+                spec.tab.clone(),
+                model_id,
+                spec.vram_mb,
+                spec.gpu_priority,
+            );
+            Some(lock.acquire(metadata, spec.gpu_lock_timeout).await?)
+        } else {
+            None
+        };
+
+        let mut guard = self.inner.lock().await;
+        let evict = match guard.as_mut() {
+            Some(worker) => worker.key != Self::pool_key(&spec) || worker.is_finished(),
+            None => false,
+        };
+        if evict {
+            Self::evict_guard(&mut guard, spec.kill_timeout).await;
+        }
+        if guard.is_none() {
+            *guard = Some(WarmWorker::spawn(&spec, self.idle_timeout).await?);
+        }
+        let worker = guard.as_mut().expect("warm worker spawned");
+        match worker.round_trip(&envelope).await {
+            Ok(result) => Ok(PersistentWorkerResponse {
+                pid: worker.pid,
+                result,
+            }),
+            Err(error) => {
+                Self::evict_guard(&mut guard, spec.kill_timeout).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn release_all(&self) {
+        let mut guard = self.inner.lock().await;
+        Self::evict_guard(&mut guard, Duration::from_secs(5)).await;
+    }
+
+    pub async fn unload_idle(&self) {
+        self.release_all().await;
+    }
+
+    pub async fn warm_pid(&self) -> Option<u32> {
+        self.inner.lock().await.as_ref().map(|worker| worker.pid)
+    }
+
+    fn pool_key(spec: &WorkerSpec) -> WorkerPoolKey {
+        WorkerPoolKey {
+            program: spec.program.clone(),
+            args: spec.args.clone(),
+            current_dir: spec.current_dir.clone(),
+        }
+    }
+
+    async fn evict_guard(slot: &mut Option<WarmWorker>, kill_timeout: Duration) {
+        if let Some(worker) = slot.take() {
+            worker.shutdown(kill_timeout).await;
+        }
+    }
+}
+
+impl WarmWorker {
+    fn is_finished(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+}
+
 async fn kill_and_reap(child: &mut Child) -> Result<()> {
     if let Err(error) = child.kill().await {
         if error.kind() != std::io::ErrorKind::InvalidInput {
@@ -825,5 +1117,176 @@ time.sleep(60)
         })
         .await
         .expect("cancelled worker was terminated promptly");
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        let mut system = sysinfo::System::new();
+        let target = sysinfo::Pid::from_u32(pid);
+        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        system.process(target).is_some()
+    }
+
+    fn pool_request(marker: &str) -> WorkerRequest {
+        WorkerRequest {
+            operation: "test.warm".into(),
+            model_id: None,
+            input: serde_json::json!({"marker": marker}),
+            parameters: Default::default(),
+        }
+    }
+
+    fn keep_alive_script(label: &str) -> String {
+        format!(
+            r#"
+import datetime, json, os, sys
+sys.stderr.write("warm stderr banner {label}\n")
+sys.stderr.flush()
+count = 0
+label = {label:?}
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    env = json.loads(raw)
+    rid = env["request_id"]
+    op = env["payload"]["operation"]
+    if op == "_unload":
+        out = {{"unloaded": True}}
+    else:
+        count += 1
+        out = {{"count": count, "pid": os.getpid(), "label": label, "marker": env["payload"]["input"].get("marker")}}
+    resp = {{
+        "protocol": "meais-worker/1",
+        "request_id": rid,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "type": "result",
+        "payload": {{"output": out, "artifacts": []}},
+    }}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn persistent_pool_reuses_warm_process_and_release_all_evicts() {
+        let pool = PersistentWorkerPool::new().with_idle_timeout(Duration::from_secs(30));
+        let spec = python_script_spec(&keep_alive_script("alpha"));
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(20),
+            pool.execute(spec.clone(), pool_request("one")),
+        )
+        .await
+        .expect("first request timed out")
+        .expect("first request succeeds");
+        assert_eq!(first.result.output["count"], 1);
+        assert_eq!(first.result.output["label"], "alpha");
+        assert_eq!(pool.warm_pid().await, Some(first.pid));
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(20),
+            pool.execute(spec.clone(), pool_request("two")),
+        )
+        .await
+        .expect("second request timed out")
+        .expect("second request succeeds");
+        assert_eq!(second.pid, first.pid);
+        assert_eq!(second.result.output["count"], 2);
+        assert_eq!(second.result.output["marker"], "two");
+
+        pool.release_all().await;
+        assert_eq!(pool.warm_pid().await, None);
+        assert!(!process_alive(first.pid), "released worker must be reaped");
+
+        pool.unload_idle().await;
+        let third = pool
+            .execute(spec, pool_request("three"))
+            .await
+            .expect("third request spawns fresh worker");
+        assert_ne!(third.pid, first.pid);
+        assert_eq!(third.result.output["count"], 1);
+        pool.release_all().await;
+    }
+
+    #[tokio::test]
+    async fn persistent_pool_workload_switch_evicts_previous_worker() {
+        let pool = PersistentWorkerPool::new();
+        let spec_a = python_script_spec(&keep_alive_script("alpha"));
+        let spec_b = python_script_spec(&keep_alive_script("beta"));
+
+        let a = pool
+            .execute(spec_a, pool_request("a"))
+            .await
+            .expect("worker a request");
+        assert!(process_alive(a.pid));
+
+        let b = tokio::time::timeout(
+            Duration::from_secs(20),
+            pool.execute(spec_b, pool_request("b")),
+        )
+        .await
+        .expect("switch timed out")
+        .expect("worker b request");
+        assert_ne!(b.pid, a.pid);
+        assert_eq!(b.result.output["label"], "beta");
+        assert!(
+            !process_alive(a.pid),
+            "previous workload worker must exit before the new one serves requests"
+        );
+        pool.release_all().await;
+        assert!(!process_alive(b.pid));
+    }
+
+    #[tokio::test]
+    async fn persistent_pool_real_wire_worker_and_one_shot_compatibility() {
+        let workers_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../workers")
+            .canonicalize()
+            .expect("workers dir exists");
+        let script = format!(
+            "import os, sys\nsys.path.insert(0, {entry})\nfrom _meais_wire import run_worker\ndef dispatch(rid, op, data, params):\n    return {{'pid': os.getpid(), 'value': data.get('value')}}\nrun_worker(dispatch, 'pool_test')\n",
+            entry = serde_json::to_string(&workers_dir.to_string_lossy()).unwrap()
+        );
+        let mut spec = WorkerSpec::new("python3");
+        spec.args = vec!["-c".into(), script.clone()];
+        let pool = PersistentWorkerPool::new().with_idle_timeout(Duration::from_secs(30));
+        let req = |value: i64| WorkerRequest {
+            operation: "echo".into(),
+            model_id: None,
+            input: serde_json::json!({"value": value}),
+            parameters: Default::default(),
+        };
+        let first = pool
+            .execute(spec.clone(), req(1))
+            .await
+            .expect("first keep-alive request");
+        let second = pool
+            .execute(spec.clone(), req(2))
+            .await
+            .expect("second keep-alive request");
+        assert_eq!(first.pid, second.pid);
+        assert_eq!(second.result.output["value"], 2);
+        pool.release_all().await;
+        assert!(!process_alive(first.pid));
+
+        let mut one_shot_spec = spec;
+        one_shot_spec
+            .env
+            .insert("MEAIS_WORKER_KEEP_ALIVE".into(), "0".into());
+        let supervisor = WorkerSupervisor::new(one_shot_spec);
+        let mut handle = supervisor
+            .spawn(WorkerEnvelope::request(req(7)))
+            .await
+            .expect("spawn one-shot worker");
+        let (messages, code) = collect_until_exit(&mut handle, Duration::from_secs(20)).await;
+        assert_eq!(code, WorkerExitCode::Ok);
+        assert_eq!(
+            find_result(&messages).expect("one-shot result").output["value"],
+            7
+        );
+        assert_eq!(
+            handle.wait().await.expect("one-shot join"),
+            WorkerExitCode::Ok
+        );
     }
 }

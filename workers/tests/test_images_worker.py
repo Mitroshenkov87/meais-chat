@@ -330,5 +330,34 @@ class ImagesWorkerTrainingTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
 
+class ImagePipelineCacheTests(unittest.TestCase):
+    def tearDown(self):
+        images_worker.unload_pipelines()
+
+    def test_cache_reuses_same_key_and_evicts_on_model_switch(self):
+        first = object()
+        second = object()
+        with mock.patch.object(images_worker, "_load_diffusion_pipeline", side_effect=[first, second]) as loader:
+            self.assertIs(images_worker._cached_diffusion_pipeline("m1", "text_to_image", {}), first)
+            self.assertIs(images_worker._cached_diffusion_pipeline("m1", "text_to_image", {}), first)
+            self.assertEqual(loader.call_count, 1)
+
+            self.assertIs(images_worker._cached_diffusion_pipeline("m2", "text_to_image", {}), second)
+            self.assertEqual(loader.call_count, 2)
+            self.assertNotIn(("m1", "text_to_image", "cpu", "staged"), images_worker._PIPELINE_CACHE)
+            self.assertIn(("m2", "text_to_image", "cpu", "staged"), images_worker._PIPELINE_CACHE)
+
+    def test_unload_pipelines_clears_cache_and_empties_cuda_cache(self):
+        fake_torch = mock.Mock()
+        fake_torch.cuda.is_available.return_value = True
+        images_worker._PIPELINE_CACHE[("m", "op", "bf16", "staged")] = object()
+        with mock.patch.object(images_worker, "has_torch", return_value=True), \
+            mock.patch.object(images_worker, "has_cuda", return_value=True), \
+            mock.patch.dict("sys.modules", {"torch": fake_torch}):
+            images_worker.unload_pipelines()
+        self.assertEqual(images_worker._PIPELINE_CACHE, {})
+        fake_torch.cuda.empty_cache.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()

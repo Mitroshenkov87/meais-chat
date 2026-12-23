@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
+import gc
 import hashlib
 import inspect
 import json
 import math
 import os
+import threading
 from pathlib import Path
 
 from _meais_stage import ModelStaging, denoiser_name, staged_pipeline, text_encoder_names
@@ -18,7 +20,7 @@ from _meais_models import (
     resolve_model_files,
     runtime_info,
 )
-from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, check_cancelled, emit_progress, run_worker
+from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, check_cancelled, emit_progress, run_worker_main
 
 
 def _path(value, name):
@@ -67,6 +69,41 @@ def _prepare_canvas_images(data, width, height):
         source.paste(original, (x, y))
         mask.paste(0, (x, y, x + original.width, y + original.height))
     return source, mask, width, height
+
+
+_PIPELINE_CACHE = {}
+_PIPELINE_CACHE_LOCK = threading.RLock()
+
+
+def unload_pipelines():
+    with _PIPELINE_CACHE_LOCK:
+        _PIPELINE_CACHE.clear()
+    gc.collect()
+    if has_torch() and has_cuda():
+        try:
+            import torch
+
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def _cached_diffusion_pipeline(model_id, mode, data):
+    precision = "bfloat16" if has_cuda() else "cpu"
+    offload = str(data.get("offload") or "staged")
+    key = (model_id, mode, precision, offload)
+    with _PIPELINE_CACHE_LOCK:
+        check_cancelled()
+        cached = _PIPELINE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if _PIPELINE_CACHE:
+            unload_pipelines()
+        check_cancelled()
+        pipe = _load_diffusion_pipeline(model_id, mode)
+        check_cancelled()
+        _PIPELINE_CACHE[key] = pipe
+        return pipe
 
 
 def _load_diffusion_pipeline(model_id, mode):
@@ -124,7 +161,7 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
         mode = data.get("mode", "text_to_image")
         width, height = int(data.get("width", 1024)), int(data.get("height", 1024))
         source, mask, width, height = _prepare_canvas_images(data, width, height)
-        pipe = _load_diffusion_pipeline(model_id, mode)
+        pipe = _cached_diffusion_pipeline(model_id, mode, data)
         adapters = _apply_loras(pipe, data.get("loras"))
         sampler = data.get("sampler") or {}
         generator = torch.Generator(device="cuda").manual_seed(int(data.get("seed", 0)))
@@ -762,4 +799,4 @@ def dispatch(request_id, operation, data, parameters):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_worker(dispatch, "meais_images"))
+    run_worker_main(dispatch, "meais_images", unload_fn=unload_pipelines)

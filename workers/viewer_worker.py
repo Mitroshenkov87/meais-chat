@@ -14,7 +14,7 @@ from _meais_models import (
     resolve_model_files,
     runtime_info,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker
+from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker_main
 
 
 def _path(value, name):
@@ -384,4 +384,4 @@ def dispatch(request_id, operation, data, parameters):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_worker(dispatch, "meais_viewer"))
+    run_worker_main(dispatch, "meais_viewer")
