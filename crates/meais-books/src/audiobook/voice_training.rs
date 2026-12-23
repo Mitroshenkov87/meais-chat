@@ -393,25 +393,26 @@ mod tests {
         .unwrap();
         write_wav(directory.join("one.wav"), &audio).unwrap();
         write_flac(directory.join("two.flac"), &audio).unwrap();
-        let ffmpeg = crate::audiobook::export_run::discover_ffmpeg()
-            .expect("FFmpeg is required for the Opus test");
-        let opus = directory.join("three.opus");
-        let status = Command::new(ffmpeg)
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:duration=0.1",
-                "-c:a",
-                "libopus",
-            ])
-            .arg(&opus)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        for stem in ["one", "two", "three"] {
+        if let Some(ffmpeg) = crate::audiobook::export_run::discover_ffmpeg() {
+            let opus = directory.join("three.opus");
+            let status = Command::new(ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=0.1",
+                    "-c:a",
+                    "libopus",
+                ])
+                .arg(&opus)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            fs::write(directory.join("three.txt"), "Sample transcript for three.").unwrap();
+        }
+        for stem in ["one", "two"] {
             fs::write(
                 directory.join(format!("{stem}.txt")),
                 format!("Sample transcript for {stem}."),
@@ -419,11 +420,17 @@ mod tests {
             .unwrap();
         }
         let clips = scan_dataset(&directory).unwrap();
-        assert_eq!(clips.len(), 3);
+        assert_eq!(
+            clips.len(),
+            2 + usize::from(directory.join("three.opus").exists())
+        );
         assert!(clips.iter().all(|clip| clip.duration_ms > 0));
-        assert!(clips
-            .iter()
-            .any(|clip| clip.audio.extension().unwrap() == "opus"));
+        assert_eq!(
+            clips
+                .iter()
+                .any(|clip| clip.audio.extension().unwrap() == "opus"),
+            directory.join("three.opus").exists()
+        );
         for clip in clips {
             let decoded = read_audio(clip.audio).unwrap();
             assert_eq!(decoded.frame_count(), 2_400);
