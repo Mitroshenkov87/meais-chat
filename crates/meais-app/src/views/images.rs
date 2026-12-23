@@ -27,6 +27,7 @@ pub struct ForgeOutput {
     pub registered_voice: Option<VoiceProfile>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_canvas(
     ui: &mut egui::Ui,
     language: Language,
@@ -472,6 +473,7 @@ fn canvas_gallery_tile(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forge(
     ui: &mut egui::Ui,
     language: Language,

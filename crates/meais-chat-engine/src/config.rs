@@ -56,21 +56,16 @@ impl Default for SidecarConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamplingPreset {
+    #[default]
     Balanced,
     Creative,
     Precise,
     Translation,
     Drafting,
     Custom,
-}
-
-impl Default for SamplingPreset {
-    fn default() -> Self {
-        Self::Balanced
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -165,12 +165,10 @@ pub fn resolve_source(project: &Path, source: &Value) -> Option<PathBuf> {
             return Some(path.clone());
         }
     }
-    for path in [absolute, relative].into_iter().flatten() {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+    [absolute, relative]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
 }
 
 pub fn video_fingerprint(manifest: &Value) -> Value {
@@ -873,9 +871,11 @@ mod tests {
         std::fs::write(&source, b"frame-bytes").expect("source");
         let destination = directory.path().join("out.mkv");
         let path = directory.path().join("job.vxclarity");
-        let mut settings = Settings::default();
-        settings.mode = "strong".into();
-        settings.sharpen = 0.1;
+        let settings = Settings {
+            mode: "strong".into(),
+            sharpen: 0.1,
+            ..Settings::default()
+        };
         let mut first = save_project(&path, &source, &settings, Some(&destination), None, Some(b"\x89PNG\r\n"), false, None)
             .expect("save");
         first.manifest["editor_note"] = json!("keep me");

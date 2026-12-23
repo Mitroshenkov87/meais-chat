@@ -294,6 +294,7 @@ impl FolderIndex {
         self.selected()
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&FolderEntry> {
         self.step(1)
     }

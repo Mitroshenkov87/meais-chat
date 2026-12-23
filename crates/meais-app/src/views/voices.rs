@@ -11,6 +11,7 @@ use crate::theme::{pill, section_header, show_card, HONEY, SPACE_2, SPACE_3, TEX
 use crate::ui::{training_dashboard, ThumbnailCache};
 use crate::views::{error, format_duration, notice, path_editor};
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     language: Language,

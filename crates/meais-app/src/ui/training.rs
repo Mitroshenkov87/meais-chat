@@ -212,6 +212,7 @@ fn parse_loss(value: &str) -> Option<f64> {
         .filter(|loss| loss.is_finite() && *loss >= 0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn training_dashboard(
     ui: &mut Ui,
     language: Language,

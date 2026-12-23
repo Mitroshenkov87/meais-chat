@@ -458,7 +458,7 @@ async fn atomic_replace_with_retry(source: &Path, target: &Path) -> Result<()> {
     Err(MeaisError::io(
         format!("replacing {} with {}", target.display(), source.display()),
         last_error.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "atomic replace failed")
+            std::io::Error::other("atomic replace failed")
         }),
     ))
 }

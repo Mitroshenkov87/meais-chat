@@ -9,21 +9,11 @@ pub enum LicenseDecision {
     Copyleft,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LicenseGate {
     pub allow_unknown: bool,
     pub allow_non_commercial: bool,
     pub allow_copyleft: bool,
-}
-
-impl Default for LicenseGate {
-    fn default() -> Self {
-        Self {
-            allow_unknown: false,
-            allow_non_commercial: false,
-            allow_copyleft: false,
-        }
-    }
 }
 
 impl LicenseGate {

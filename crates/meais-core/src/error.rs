@@ -88,7 +88,7 @@ impl From<walkdir::Error> for MeaisError {
             Some(source) => Self::io("walking the model store", source),
             None => Self::io(
                 "walking the model store",
-                std::io::Error::new(std::io::ErrorKind::Other, "directory traversal failed"),
+                std::io::Error::other("directory traversal failed"),
             ),
         }
     }

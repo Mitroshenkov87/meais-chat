@@ -136,7 +136,7 @@ impl JobSpec {
         );
         request.deblock_strength = (100.0 - self.settings.quality_factor.clamp(0.0, 100.0)) / 100.0;
         request.denoise_strength = self.settings.sigma.clamp(0.0, 255.0) / 255.0;
-        request.sharpen_strength = self.settings.sharpen.min(0.5).max(0.0);
+        request.sharpen_strength = self.settings.sharpen.clamp(0.0, 0.5);
         request
     }
 }
@@ -799,13 +799,15 @@ mod tests {
         let source = directory.path().join("in.mkv");
         std::fs::write(&source, b"video").expect("source");
         let destination = directory.path().join("out.mkv");
-        let mut settings = Settings::default();
-        settings.mode = "strong".into();
-        settings.sharpen = 0.0;
-        settings.white_balance = false;
-        settings.levels = false;
-        settings.tile = 2;
-        settings.overlap = 0;
+        let settings = Settings {
+            mode: "strong".into(),
+            sharpen: 0.0,
+            white_balance: false,
+            levels: false,
+            tile: 2,
+            overlap: 0,
+            ..Settings::default()
+        };
         let spec = JobSpec::new(source, destination.clone(), settings);
         let probe = Probe {
             codec: "av1".into(),

@@ -87,7 +87,7 @@ pub struct ColourStats {
 pub fn uint8_colour_stats(frames: &RgbFrames) -> ColourStats {
     let mut sums = [0.0_f64; 3];
     let mut histograms = [[0_u64; 256]; 3];
-    for pixel in frames.pixels.chunks_exact(3) {
+    for pixel in frames.pixels.as_chunks::<3>().0 {
         for channel in 0..3 {
             sums[channel] += pixel[channel] as f64;
             histograms[channel][pixel[channel] as usize] += 1;
@@ -178,14 +178,14 @@ fn apply_colour_float(image: &mut [f32], stats: &ColourStats, white_balance: boo
                 scale[channel] = target / stats.means[channel];
             }
         }
-        for pixel in image.chunks_exact_mut(3) {
+        for pixel in image.as_chunks_mut::<3>().0 {
             for channel in 0..3 {
                 pixel[channel] = (pixel[channel] * scale[channel]).clamp(0.0, 1.0);
             }
         }
     }
     if levels {
-        for pixel in image.chunks_exact_mut(3) {
+        for pixel in image.as_chunks_mut::<3>().0 {
             for channel in 0..3 {
                 let span = (stats.hi[channel] - stats.lo[channel]).max(1e-6);
                 pixel[channel] = ((pixel[channel] - stats.lo[channel]) / span).clamp(0.0, 1.0);
@@ -283,8 +283,8 @@ mod tests {
         .expect("frames");
         let stats = uint8_colour_stats(&frames);
         let target = stats.means.iter().sum::<f32>() / 3.0;
-        for channel in 0..3 {
-            let balanced = stats.means[channel] * target / stats.means[channel];
+        for &mean in &stats.means {
+            let balanced = mean * target / mean;
             assert!((balanced - target).abs() < 1e-6);
         }
         assert_eq!(stats.lo, [0.2, 0.4, 0.8]);

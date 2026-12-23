@@ -241,7 +241,7 @@ impl ModelStore {
         let directory = self.models_dir.join(view_id);
         fs::create_dir_all(&directory)
             .map_err(|error| MeaisError::io(format!("creating {}", directory.display()), error))?;
-        write_json(&directory.join(VIEW_FILE), &view)?;
+        write_json(directory.join(VIEW_FILE), &view)?;
         Ok(directory)
     }
 
@@ -296,12 +296,11 @@ impl ModelStore {
     fn views_for_path(&self, model_root: &Path) -> Result<Vec<ModelFolderView>> {
         let mut views = Vec::new();
         for (directory, view) in self.list_views()? {
-            if model_root.starts_with(directory) {
-                views.push(view);
-            } else if view
-                .model_ids
-                .iter()
-                .any(|id| self.models_dir.join(id) == model_root)
+            if model_root.starts_with(directory)
+                || view
+                    .model_ids
+                    .iter()
+                    .any(|id| self.models_dir.join(id) == model_root)
             {
                 views.push(view);
             }

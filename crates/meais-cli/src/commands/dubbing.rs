@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -159,7 +159,7 @@ fn build_config(
     Ok(config)
 }
 
-fn status_text(state: &DubbingJobState, checkpoint: &PathBuf) -> String {
+fn status_text(state: &DubbingJobState, checkpoint: &Path) -> String {
     format!(
         "Job: {}\nCheckpoint: {}\nCurrent stage: {:?}\nNext pending: {:?}\nProgress: {:.1}%\nUpdated: {}",
         state.job_id,

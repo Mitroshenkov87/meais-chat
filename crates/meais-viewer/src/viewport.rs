@@ -275,6 +275,7 @@ impl SlideshowController {
         self.order.get(self.position).copied()
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<usize> {
         if self.order.is_empty() {
             return None;

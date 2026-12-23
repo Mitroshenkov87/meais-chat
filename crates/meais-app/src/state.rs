@@ -492,13 +492,15 @@ impl AppState {
         let books = BooksViewState::new(&paths);
         let models = ModelsViewState::new(&paths);
         let jobs = JobsState::new(&paths);
-        let mut settings = SettingsViewState::default();
-        settings.project_export_output = paths
-            .home()
-            .join("exports")
-            .join("meais-project.zip")
-            .to_string_lossy()
-            .into_owned();
+        let settings = SettingsViewState {
+            project_export_output: paths
+                .home()
+                .join("exports")
+                .join("meais-project.zip")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
         let hardware = HardwareSnapshot::probe();
         let gpu_lock = GpuLockSnapshot::read(&paths);
         let wizard = crate::setup_wizard::SetupWizardState::new(&paths, &hardware);
@@ -2673,8 +2675,10 @@ mod tests {
         let image = directory.path().join("gallery image.png");
         std::fs::write(&image, b"png-bytes").unwrap();
 
-        let mut state = ImagesViewState::default();
-        state.gallery_input = format!("\"file://{}\"", image.display());
+        let mut state = ImagesViewState {
+            gallery_input: format!("\"file://{}\"", image.display()),
+            ..Default::default()
+        };
         state.add_gallery_output();
 
         assert_eq!(state.gallery, vec![image]);

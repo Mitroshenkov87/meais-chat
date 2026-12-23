@@ -116,7 +116,7 @@ pub fn blocks_delete(model_ids: &[&str], path: impl AsRef<Path>) -> bool {
     model_ids.iter().any(|model_id| {
         document
             .get(*model_id)
-            .is_some_and(|value| entry_blocks(value))
+            .is_some_and(entry_blocks)
     })
 }
 

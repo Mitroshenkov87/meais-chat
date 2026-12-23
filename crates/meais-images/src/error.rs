@@ -72,7 +72,7 @@ impl From<walkdir::Error> for ImagesError {
             Some(source) => Self::io(context, source),
             None => Self::io(
                 context,
-                std::io::Error::new(std::io::ErrorKind::Other, "directory traversal failed"),
+                std::io::Error::other("directory traversal failed"),
             ),
         }
     }

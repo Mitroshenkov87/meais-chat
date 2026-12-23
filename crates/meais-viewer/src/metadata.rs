@@ -256,7 +256,7 @@ impl Histogram {
             ));
         }
         let mut histogram = Self::default();
-        for pixel in pixels.chunks_exact(4) {
+        for pixel in pixels.as_chunks::<4>().0 {
             let red = pixel[0];
             let green = pixel[1];
             let blue = pixel[2];
@@ -596,8 +596,10 @@ fn icc_description(profile: &[u8]) -> Option<String> {
             let text_offset = read_u32_be(tag, 24)? as usize;
             let text = tag.get(text_offset..text_offset.checked_add(text_length)?)?;
             let units: Vec<u16> = text
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
                 .collect();
             return String::from_utf16(&units).ok();
         }

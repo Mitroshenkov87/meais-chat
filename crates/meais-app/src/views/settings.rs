@@ -171,7 +171,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
                     profile.ram.available_mb, profile.ram.total_mb
                 ));
                 ui.label(
-                    RichText::new(format!("{}", profile.probed_at.to_rfc3339()))
+                    RichText::new(profile.probed_at.to_rfc3339())
                         .small()
                         .color(TEXT_SECONDARY),
                 );

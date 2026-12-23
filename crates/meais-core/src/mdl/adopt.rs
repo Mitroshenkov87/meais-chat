@@ -182,22 +182,21 @@ pub fn adopt_local_files_with_options(
         }
         if regular_file(&blob)
             && fs::metadata(&blob).map(|meta| meta.len()).ok() == Some(file.size_bytes)
+            && file_sha256(&blob)? == file.sha256
         {
-            if file_sha256(&blob)? == file.sha256 {
-                write_verified_marker(&blob, &file.sha256)?;
-                entry.state = AdoptState::Reused;
-                if let Some(source) = candidate {
-                    add_duplicate(
-                        &mut report,
-                        source,
-                        blob.clone(),
-                        file.size_bytes,
-                        &file.sha256,
-                    )?;
-                }
-                report.entries.push(entry);
-                continue;
+            write_verified_marker(&blob, &file.sha256)?;
+            entry.state = AdoptState::Reused;
+            if let Some(source) = candidate {
+                add_duplicate(
+                    &mut report,
+                    source,
+                    blob.clone(),
+                    file.size_bytes,
+                    &file.sha256,
+                )?;
             }
+            report.entries.push(entry);
+            continue;
         }
         let Some(source) = candidate else {
             entry.reason = Some("no candidate".into());
@@ -507,7 +506,7 @@ mod tests {
         let report = adopt_local_files_with_options(
             &models,
             &files,
-            &[sources.clone()],
+            std::slice::from_ref(&sources),
             AdoptOptions::default(),
         )
         .expect("adoption report");

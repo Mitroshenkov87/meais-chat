@@ -114,6 +114,7 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audiobook(
     path: Option<PathBuf>,
     output: PathBuf,

@@ -38,6 +38,7 @@ pub struct ProvenanceRecord {
 }
 
 impl ProvenanceRecord {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app_version: impl Into<String>,
         tab: impl Into<String>,

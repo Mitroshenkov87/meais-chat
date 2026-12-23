@@ -12,19 +12,10 @@ use crate::mdl::store::InstalledModel;
 use crate::mdl::types::ModelDescriptor;
 use crate::{MeaisError, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RepairOptions {
     pub dry_run: bool,
     pub quarantine_corrupt: bool,
-}
-
-impl Default for RepairOptions {
-    fn default() -> Self {
-        Self {
-            dry_run: false,
-            quarantine_corrupt: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

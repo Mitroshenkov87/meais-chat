@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use meais_core::MeaisPaths;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,6 +69,15 @@ impl Command {
 
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("meais=warn")),
+        )
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init()
+        .ok();
+
     let cli = Cli::parse();
     let json = cli.json;
     let command = cli.command.name();

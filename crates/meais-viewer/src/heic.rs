@@ -45,8 +45,8 @@ pub fn heic_brands(bytes: &[u8]) -> Option<Vec<[u8; 4]>> {
     }
     let end = declared.min(bytes.len());
     let mut found = Vec::new();
-    for chunk in bytes[8..end].chunks_exact(4) {
-        let brand: &[u8; 4] = chunk.try_into().ok()?;
+    for chunk in bytes[8..end].as_chunks::<4>().0 {
+        let brand: &[u8; 4] = chunk;
         if BRANDS.contains(&brand) && !found.contains(brand) {
             found.push(*brand);
         }

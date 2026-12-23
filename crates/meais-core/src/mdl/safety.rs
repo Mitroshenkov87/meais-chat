@@ -17,7 +17,7 @@ pub const DEFAULT_HOST_SUFFIXES: &[&str] = &[
     "githubusercontent.com",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SafetyPolicy {
     pub allow_http: bool,
     pub allow_private: bool,
@@ -25,16 +25,6 @@ pub struct SafetyPolicy {
 }
 
 pub type UrlGuard = SafetyPolicy;
-
-impl Default for SafetyPolicy {
-    fn default() -> Self {
-        Self {
-            allow_http: false,
-            allow_private: false,
-            extra_hosts: BTreeSet::new(),
-        }
-    }
-}
 
 impl SafetyPolicy {
     pub fn new() -> Self {
