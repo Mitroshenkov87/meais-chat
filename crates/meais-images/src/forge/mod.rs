@@ -2,6 +2,7 @@ pub mod caption;
 pub mod crops;
 pub mod dataset;
 pub mod export;
+pub mod library;
 pub mod likeness;
 pub mod lora_record;
 pub mod safetensors;
@@ -16,6 +17,10 @@ pub use crops::{
 };
 pub use dataset::{scan_dataset, DatasetEntry, DatasetManifest, DatasetMode, TechnicalIssue};
 pub use export::{export_lora, LoraExport, LoraExportManifest, LoraExportProject};
+pub use library::{
+    discover_lora_library, manifest_path_for_lora, sanitize_model_id, standard_lora_dir,
+    standard_lora_dir_for, LoraLibraryEntry, LoraManifest,
+};
 pub use likeness::{
     evaluate_checkpoints, CheckpointEvaluation, CheckpointQualityReport, EvaluationVariant,
     LikenessSample, PersonLikenessPreset, QualityGateConfig, QualityGateReport,

@@ -2,8 +2,10 @@ pub mod canvas;
 pub mod error;
 pub mod forge;
 pub mod policy;
+pub mod quality;
 
 pub use error::{ImagesError, Result};
+pub use quality::QualityPreset;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

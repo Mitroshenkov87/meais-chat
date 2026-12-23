@@ -322,3 +322,87 @@ fn canvas_plan_preview_states_no_image_was_generated() {
         notice.contains("plan preview only") && notice.contains("no image generated")
     }));
 }
+
+#[test]
+fn forge_output_folder_defaults_to_standard_library_and_resets_from_custom() {
+    use meais_core::MeaisPaths;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let paths = MeaisPaths::from_home(directory.path().join("home"));
+    let mut state = super::ImagesViewState::default();
+    state.training.output_directory.clear();
+    state.ensure_forge_storage(&paths);
+    assert_eq!(
+        state.training.output_directory,
+        paths.models().join("loras")
+    );
+    assert!(!state.is_custom_lora_output(&paths));
+    assert!(state
+        .training
+        .resolved_output_path()
+        .starts_with(paths.models().join("loras")));
+
+    state.set_lora_output_dir(directory.path().join("custom-out"));
+    assert!(state.is_custom_lora_output(&paths));
+    assert_eq!(
+        state.training.resolved_output_path().parent(),
+        Some(directory.path().join("custom-out").as_path())
+    );
+
+    state.reset_lora_output_to_default(&paths);
+    assert!(!state.is_custom_lora_output(&paths));
+}
+
+#[test]
+fn lora_name_and_notes_persist_into_config_and_manifest() {
+    use meais_images::forge::{LoraManifest, LoraTrainingConfig};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut config = LoraTrainingConfig::new(
+        directory.path().join("dataset"),
+        directory.path().join("output"),
+    );
+    config.lora_name = "Anna LoRA".into();
+    config.lora_description = "Soft studio light, portrait style".into();
+    let config_path = directory.path().join("training-config.json");
+    config.save_to(&config_path).expect("save config");
+    let loaded = LoraTrainingConfig::load_from(&config_path).expect("load config");
+    assert_eq!(loaded.lora_name, "Anna LoRA");
+    assert_eq!(loaded.lora_description, "Soft studio light, portrait style");
+
+    let mut state = super::ImagesViewState::default();
+    state.training = config;
+    state.lora_name = "  Портрет Анны  ".into();
+    state.lora_description = "  Мягкий свет  ".into();
+    let job = state.prepare_training_job().expect("valid training job");
+    assert_eq!(job.config.lora_name, "Портрет Анны");
+    assert_eq!(job.config.lora_description, "Мягкий свет");
+    let manifest = LoraManifest::read_for_lora(job.config.resolved_output_path())
+        .expect("manifest written on training prep");
+    assert_eq!(manifest.name, "Портрет Анны");
+    assert_eq!(manifest.description, "Мягкий свет");
+}
+
+#[test]
+fn canvas_prompt_improver_and_lora_selection_work_offline() {
+    let mut state = super::ImagesViewState::default();
+    assert!(!state.improve_canvas_prompt(false));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Write a few words describing the image first")
+    );
+
+    state.job.prompt = "A lighthouse at dusk".into();
+    assert!(state.improve_canvas_prompt(false));
+    assert!(state.job.prompt.contains("cinematic lighting"));
+    assert_eq!(state.notice.as_deref(), Some("Prompt improved"));
+    let enhanced = state.job.prompt.clone();
+    assert!(!state.improve_canvas_prompt(false));
+    assert_eq!(state.job.prompt, enhanced);
+
+    state.select_canvas_lora(Some("anna-lora"));
+    assert_eq!(state.selected_canvas_lora().as_deref(), Some("anna-lora"));
+    assert!(state.job.validate().is_ok());
+    state.select_canvas_lora(None);
+    assert!(state.job.loras.is_empty());
+}

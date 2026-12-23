@@ -1,10 +1,13 @@
-use egui::{CollapsingHeader, ComboBox, DragValue, Grid, RichText, ScrollArea, TextEdit};
+use std::path::{Path, PathBuf};
+
+use egui::{CollapsingHeader, ComboBox, DragValue, RichText, ScrollArea, Slider, Stroke, TextEdit};
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_chat_engine::CrossTabCommand;
 use meais_core::MeaisPaths;
 use meais_images::canvas::{GenerationMode, OutputFormat};
-use meais_images::forge::{DatasetMode, LoraTrainingMode};
+use meais_images::forge::{BaseModelKind, DatasetMode, LoraTrainingMode};
 use meais_images::policy::AdultContext;
+use meais_images::QualityPreset;
 use meais_viewer::handoff::ViewerHandoff;
 
 use crate::i18n::{message, t, Language};
@@ -12,12 +15,13 @@ use crate::icons::{icon_button, icon_text_button, primary_icon_text_button, OrbI
 use crate::jobs::JobsState;
 use crate::state::{CrossTabQueue, ImagesViewState, ModelForgeTab, VoiceTrainingState};
 use crate::theme::{
-    page_header, pill, section_header, show_card, HONEY, SPACE_2, SPACE_3, SUCCESS, TEXT_SECONDARY,
+    page_header, pill, section_header, show_card, CANVAS, ERROR, HONEY, HONEY_HOVER, SPACE_2,
+    SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use crate::ui::{
     action_with_disabled_reason, drop_notice, drop_zone, empty_state, job_progress_card,
-    thumbnail_tile, training_dashboard, validation_checklist, DropSelection, DropTarget,
-    EmptyState, ThumbnailCache, ValidationRow,
+    thumbnail_tile, training_dashboard, DropSelection, DropTarget, EmptyState, ThumbnailCache,
+    ValidationRow, ValidationStatus,
 };
 use crate::views::{notice, path_editor};
 
@@ -42,8 +46,11 @@ pub fn show_canvas(
     let mut action = None;
     page_header(
         ui,
-        t(language, "Canvas Studio"),
-        Some(t(language, "ForgeCraft · image generation")),
+        t(language, "Generate images"),
+        Some(t(
+            language,
+            "Create images from text — quality and LoRA are ready by default",
+        )),
     );
     ui.add_space(SPACE_3);
     canvas(
@@ -97,13 +104,19 @@ pub fn show_forge(
     reduced_motion: bool,
 ) -> ForgeOutput {
     let mut output = ForgeOutput::default();
-    page_header(
-        ui,
-        t(language, "Model Forge"),
-        Some(t(language, "ForgeCraft · image LoRA and voice training")),
-    );
+    let (title, subtitle) = match state.forge_tab {
+        ModelForgeTab::ImageLora => (
+            t(language, "LoRA training"),
+            t(language, "ForgeCraft · personal LoRA training"),
+        ),
+        ModelForgeTab::Voices => (
+            t(language, "Model Forge"),
+            t(language, "ForgeCraft · image LoRA and voice training"),
+        ),
+    };
+    page_header(ui, title, Some(subtitle));
     ui.add_space(SPACE_3);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.selectable_value(
             &mut state.forge_tab,
             ModelForgeTab::ImageLora,
@@ -118,12 +131,14 @@ pub fn show_forge(
     ui.add_space(SPACE_3);
     match state.forge_tab {
         ModelForgeTab::ImageLora => {
+            state.ensure_forge_storage(paths);
             let mut action = None;
             forge(
                 ui,
                 language,
                 state,
                 jobs,
+                paths,
                 thumbnails,
                 manual_settings,
                 reduced_motion,
@@ -175,6 +190,15 @@ pub fn show_forge(
     output
 }
 
+fn primary_action_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(CANVAS).strong().size(16.0))
+            .fill(HONEY)
+            .stroke(Stroke::new(1.0, HONEY_HOVER))
+            .min_size(egui::vec2(200.0, 44.0)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn canvas(
     ui: &mut egui::Ui,
@@ -185,66 +209,65 @@ fn canvas(
     manual_settings: bool,
     reduced_motion: bool,
     action: &mut Option<CanvasAction>,
-    open: &mut Option<std::path::PathBuf>,
+    open: &mut Option<PathBuf>,
 ) {
     let tr = |text| t(language, text);
+    state.ensure_lora_library_loaded();
     ui.columns(2, |columns| {
         show_card(&mut columns[0], |ui| {
-            section_header(ui, tr("Canvas job"), Some(state.job.base_model_id.as_str()));
-            ui.label(tr("Prompt"));
-            ui.add(
-                TextEdit::multiline(&mut state.job.prompt)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
+            section_header(
+                ui,
+                tr("Image prompt"),
+                Some(state.job.base_model_id.as_str()),
             );
-            ui.label(tr("Negative prompt"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Prompt")).strong().color(TEXT_PRIMARY));
+                if icon_text_button(ui, OrbIcon::Rename, tr("Improve prompt")).clicked() {
+                    state.improve_canvas_prompt(language == Language::Russian);
+                }
+                if state.prompt_improved && !state.job.prompt.trim().is_empty() {
+                    ui.colored_label(SUCCESS, tr("Improved"));
+                }
+            });
+            if ui
+                .add(
+                    TextEdit::multiline(&mut state.job.prompt)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                state.prompt_improved = false;
+            }
+            ui.label(RichText::new(tr("Negative prompt")).color(TEXT_SECONDARY));
             ui.add(
                 TextEdit::multiline(&mut state.job.negative_prompt)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             );
-            Grid::new("canvas-model-fields")
-                .num_columns(2)
-                .spacing([SPACE_3, SPACE_2])
-                .show(ui, |ui| {
-                    ui.label(tr("Generation mode"));
-                    ComboBox::from_id_salt("canvas-mode")
-                        .selected_text(message(language, &format!("{:?}", state.job.mode)))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                GenerationMode::TextToImage,
-                                GenerationMode::Img2Img,
-                                GenerationMode::Inpaint,
-                                GenerationMode::RegionRefine,
-                                GenerationMode::Restyle,
-                                GenerationMode::Outpaint,
-                            ] {
-                                ui.selectable_value(
-                                    &mut state.job.mode,
-                                    mode,
-                                    message(language, &format!("{mode:?}")),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(tr("Output format"));
-                    ComboBox::from_id_salt("canvas-output")
-                        .selected_text(format!("{:?}", state.job.output_format))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.job.output_format,
-                                OutputFormat::Webp,
-                                "WebP",
-                            );
-                            ui.selectable_value(
-                                &mut state.job.output_format,
-                                OutputFormat::Jpeg,
-                                "JPEG",
-                            );
-                        });
-                    ui.end_row();
-                });
+
+            ui.add_space(SPACE_2);
             ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Quality")).strong().color(TEXT_PRIMARY));
+                let previous = state.canvas_quality;
+                ComboBox::from_id_salt("canvas-quality")
+                    .selected_text(t(language, state.canvas_quality.label()))
+                    .show_ui(ui, |ui| {
+                        for preset in QualityPreset::ALL {
+                            ui.selectable_value(
+                                &mut state.canvas_quality,
+                                preset,
+                                t(language, preset.label()),
+                            );
+                        }
+                    });
+                if state.canvas_quality != previous {
+                    state.apply_canvas_quality(state.canvas_quality);
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Aspect ratio")).color(TEXT_PRIMARY));
                 for (label, width, height) in [
                     ("Square", 1024, 1024),
                     ("Portrait", 832, 1216),
@@ -254,29 +277,135 @@ fn canvas(
                         state.set_aspect_ratio(width, height);
                     }
                 }
-                ui.add(
-                    DragValue::new(&mut state.job.width)
-                        .prefix("W ")
-                        .range(1..=8192)
-                        .fixed_decimals(0),
-                );
-                ui.add(
-                    DragValue::new(&mut state.job.height)
-                        .prefix("H ")
-                        .range(1..=8192)
-                        .fixed_decimals(0),
-                );
             });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Generation mode")).color(TEXT_PRIMARY));
+                ComboBox::from_id_salt("canvas-mode")
+                    .selected_text(canvas_mode_label(language, state.job.mode))
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            GenerationMode::TextToImage,
+                            GenerationMode::Img2Img,
+                            GenerationMode::Inpaint,
+                            GenerationMode::RegionRefine,
+                            GenerationMode::Restyle,
+                            GenerationMode::Outpaint,
+                        ] {
+                            ui.selectable_value(
+                                &mut state.job.mode,
+                                mode,
+                                canvas_mode_label(language, mode),
+                            );
+                        }
+                    });
+                ui.label(RichText::new(tr("Output format")).color(TEXT_PRIMARY));
+                ComboBox::from_id_salt("canvas-output")
+                    .selected_text(format!("{:?}", state.job.output_format))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.job.output_format,
+                            OutputFormat::Webp,
+                            "WebP",
+                        );
+                        ui.selectable_value(
+                            &mut state.job.output_format,
+                            OutputFormat::Jpeg,
+                            "JPEG",
+                        );
+                    });
+            });
+
+            ui.add_space(SPACE_2);
+            ui.label(
+                RichText::new(tr("LoRA (optional)"))
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            let choices = state.canvas_lora_choices();
+            let selected = state.selected_canvas_lora();
+            let selected_label = selected
+                .as_ref()
+                .and_then(|id| {
+                    choices
+                        .iter()
+                        .find(|(choice_id, _)| choice_id == id)
+                        .map(|(_, label)| label.clone())
+                })
+                .unwrap_or_else(|| tr("None").to_owned());
+            ui.horizontal_wrapped(|ui| {
+                ComboBox::from_id_salt("canvas-lora-picker")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(selected.is_none(), tr("None"))
+                            .clicked()
+                        {
+                            state.select_canvas_lora(None);
+                        }
+                        for (model_id, label) in &choices {
+                            if ui
+                                .selectable_label(
+                                    selected.as_deref() == Some(model_id.as_str()),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                state.select_canvas_lora(Some(model_id.as_str()));
+                            }
+                        }
+                    });
+                if icon_text_button(ui, OrbIcon::Refresh, tr("Refresh")).clicked() {
+                    state.reload_lora_library();
+                }
+            });
+            if state.job.loras.is_empty() && choices.is_empty() {
+                ui.label(
+                    RichText::new(tr(
+                        "No LoRAs found yet — trained LoRAs appear here automatically",
+                    ))
+                    .small()
+                    .color(TEXT_SECONDARY),
+                );
+            }
+            if let Some(entry) = state.job.loras.first_mut() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tr("LoRA strength")).color(TEXT_PRIMARY));
+                    ui.add(Slider::new(&mut entry.strength, 0.0..=2.0).fixed_decimals(2));
+                });
+                if let Some(description) = state
+                    .lora_library
+                    .iter()
+                    .find(|item| item.model_id == entry.model_id)
+                    .and_then(|item| item.description.as_deref())
+                    .filter(|value| !value.is_empty())
+                {
+                    ui.label(RichText::new(description).small().color(TEXT_SECONDARY));
+                }
+            }
+
             if manual_settings {
                 CollapsingHeader::new(tr("Advanced"))
                     .default_open(true)
                     .show(ui, |ui| {
-                        ui.label(tr("Base model"));
+                        ui.label(RichText::new(tr("Base model")).color(TEXT_PRIMARY));
                         ui.add(
                             TextEdit::singleline(&mut state.job.base_model_id)
                                 .desired_width(f32::INFINITY),
                         );
                         ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                DragValue::new(&mut state.job.width)
+                                    .prefix("W ")
+                                    .range(1..=8192)
+                                    .fixed_decimals(0),
+                            );
+                            ui.add(
+                                DragValue::new(&mut state.job.height)
+                                    .prefix("H ")
+                                    .range(1..=8192)
+                                    .fixed_decimals(0),
+                            );
                             ui.add(
                                 DragValue::new(&mut state.job.sampler.steps)
                                     .prefix("Steps ")
@@ -294,49 +423,74 @@ fn canvas(
                                     .desired_width(144.0),
                             );
                         });
-                        ui.columns(2, |columns| {
-                            columns[0].add(
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
                                 TextEdit::singleline(&mut state.job.sampler.sampler_name)
                                     .hint_text(tr("Sampler"))
-                                    .desired_width(f32::INFINITY),
+                                    .desired_width(180.0),
                             );
-                            columns[1].add(
+                            ui.add(
                                 TextEdit::singleline(&mut state.job.sampler.scheduler)
                                     .hint_text(tr("Scheduler"))
-                                    .desired_width(f32::INFINITY),
+                                    .desired_width(180.0),
                             );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut state.job.metadata,
+                                RichText::new(tr("Signed provenance metadata")).color(TEXT_PRIMARY),
+                            );
+                            ComboBox::from_id_salt("canvas-policy")
+                                .selected_text(message(
+                                    language,
+                                    &format!("{:?}", state.job.adult_context),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut state.job.adult_context,
+                                        AdultContext::General,
+                                        tr("General"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut state.job.adult_context,
+                                        AdultContext::Sexual,
+                                        tr("Restricted adult"),
+                                    );
+                                });
+                            if let Some(precision) = state
+                                .job
+                                .parameters
+                                .get("precision")
+                                .and_then(|value| value.as_str())
+                            {
+                                pill(ui, format!("{}: {}", tr("Precision"), precision));
+                            }
                         });
                     });
             }
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut state.job.metadata, tr("Signed provenance metadata"));
-                ComboBox::from_id_salt("canvas-policy")
-                    .selected_text(message(language, &format!("{:?}", state.job.adult_context)))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut state.job.adult_context,
-                            AdultContext::General,
-                            tr("General"),
-                        );
-                        ui.selectable_value(
-                            &mut state.job.adult_context,
-                            AdultContext::Sexual,
-                            tr("Restricted adult"),
-                        );
-                    });
-            });
+
+            ui.add_space(SPACE_2);
             ui.horizontal_wrapped(|ui| {
-                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: image")).clicked() {
-                    *action = Some(CanvasAction::Plan);
-                }
                 let running = jobs
                     .canvas
                     .progress
                     .as_ref()
                     .is_some_and(|progress| progress.is_running());
-                if icon_text_button(ui, OrbIcon::Images, tr("Generate image")).clicked() && !running
+                if action_with_disabled_reason(
+                    ui,
+                    !running,
+                    tr("Generate"),
+                    running.then(|| tr("Image generation is already running")),
+                    |ui| primary_action_button(ui, tr("Generate")),
+                )
+                .clicked()
                 {
                     *action = Some(CanvasAction::Generate);
+                }
+                if manual_settings
+                    && icon_text_button(ui, OrbIcon::Check, tr("Preview plan: image")).clicked()
+                {
+                    *action = Some(CanvasAction::Plan);
                 }
             });
             if let Some(progress) = &jobs.canvas.progress {
@@ -372,16 +526,18 @@ fn canvas(
                 tr("Output gallery"),
                 Some(tr("Existing Canvas outputs and handoffs")),
             );
-            crate::views::text_edit_row(
-                ui,
-                &mut state.gallery_input,
-                tr("Generated image path"),
-                |ui| {
-                    if icon_text_button(ui, OrbIcon::Add, tr("Add output")).clicked() {
-                        *action = Some(CanvasAction::Gallery);
-                    }
-                },
-            );
+            CollapsingHeader::new(tr("Add output")).show(ui, |ui| {
+                crate::views::text_edit_row(
+                    ui,
+                    &mut state.gallery_input,
+                    tr("Generated image path"),
+                    |ui| {
+                        if icon_text_button(ui, OrbIcon::Add, tr("Add output")).clicked() {
+                            *action = Some(CanvasAction::Gallery);
+                        }
+                    },
+                );
+            });
             let height = ui.available_height().max(200.0);
             ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -400,7 +556,7 @@ fn canvas(
                 }
                     if !state.gallery.is_empty() {
                         let columns = (ui.available_width() / 176.0).floor().max(1.0) as usize;
-                        Grid::new("canvas-output-gallery")
+                        egui::Grid::new("canvas-output-gallery")
                             .num_columns(columns)
                             .spacing([SPACE_3, SPACE_3])
                             .show(ui, |ui| {
@@ -419,13 +575,24 @@ fn canvas(
     });
 }
 
+fn canvas_mode_label(language: Language, mode: GenerationMode) -> &'static str {
+    match mode {
+        GenerationMode::TextToImage => t(language, "Text to image"),
+        GenerationMode::Img2Img => t(language, "Image to image"),
+        GenerationMode::Inpaint => t(language, "Inpaint"),
+        GenerationMode::RegionRefine => t(language, "Region refine"),
+        GenerationMode::Restyle => t(language, "Restyle"),
+        GenerationMode::Outpaint => t(language, "Outpaint"),
+    }
+}
+
 fn canvas_gallery_tile(
     ui: &mut egui::Ui,
     language: Language,
     thumbnails: &mut ThumbnailCache,
-    path: &std::path::Path,
+    path: &Path,
     action: &mut Option<CanvasAction>,
-    open: &mut Option<std::path::PathBuf>,
+    open: &mut Option<PathBuf>,
 ) {
     let size = egui::vec2(160.0, 184.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -452,7 +619,7 @@ fn canvas_gallery_tile(
             .color(TEXT_SECONDARY),
     );
     if hovered {
-        tile.horizontal(|ui| {
+        tile.horizontal_wrapped(|ui| {
             if icon_button(ui, OrbIcon::Viewer, t(language, "Open in Viewer"), false).clicked() {
                 *open = Some(path.to_path_buf());
             }
@@ -479,6 +646,7 @@ fn forge(
     language: Language,
     state: &mut ImagesViewState,
     jobs: &mut JobsState,
+    paths: &MeaisPaths,
     thumbnails: &mut ThumbnailCache,
     manual_settings: bool,
     reduced_motion: bool,
@@ -488,79 +656,72 @@ fn forge(
     show_card(ui, |ui| {
         section_header(
             ui,
-            tr("Image LoRA v2 training"),
-            Some(tr(
-                "Dataset checks, captions, likeness gates, and signatures",
-            )),
+            tr("Personal LoRA"),
+            Some(tr("Name, photos and quality — the rest is automatic")),
         );
-        let previous_mode = state.training.mode;
-        Grid::new("forge-path-fields")
-            .num_columns(2)
-            .spacing([SPACE_3, SPACE_2])
-            .show(ui, |ui| {
-                ui.label(tr("Training mode"));
-                ComboBox::from_id_salt("lora-training-mode")
-                    .selected_text(t(language, state.training.mode.label()))
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            LoraTrainingMode::New,
-                            LoraTrainingMode::Continue,
-                            LoraTrainingMode::Correct,
-                            LoraTrainingMode::MakeCensored,
-                            LoraTrainingMode::MakeUncensored,
-                        ] {
-                            ui.selectable_value(
-                                &mut state.training.mode,
-                                mode,
-                                t(language, mode.label()),
-                            );
-                        }
-                    });
-                ui.end_row();
-                if state.training.mode.requires_source() {
-                    ui.label(tr("Source LoRA"));
-                    crate::views::path_edit_row(
-                        ui,
-                        &mut state.training.source_lora,
-                        tr("Existing LoRA .safetensors"),
-                        |ui| {
-                            if icon_text_button(ui, OrbIcon::Search, tr("Read source")).clicked() {
-                                *action = Some(ForgeAction::InspectSource);
-                            }
-                        },
-                    );
-                    ui.end_row();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Training mode")).color(TEXT_PRIMARY));
+            let previous_mode = state.training.mode;
+            ComboBox::from_id_salt("lora-training-mode")
+                .selected_text(t(language, state.training.mode.label()))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        LoraTrainingMode::New,
+                        LoraTrainingMode::Continue,
+                        LoraTrainingMode::Correct,
+                        LoraTrainingMode::MakeCensored,
+                        LoraTrainingMode::MakeUncensored,
+                    ] {
+                        ui.selectable_value(
+                            &mut state.training.mode,
+                            mode,
+                            t(language, mode.label()),
+                        );
+                    }
+                });
+            if state.training.mode != previous_mode {
+                state.training.set_mode(state.training.mode);
+                state.apply_forge_quality(state.forge_quality);
+            }
+        });
+
+        ui.label(RichText::new(tr("LoRA name")).strong().color(TEXT_PRIMARY));
+        ui.add(
+            TextEdit::singleline(&mut state.lora_name)
+                .hint_text(tr("e.g. Anna portrait"))
+                .desired_width(f32::INFINITY),
+        );
+        ui.label(RichText::new(tr("Description / notes")).color(TEXT_PRIMARY));
+        ui.add(
+            TextEdit::multiline(&mut state.lora_description)
+                .desired_rows(2)
+                .hint_text(tr("Style, character, trigger words or notes"))
+                .desired_width(f32::INFINITY),
+        );
+        state.sync_forge_identity();
+
+        if state.training.mode.requires_source() {
+            ui.label(RichText::new(tr("Source LoRA")).color(TEXT_PRIMARY));
+            let mut text = state.training.source_lora.to_string_lossy().into_owned();
+            if ui
+                .add(TextEdit::singleline(&mut text).desired_width(f32::INFINITY))
+                .changed()
+            {
+                state.training.source_lora = PathBuf::from(text);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if icon_text_button(ui, OrbIcon::Search, tr("Read source")).clicked() {
+                    *action = Some(ForgeAction::InspectSource);
                 }
-                ui.label(tr("Dataset"));
-                crate::views::path_edit_row(
-                    ui,
-                    &mut state.training.dataset_root,
-                    tr("Dataset directory"),
-                    |ui| {
-                        ComboBox::from_id_salt("dataset-mode")
-                            .selected_text(message(
-                                language,
-                                &format!("{:?}", state.training.dataset_mode),
-                            ))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut state.training.dataset_mode,
-                                    DatasetMode::Simple,
-                                    tr("Simple"),
-                                );
-                                ui.selectable_value(
-                                    &mut state.training.dataset_mode,
-                                    DatasetMode::Expert,
-                                    tr("Expert"),
-                                );
-                            });
-                    },
-                );
-                ui.end_row();
-                ui.label(tr("Output directory"));
-                path_editor(ui, &mut state.training.output_directory);
-                ui.end_row();
             });
+        }
+
+        ui.add_space(SPACE_2);
+        ui.label(
+            RichText::new(tr("Photos for training"))
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
         if let Some(selection) = drop_zone(
             ui,
             "forge-dataset-drop",
@@ -571,77 +732,197 @@ fn forge(
         ) {
             *action = Some(ForgeAction::DatasetDrop(selection));
         }
-        if state.training.mode != previous_mode {
-            state.training.set_mode(state.training.mode);
+        ui.horizontal_wrapped(|ui| {
+            if icon_text_button(ui, OrbIcon::Folder, tr("Choose dataset folder")).clicked() {
+                state.forge_dataset_picker_open = !state.forge_dataset_picker_open;
+            }
+            let has_dataset_path = !state.training.dataset_root.as_os_str().is_empty();
+            if ui
+                .add_enabled_ui(has_dataset_path, |ui| {
+                    icon_text_button(ui, OrbIcon::Scan, tr("Scan"))
+                })
+                .inner
+                .clicked()
+            {
+                *action = Some(ForgeAction::Scan);
+            }
+            if !state.training.dataset_root.as_os_str().is_empty() {
+                ui.label(
+                    RichText::new(short_folder_label(&state.training.dataset_root))
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
+            }
+        });
+        if state.forge_dataset_picker_open || manual_settings {
+            ui.label(RichText::new(tr("Dataset directory")).color(TEXT_SECONDARY));
+            let mut text = state.training.dataset_root.to_string_lossy().into_owned();
+            if ui
+                .add(TextEdit::singleline(&mut text).desired_width(f32::INFINITY))
+                .changed()
+            {
+                state.set_forge_dataset_root(PathBuf::from(text.trim()));
+            }
         }
-        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
+
+        ui.add_space(SPACE_2);
+        let custom_output = state.is_custom_lora_output(paths);
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(state.training.resolved_output_path().display().to_string())
-                    .monospace()
+                RichText::new(if custom_output {
+                    tr("Custom LoRA folder")
+                } else {
+                    tr("Saves to the standard LoRA library")
+                })
+                .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new(short_folder_label(&state.training.output_directory))
                     .small()
                     .color(TEXT_SECONDARY),
             );
         });
+        ui.horizontal_wrapped(|ui| {
+            if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
+                state.forge_output_picker_open = !state.forge_output_picker_open;
+            }
+            if custom_output
+                && icon_text_button(ui, OrbIcon::Refresh, tr("Reset to default folder")).clicked()
+            {
+                state.reset_lora_output_to_default(paths);
+            }
+        });
+        if state.forge_output_picker_open || manual_settings {
+            ui.label(RichText::new(tr("Output directory")).color(TEXT_SECONDARY));
+            path_editor(ui, &mut state.training.output_directory);
+            if manual_settings {
+                ui.label(
+                    RichText::new(state.training.resolved_output_path().display().to_string())
+                        .monospace()
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
+            }
+        }
+
         match state.training.mode {
             LoraTrainingMode::New => {}
             LoraTrainingMode::Continue => {
-                ui.label(tr(
-                    "Loads the source adapter and trains additional steps at a lower learning rate.",
-                ));
+                ui.label(
+                    RichText::new(tr(
+                        "Loads the source adapter and trains additional steps at a lower learning rate.",
+                    ))
+                    .color(TEXT_SECONDARY),
+                );
             }
             LoraTrainingMode::Correct => {
-                ui.label(tr("Uses a small image-and-caption correction dataset."));
+                ui.label(
+                    RichText::new(tr("Uses a small image-and-caption correction dataset."))
+                        .color(TEXT_SECONDARY),
+                );
             }
             LoraTrainingMode::MakeCensored => {
-                ui.label(tr("Trains the source adapter toward clothed outputs."));
+                ui.label(
+                    RichText::new(tr("Trains the source adapter toward clothed outputs."))
+                        .color(TEXT_SECONDARY),
+                );
             }
             LoraTrainingMode::MakeUncensored => {
-                ui.label(tr(
-                    "Requires a scanned image dataset and restricted-adult age checks.",
-                ));
+                ui.label(
+                    RichText::new(tr(
+                        "Requires a scanned image dataset and restricted-adult age checks.",
+                    ))
+                    .color(TEXT_SECONDARY),
+                );
             }
         }
+
+        ui.add_space(SPACE_2);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Quality")).strong().color(TEXT_PRIMARY));
+            let previous = state.forge_quality;
+            ComboBox::from_id_salt("forge-quality")
+                .selected_text(t(language, state.forge_quality.label()))
+                .show_ui(ui, |ui| {
+                    for preset in QualityPreset::ALL {
+                        ui.selectable_value(
+                            &mut state.forge_quality,
+                            preset,
+                            t(language, preset.label()),
+                        );
+                    }
+                });
+            if state.forge_quality != previous {
+                state.apply_forge_quality(state.forge_quality);
+            }
+        });
+
         state.sync_model_age_input();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Model age"));
-            let response = ui.add(
-                TextEdit::singleline(&mut state.model_age_input)
-                    .hint_text(tr("Not specified"))
-                    .desired_width(80.0),
-            );
-            if response.changed() {
-                state.update_model_age_from_input();
-            }
-            let input = state.model_age_input.trim();
-            if !input.is_empty() && input.parse::<u8>().is_err() {
-                ui.label(RichText::new(tr("Enter a number")).small().color(HONEY));
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                DragValue::new(&mut state.training.steps)
-                    .prefix("Steps ")
-                    .range(1..=1_000_000),
-            );
-            ui.add(
-                DragValue::new(&mut state.training.learning_rate)
-                    .prefix("LR ")
-                    .speed(0.00001)
-                    .fixed_decimals(5),
-            );
-        });
-        if icon_text_button(ui, OrbIcon::Scan, tr("Scan + caption plan")).clicked() {
-            *action = Some(ForgeAction::Scan);
+        let show_model_age = manual_settings
+            || state.training.mode == LoraTrainingMode::MakeUncensored
+            || state.training.adult_context.is_sexual();
+        if show_model_age {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Model age")).color(TEXT_PRIMARY));
+                let response = ui.add(
+                    TextEdit::singleline(&mut state.model_age_input)
+                        .hint_text(tr("Not specified"))
+                        .desired_width(80.0),
+                );
+                if response.changed() {
+                    state.update_model_age_from_input();
+                }
+                let input = state.model_age_input.trim();
+                if !input.is_empty() && input.parse::<u8>().is_err() {
+                    ui.label(RichText::new(tr("Enter a number")).small().color(HONEY));
+                }
+            });
         }
+
         if manual_settings {
             CollapsingHeader::new(tr("Advanced"))
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(tr("Base model"));
-                        ui.label(RichText::new(state.training.base_model.model_id()).monospace());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tr("Base model")).color(TEXT_PRIMARY));
+                        ComboBox::from_id_salt("forge-base-model")
+                            .selected_text(state.training.base_model.model_id().to_owned())
+                            .show_ui(ui, |ui| {
+                                for model_id in
+                                    ["z-image-turbo-bf16-16gb", "z-image-turbo", "z-image"]
+                                {
+                                    if ui
+                                        .selectable_label(
+                                            state.training.base_model.model_id() == model_id,
+                                            model_id,
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Ok(kind) = BaseModelKind::custom(model_id) {
+                                            state.training.base_model = kind;
+                                        }
+                                    }
+                                }
+                            });
+                        ui.label(
+                            RichText::new(state.training.base_model.model_id())
+                                .monospace()
+                                .small()
+                                .color(TEXT_SECONDARY),
+                        );
                     });
                     ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            DragValue::new(&mut state.training.steps)
+                                .prefix("Steps ")
+                                .range(1..=1_000_000),
+                        );
+                        ui.add(
+                            DragValue::new(&mut state.training.learning_rate)
+                                .prefix("LR ")
+                                .speed(0.00001)
+                                .fixed_decimals(5),
+                        );
                         ui.add(
                             DragValue::new(&mut state.training.rank)
                                 .prefix("Rank ")
@@ -654,46 +935,70 @@ fn forge(
                         );
                         ui.add(DragValue::new(&mut state.training.training_seed).prefix("Seed "));
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tr("Dataset")).color(TEXT_PRIMARY));
+                        ui.selectable_value(
+                            &mut state.training.dataset_mode,
+                            DatasetMode::Simple,
+                            tr("Simple"),
+                        );
+                        ui.selectable_value(
+                            &mut state.training.dataset_mode,
+                            DatasetMode::Expert,
+                            tr("Expert"),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut state.training.face_training_enabled,
+                            RichText::new(tr("Face training")).color(TEXT_PRIMARY),
+                        );
+                        ui.checkbox(
+                            &mut state.training.full_figure_enabled,
+                            RichText::new(tr("Full-figure training")).color(TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            DragValue::new(&mut state.likeness.sface_similarity_threshold)
+                                .prefix("SFace ≥ ")
+                                .range(0.0..=1.0)
+                                .fixed_decimals(2),
+                        );
+                        ui.add(
+                            DragValue::new(&mut state.likeness.full_figure_score_threshold)
+                                .prefix("Figure ≥ ")
+                                .range(0.0..=1.0)
+                                .fixed_decimals(2),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(message(language, &state.policy_summary()))
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    );
+                    let uncensored_without_dataset = state.training.mode
+                        == LoraTrainingMode::MakeUncensored
+                        && !state.has_forge_dataset();
+                    let validate_reason = uncensored_without_dataset.then_some(tr(
+                        "Select and scan a dataset with images to enable this action",
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if action_with_disabled_reason(
+                            ui,
+                            !uncensored_without_dataset,
+                            tr("Validate training"),
+                            validate_reason,
+                            |ui| icon_text_button(ui, OrbIcon::Check, tr("Validate training")),
+                        )
+                        .clicked()
+                        {
+                            *action = Some(ForgeAction::ValidateTraining);
+                        }
+                    });
                 });
         }
+
+        ui.add_space(SPACE_2);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut state.training.face_training_enabled,
-                tr("Face training"),
-            );
-            ui.checkbox(
-                &mut state.training.full_figure_enabled,
-                tr("Full-figure training"),
-            );
-            ui.add(
-                DragValue::new(&mut state.likeness.sface_similarity_threshold)
-                    .prefix("SFace ≥ ")
-                    .range(0.0..=1.0)
-                    .fixed_decimals(2),
-            );
-            ui.add(
-                DragValue::new(&mut state.likeness.full_figure_score_threshold)
-                    .prefix("Figure ≥ ")
-                    .range(0.0..=1.0)
-                    .fixed_decimals(2),
-            );
-            let uncensored_without_dataset = state.training.mode
-                == LoraTrainingMode::MakeUncensored
-                && !state.has_forge_dataset();
-            let validate_reason = uncensored_without_dataset.then_some(tr(
-                "Select and scan a dataset with images to enable this action",
-            ));
-            if action_with_disabled_reason(
-                ui,
-                !uncensored_without_dataset,
-                tr("Validate training"),
-                validate_reason,
-                |ui| primary_icon_text_button(ui, OrbIcon::Check, tr("Validate training")),
-            )
-            .clicked()
-            {
-                *action = Some(ForgeAction::ValidateTraining);
-            }
             let running = jobs
                 .lora
                 .progress
@@ -710,36 +1015,45 @@ fn forge(
             if action_with_disabled_reason(
                 ui,
                 !running && training_error.is_none(),
-                tr("Start training"),
+                tr("Train"),
                 start_reason.as_deref(),
-                |ui| primary_icon_text_button(ui, OrbIcon::Train, tr("Start training")),
+                |ui| primary_action_button(ui, tr("Train")),
             )
             .clicked()
             {
                 *action = Some(ForgeAction::StartTraining);
             }
         });
-        ui.label(message(language, &state.policy_summary()));
+
         ui.add_space(SPACE_2);
         section_header(ui, tr("Validation checklist"), None);
-        validation_checklist(ui, language, &forge_validation_rows(state));
+        forge_checklist(ui, language, &forge_validation_rows(state), manual_settings);
+
         if let Some(dataset) = &state.dataset {
             ui.horizontal_wrapped(|ui| {
                 pill(ui, format!("{}: {}", tr("Images"), dataset.entries.len()));
-                ui.label(format!(
-                    "{}: {}",
-                    tr("entries with technical issues"),
-                    dataset.entries_with_issues().count()
-                ));
-                ui.label(format!(
-                    "{}: {}",
-                    tr("caption tasks"),
-                    state
-                        .captions
-                        .as_ref()
-                        .map(|queue| queue.len())
-                        .unwrap_or(0)
-                ));
+                if manual_settings {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr("entries with technical issues"),
+                            dataset.entries_with_issues().count()
+                        ))
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr("caption tasks"),
+                            state
+                                .captions
+                                .as_ref()
+                                .map(|queue| queue.len())
+                                .unwrap_or(0)
+                        ))
+                        .color(TEXT_SECONDARY),
+                    );
+                }
             });
             if !dataset.entries.is_empty() {
                 ui.add_space(SPACE_2);
@@ -767,26 +1081,31 @@ fn forge(
                         });
                     });
             }
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    for entry in dataset.entries_with_issues() {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {:?}",
-                                entry.relative_path.display(),
-                                entry.technical_issues
-                            ))
-                            .small()
-                            .color(TEXT_SECONDARY),
-                        );
-                    }
-                });
+            if manual_settings {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for entry in dataset.entries_with_issues() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {:?}",
+                                    entry.relative_path.display(),
+                                    entry.technical_issues
+                                ))
+                                .small()
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
+                    });
+            }
         }
         if let Some((caption, path)) = &state.incoming_caption {
-            ui.label(format!("{}: {}", tr("Incoming caption"), path.display()));
-            ui.label(caption);
+            ui.label(
+                RichText::new(format!("{}: {}", tr("Incoming caption"), path.display()))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(RichText::new(caption).color(TEXT_SECONDARY));
         }
     });
     ui.add_space(SPACE_3);
@@ -802,83 +1121,158 @@ fn forge(
     ) {
         jobs.cancel_lora();
     }
-    ui.add_space(SPACE_3);
-    show_card(ui, |ui| {
-        section_header(
-            ui,
-            tr("Ed25519 signature & file integrity"),
-            Some(tr("LoRA verification record v2")),
-        );
-        crate::views::text_edit_row(
-            ui,
-            &mut state.lora_record_path,
-            tr("Record JSON path"),
-            |ui| {
-                if icon_text_button(ui, OrbIcon::Search, tr("Inspect record")).clicked() {
-                    *action = Some(ForgeAction::LoadRecord);
-                }
-            },
-        );
-        crate::views::text_edit_row(
-            ui,
-            &mut state.trusted_public_key,
-            tr("Trusted Ed25519 public key (hex)"),
-            |ui| {
-                if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify signature")).clicked() {
-                    *action = Some(ForgeAction::VerifySignature);
-                }
-            },
-        );
-        crate::views::text_edit_row(
-            ui,
-            &mut state.lora_file_path,
-            tr("LoRA safetensors path"),
-            |ui| {
-                if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify file hash")).clicked() {
-                    *action = Some(ForgeAction::VerifyHash);
-                }
-            },
-        );
-        if let Some(record) = &state.lora_record {
-            ui.horizontal_wrapped(|ui| {
-                pill(ui, &record.schema);
-                ui.label(format!(
-                    "{} · {} {}",
-                    record.base_model_id,
-                    tr("trigger"),
-                    record.subject_trigger
-                ));
-                if let Some(mode) = record.training_mode {
-                    pill(ui, t(language, mode.label()));
-                }
-                ui.colored_label(
-                    if record.real_person_permission_confirmed || !record.real_person {
-                        SUCCESS
-                    } else {
-                        HONEY
-                    },
-                    format!(
-                        "{}: {} · {}: {}",
-                        tr("Real person"),
-                        if record.real_person {
-                            tr("yes")
+    if manual_settings {
+        ui.add_space(SPACE_3);
+        show_card(ui, |ui| {
+            section_header(
+                ui,
+                tr("Ed25519 signature & file integrity"),
+                Some(tr("LoRA verification record v2")),
+            );
+            crate::views::text_edit_row(
+                ui,
+                &mut state.lora_record_path,
+                tr("Record JSON path"),
+                |ui| {
+                    if icon_text_button(ui, OrbIcon::Search, tr("Inspect record")).clicked() {
+                        *action = Some(ForgeAction::LoadRecord);
+                    }
+                },
+            );
+            crate::views::text_edit_row(
+                ui,
+                &mut state.trusted_public_key,
+                tr("Trusted Ed25519 public key (hex)"),
+                |ui| {
+                    if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify signature"))
+                        .clicked()
+                    {
+                        *action = Some(ForgeAction::VerifySignature);
+                    }
+                },
+            );
+            crate::views::text_edit_row(
+                ui,
+                &mut state.lora_file_path,
+                tr("LoRA safetensors path"),
+                |ui| {
+                    if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify file hash"))
+                        .clicked()
+                    {
+                        *action = Some(ForgeAction::VerifyHash);
+                    }
+                },
+            );
+            if let Some(record) = &state.lora_record {
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, &record.schema);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} {}",
+                            record.base_model_id,
+                            tr("trigger"),
+                            record.subject_trigger
+                        ))
+                        .color(TEXT_PRIMARY),
+                    );
+                    if let Some(mode) = record.training_mode {
+                        pill(ui, t(language, mode.label()));
+                    }
+                    ui.colored_label(
+                        if record.real_person_permission_confirmed || !record.real_person {
+                            SUCCESS
                         } else {
-                            tr("no")
+                            HONEY
                         },
-                        tr("permission"),
-                        if record.real_person_permission_confirmed {
-                            tr("yes")
-                        } else {
-                            tr("no")
+                        format!(
+                            "{}: {} · {}: {}",
+                            tr("Real person"),
+                            if record.real_person {
+                                tr("yes")
+                            } else {
+                                tr("no")
+                            },
+                            tr("permission"),
+                            if record.real_person_permission_confirmed {
+                                tr("yes")
+                            } else {
+                                tr("no")
+                            }
+                        ),
+                    );
+                });
+            }
+            if let Some(status) = &state.signature_status {
+                ui.label(RichText::new(message(language, status)).color(TEXT_PRIMARY));
+            }
+        });
+    }
+}
+
+fn forge_checklist(ui: &mut egui::Ui, language: Language, rows: &[ValidationRow], detailed: bool) {
+    ui.vertical(|ui| {
+        for row in rows {
+            ui.horizontal_top(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
+                let (icon, color, status) = match row.status {
+                    ValidationStatus::Pending => (OrbIcon::Info, TEXT_SECONDARY, "Pending"),
+                    ValidationStatus::Pass => (OrbIcon::Check, SUCCESS, "Pass"),
+                    ValidationStatus::Warn => (OrbIcon::Error, WARNING, "Warning"),
+                    ValidationStatus::Fail => (OrbIcon::Error, ERROR, "Fail"),
+                };
+                crate::icons::paint_icon_tinted(ui.painter(), rect, icon, color, color);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(message(language, &row.label))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(RichText::new(t(language, status)).small().color(color));
+                    });
+                    if let Some(reason) = &row.reason {
+                        ui.label(
+                            RichText::new(message(language, reason))
+                                .small()
+                                .color(TEXT_PRIMARY),
+                        );
+                    }
+                    let show_hint = detailed
+                        || matches!(row.status, ValidationStatus::Fail | ValidationStatus::Warn);
+                    if show_hint {
+                        if let Some(hint) = &row.fix_hint {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    t(language, "Fix"),
+                                    message(language, hint)
+                                ))
+                                .small()
+                                .color(TEXT_SECONDARY),
+                            );
                         }
-                    ),
-                );
+                    }
+                });
             });
-        }
-        if let Some(status) = &state.signature_status {
-            ui.label(message(language, status));
+            ui.add_space(4.0);
         }
     });
+}
+
+fn short_folder_label(path: &Path) -> String {
+    let mut parts: Vec<String> = path
+        .components()
+        .rev()
+        .take(2)
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.reverse();
+    if parts.is_empty() {
+        path.display().to_string()
+    } else {
+        parts.join("/")
+    }
 }
 
 fn forge_validation_rows(state: &ImagesViewState) -> Vec<ValidationRow> {
@@ -894,8 +1288,8 @@ enum CanvasAction {
     Plan,
     Generate,
     Gallery,
-    UseAsSource(std::path::PathBuf),
-    SendToChat(std::path::PathBuf),
+    UseAsSource(PathBuf),
+    SendToChat(PathBuf),
 }
 
 enum ForgeAction {

@@ -8,13 +8,22 @@ use meais_books::audiobook::voice_training::{
 };
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_books::audiobook::voices::VoiceRegistry;
+use meais_core::automode::HardwareCapacity;
+use meais_core::hardware::HardwareProfile;
 use meais_core::MeaisPaths;
+use meais_images::canvas::enhance_prompt;
 use meais_images::canvas::CanvasJobSpec;
+use meais_images::canvas::LoraStackEntry;
 use meais_images::canvas::DEFAULT_BASE_MODEL_ID;
+use meais_images::forge::discover_lora_library;
 use meais_images::forge::scan_dataset;
+use meais_images::forge::standard_lora_dir;
+use meais_images::forge::standard_lora_dir_for;
 use meais_images::forge::BaseModelKind;
 use meais_images::forge::CaptionQueue;
 use meais_images::forge::DatasetManifest;
+use meais_images::forge::LoraLibraryEntry;
+use meais_images::forge::LoraManifest;
 use meais_images::forge::LoraRecord;
 use meais_images::forge::LoraTrainingConfig;
 use meais_images::forge::LoraTrainingMode;
@@ -22,6 +31,7 @@ use meais_images::forge::QualityGateConfig;
 use meais_images::forge::TrainingJob;
 use meais_images::policy::AdultContext;
 use meais_images::policy::WorkerAgeEstimator;
+use meais_images::QualityPreset;
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -57,6 +67,16 @@ pub struct ImagesViewState {
     pub validation_attempted: bool,
     pub notice: Option<String>,
     pub dataset_scanning: bool,
+    pub lora_name: String,
+    pub lora_description: String,
+    pub forge_output_picker_open: bool,
+    pub forge_dataset_picker_open: bool,
+    pub forge_quality: QualityPreset,
+    pub canvas_quality: QualityPreset,
+    pub lora_library: Vec<LoraLibraryEntry>,
+    pub prompt_improved: bool,
+    lora_library_loaded: bool,
+    hardware_capacity: Option<HardwareCapacity>,
     dataset_scan_root: PathBuf,
     dataset_scan_task: Option<BackgroundTask<Result<DatasetManifest, String>>>,
 }
@@ -65,7 +85,10 @@ impl Default for ImagesViewState {
     fn default() -> Self {
         let job = CanvasJobSpec::default();
         let seed_input = job.seed_display();
-        let training = LoraTrainingConfig::default();
+        let training = LoraTrainingConfig {
+            output_directory: standard_lora_dir(),
+            ..LoraTrainingConfig::default()
+        };
         let model_age_input = training
             .model_age
             .map(|age| age.to_string())
@@ -93,6 +116,16 @@ impl Default for ImagesViewState {
             validation_attempted: false,
             notice: None,
             dataset_scanning: false,
+            lora_name: String::new(),
+            lora_description: String::new(),
+            forge_output_picker_open: false,
+            forge_dataset_picker_open: false,
+            forge_quality: QualityPreset::default(),
+            canvas_quality: QualityPreset::default(),
+            lora_library: Vec::new(),
+            prompt_improved: false,
+            lora_library_loaded: false,
+            hardware_capacity: None,
             dataset_scan_root: PathBuf::new(),
             dataset_scan_task: None,
         }
@@ -100,6 +133,136 @@ impl Default for ImagesViewState {
 }
 
 impl ImagesViewState {
+    pub fn ensure_forge_storage(&mut self, paths: &MeaisPaths) {
+        if self.training.output_directory.as_os_str().is_empty() {
+            self.training.output_directory = standard_lora_dir_for(paths);
+        }
+    }
+
+    pub fn is_custom_lora_output(&self, paths: &MeaisPaths) -> bool {
+        self.training.output_directory != standard_lora_dir_for(paths)
+    }
+
+    pub fn reset_lora_output_to_default(&mut self, paths: &MeaisPaths) {
+        self.training.output_directory = standard_lora_dir_for(paths);
+        self.training.output_path = PathBuf::new();
+    }
+
+    pub fn set_lora_output_dir(&mut self, dir: PathBuf) {
+        if !dir.as_os_str().is_empty() {
+            self.training.output_directory = dir;
+            self.training.output_path = PathBuf::new();
+        }
+    }
+
+    pub fn sync_forge_identity(&mut self) {
+        self.training.lora_name = if self.lora_name.trim().is_empty() {
+            "LoRA".to_owned()
+        } else {
+            self.lora_name.trim().to_owned()
+        };
+        self.training.lora_description = self.lora_description.trim().to_owned();
+    }
+
+    pub fn hardware_capacity(&mut self) -> HardwareCapacity {
+        if let Some(capacity) = self.hardware_capacity {
+            return capacity;
+        }
+        let capacity = HardwareProfile::probe()
+            .ok()
+            .map(|profile| HardwareCapacity::from_profile(&profile))
+            .filter(|capacity| capacity.total_ram_gib > 0.0)
+            .unwrap_or(HardwareCapacity {
+                total_vram_gib: 16.0,
+                free_vram_gib: 16.0,
+                total_ram_gib: 32.0,
+            });
+        self.hardware_capacity = Some(capacity);
+        capacity
+    }
+
+    pub fn apply_forge_quality(&mut self, preset: QualityPreset) {
+        self.forge_quality = preset;
+        let capacity = self.hardware_capacity();
+        let dataset_size = self.dataset.as_ref().map(|dataset| dataset.entries.len());
+        preset.apply_lora(&mut self.training, capacity, dataset_size);
+    }
+
+    pub fn apply_canvas_quality(&mut self, preset: QualityPreset) {
+        self.canvas_quality = preset;
+        let capacity = self.hardware_capacity();
+        preset.apply_canvas(&mut self.job, capacity);
+    }
+
+    pub fn improve_canvas_prompt(&mut self, russian: bool) -> bool {
+        if self.job.prompt.trim().is_empty() {
+            self.notice = Some("Write a few words describing the image first".into());
+            self.prompt_improved = false;
+            return false;
+        }
+        let enhanced = enhance_prompt(&self.job.prompt, russian);
+        if enhanced == self.job.prompt.trim() {
+            self.notice = Some("Prompt is already detailed — ready to generate".into());
+            self.prompt_improved = true;
+            return false;
+        }
+        self.job.prompt = enhanced;
+        self.prompt_improved = true;
+        self.notice = Some("Prompt improved".into());
+        true
+    }
+
+    pub fn ensure_lora_library_loaded(&mut self) {
+        if !self.lora_library_loaded {
+            self.reload_lora_library();
+        }
+    }
+
+    pub fn reload_lora_library(&mut self) {
+        self.lora_library_loaded = true;
+        let mut extra_dirs = Vec::new();
+        if !self.training.output_directory.as_os_str().is_empty() {
+            extra_dirs.push(self.training.output_directory.clone());
+        }
+        self.lora_library = match MeaisPaths::resolve() {
+            Ok(paths) => discover_lora_library(paths.models(), &extra_dirs),
+            Err(_) => discover_lora_library("", &extra_dirs),
+        };
+    }
+
+    pub fn canvas_lora_choices(&self) -> Vec<(String, String)> {
+        let mut choices: Vec<(String, String)> = Vec::new();
+        for entry in &self.lora_library {
+            if !choices.iter().any(|(id, _)| id == &entry.model_id) {
+                choices.push((entry.model_id.clone(), entry.name.clone()));
+            }
+        }
+        for lora in &self.job.loras {
+            if !choices.iter().any(|(id, _)| id == &lora.model_id) {
+                choices.push((lora.model_id.clone(), lora.model_id.clone()));
+            }
+        }
+        choices
+    }
+
+    pub fn selected_canvas_lora(&self) -> Option<String> {
+        self.job.loras.first().map(|lora| lora.model_id.clone())
+    }
+
+    pub fn select_canvas_lora(&mut self, model_id: Option<&str>) {
+        let strength = self
+            .job
+            .loras
+            .first()
+            .map(|lora| lora.strength)
+            .unwrap_or(1.0)
+            .clamp(0.0, 2.0);
+        self.job.loras.clear();
+        if let Some(model_id) = model_id.filter(|value| !value.trim().is_empty()) {
+            self.job.loras.push(LoraStackEntry::new(model_id, strength));
+        }
+    }
+
     pub fn sync_model_age_input(&mut self) {
         if self.model_age_input_value != self.training.model_age {
             self.model_age_input = self
@@ -223,6 +386,9 @@ impl ImagesViewState {
                 self.captions = Some(CaptionQueue::from_dataset(&dataset));
                 self.notice = Some(format!("Scanned {} dataset images", dataset.entries.len()));
                 self.dataset = Some(dataset);
+                if self.forge_quality == QualityPreset::Optimal {
+                    self.apply_forge_quality(QualityPreset::Optimal);
+                }
             }
             Err(error) => {
                 self.dataset = None;
@@ -278,13 +444,20 @@ impl ImagesViewState {
     }
 
     pub fn prepare_training_job(&mut self) -> Option<TrainingJob> {
+        self.sync_forge_identity();
+        if self.training.output_directory.as_os_str().is_empty() {
+            self.training.output_directory = standard_lora_dir();
+        }
         self.validation_attempted = true;
         match self.training_validation_error() {
             Some(error) => {
                 self.notice = Some(error);
                 None
             }
-            None => Some(TrainingJob::new(self.training.clone())),
+            None => {
+                let _ = LoraManifest::write_for_config(&self.training);
+                Some(TrainingJob::new(self.training.clone()))
+            }
         }
     }
 
