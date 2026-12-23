@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 import json
 import re
+import subprocess
 import types
 import uuid
 import wave
 from pathlib import Path
 
 from _meais_models import (
+    canonical_model_id,
     force_cpu,
     has_cuda,
     has_onnxruntime,
@@ -58,13 +60,41 @@ def _write_audio_samples(path, samples, sample_rate):
 
 def _duration_ms(path, default=500):
     try:
+        import soundfile as sf
+
+        info = sf.info(str(path))
+        if info.samplerate > 0 and info.frames > 0:
+            return max(1, round(info.frames * 1000 / info.samplerate))
+    except Exception:
+        pass
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        duration = float(result.stdout.strip())
+        if duration > 0:
+            return max(1, round(duration * 1000))
+    except Exception:
+        pass
+    try:
         with wave.open(str(path), "rb") as audio:
             rate = audio.getframerate()
             if rate > 0:
                 return max(1, round(audio.getnframes() * 1000 / rate))
-    except (OSError, EOFError, wave.Error):
+    except Exception:
         pass
     return default
+
+
+def _secondary_model_id(data, parameters, name, default):
+    for container in (data, parameters):
+        if isinstance(container, dict):
+            value = container.get(name)
+            if isinstance(value, str) and value:
+                return canonical_model_id(value)
+    return canonical_model_id(default)
 
 
 def _object(data, name):
@@ -305,7 +335,7 @@ def _qwen_asr(request_id, data, asr_id, diar_id):
 
 def _real_asr(request_id, data, parameters):
     asr_id = request_model_id(data, parameters, "asr_model_id", "model_id", default="mirror-qwen3-asr-0.6b")
-    diar_id = request_model_id(data, parameters, "diarization_model_id", default="pyannote-speaker-diarization-community-1")
+    diar_id = _secondary_model_id(data, parameters, "diarization_model_id", "pyannote-speaker-diarization-community-1")
     if asr_id == "mirror-qwen3-asr-0.6b":
         return _qwen_asr(request_id, data, asr_id, diar_id)
     if force_cpu() or not has_package("faster_whisper") or not resolve_model_files(asr_id):

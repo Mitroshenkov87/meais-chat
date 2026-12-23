@@ -789,6 +789,27 @@ def _training_noising(scheduler, latent, noise, timestep_index, z_image):
     return noisy, target, model_timestep
 
 
+def _clamp_fraction(value):
+    return min(1.0, max(0.0, float(value)))
+
+
+def _lora_identity_metadata(config, data):
+    name = config.get("lora_name", data.get("lora_name"))
+    notes = config.get("lora_description")
+    if notes is None:
+        notes = config.get("lora_notes")
+    if notes is None:
+        notes = data.get("lora_description", data.get("lora_notes"))
+    metadata = {}
+    if isinstance(name, str) and name.strip():
+        metadata["meais.lora.name"] = name.strip()
+    if isinstance(notes, str) and notes.strip():
+        stripped = notes.strip()
+        metadata["meais.lora.description"] = stripped
+        metadata["meais.lora.notes"] = stripped
+    return metadata
+
+
 def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
         raise GpuUnavailable(
@@ -873,7 +894,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 parking.offload(*encoders)
                 cached.add((latent, embeds), _tensor_tree_nbytes(latent) + _tensor_tree_nbytes(embeds))
                 parking.prefetch(denoiser)
-                emit_progress(request_id, 0.2 * (index + 1) / len(paths), "caching_latents", f"latent {index + 1}/{len(paths)}")
+                emit_progress(request_id, _clamp_fraction(0.2 * (index + 1) / len(paths)), "caching_latents", f"latent {index + 1}/{len(paths)}")
             parking.offload()
             parking.stage(denoiser)
             input_dtype = next((parameter.dtype for parameter in network.parameters() if not parameter.requires_grad), torch.bfloat16)
@@ -915,7 +936,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                 final_loss = float(loss.detach()) * accumulation
-                emit_progress(request_id, 0.2 + 0.8 * (step + 1) / steps, "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
+                emit_progress(request_id, _clamp_fraction(0.2 + 0.8 * (step + 1) / steps), "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
             state = {key: value.detach().cpu() for key, value in get_peft_model_state_dict(network).items()}
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             metadata = {
@@ -924,6 +945,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 "meais.lora.training_mode": mode,
                 "meais.lora.training_steps": str(steps),
             }
+            metadata.update(_lora_identity_metadata(config, data))
             if source_lora is not None:
                 metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
             save_file(state, str(checkpoint), metadata=metadata)

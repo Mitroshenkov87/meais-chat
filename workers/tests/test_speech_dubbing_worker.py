@@ -429,5 +429,99 @@ class DubbingWorkerTests(unittest.TestCase):
             dubbing_worker._opus_model_id("mirror-opus-mt-en-ru", "fr", "ru")
 
 
+class DubbingDurationAndDiarizationTests(unittest.TestCase):
+    def test_flac_duration_via_ffmpeg(self):
+        import shutil
+        import subprocess
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is not available")
+        with tempfile.TemporaryDirectory() as directory:
+            flac_path = Path(directory) / "tone.flac"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                 "-i", "sine=frequency=440:duration=2", "-c:a", "flac", str(flac_path)],
+                check=True,
+            )
+            duration = dubbing_worker._duration_ms(flac_path)
+        self.assertNotEqual(duration, 500)
+        self.assertAlmostEqual(duration, 2000, delta=50)
+
+    def test_duration_ms_uses_soundfile_info_first(self):
+        soundfile = types.SimpleNamespace(
+            info=lambda _path: types.SimpleNamespace(frames=12345, samplerate=16000)
+        )
+        with mock.patch.dict(sys.modules, {"soundfile": soundfile}):
+            self.assertEqual(
+                dubbing_worker._duration_ms("nonexistent.flac"),
+                round(12345 * 1000 / 16000),
+            )
+
+    def test_duration_ms_wav_and_missing_file_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wav_path = Path(directory) / "tone.wav"
+            with wave.open(str(wav_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\x00\x00" * 16000)
+            self.assertEqual(dubbing_worker._duration_ms(wav_path), 1000)
+            with mock.patch.dict(sys.modules, {"soundfile": None}):
+                self.assertEqual(dubbing_worker._duration_ms(wav_path), 1000)
+            self.assertEqual(dubbing_worker._duration_ms(Path(directory) / "missing.flac"), 500)
+
+    def test_secondary_model_id_resolution(self):
+        self.assertEqual(
+            dubbing_worker._secondary_model_id({}, {"_model_id": "mirror-qwen3-asr-0.6b"}, "diarization_model_id", "pyannote-speaker-diarization-community-1"),
+            "pyannote-speaker-diarization-community-1",
+        )
+        self.assertEqual(
+            dubbing_worker._secondary_model_id({"diarization_model_id": "pyannote-embedding"}, {"_model_id": "mirror-qwen3-asr-0.6b"}, "diarization_model_id", "default"),
+            "pyannote-embedding",
+        )
+        self.assertEqual(
+            dubbing_worker._secondary_model_id({}, {"diarization_model_id": "pyannote-embedding", "_model_id": "mirror-qwen3-asr-0.6b"}, "diarization_model_id", "default"),
+            "pyannote-embedding",
+        )
+
+    def test_real_asr_and_asr_diarize_pass_default_diarization_id(self):
+        import inspect
+
+        source = inspect.getsource(dubbing_worker._real_asr)
+        self.assertIn('_secondary_model_id(data, parameters, "diarization_model_id"', source)
+
+        with tempfile.TemporaryDirectory() as directory:
+            vocals = Path(directory) / "vocals.wav"
+            vocals.write_bytes(b"audio")
+            data = {"vocals_path": str(vocals), "source_language": "ru"}
+            parameters = {"_model_id": "mirror-qwen3-asr-0.6b"}
+
+            captured = {}
+
+            def fake_qwen(_request_id, _data, asr_id, diar_id):
+                captured["ids"] = (asr_id, diar_id)
+                segment = {"start": 0.0, "end": 1.0, "text": "Привет", "words": []}
+                return [segment], [], types.SimpleNamespace(language="ru"), "cpu", asr_id, False
+
+            with mock.patch.object(dubbing_worker, "_qwen_asr", side_effect=fake_qwen):
+                result = dubbing_worker.asr_diarize("request", data, parameters)
+            self.assertEqual(captured["ids"], ("mirror-qwen3-asr-0.6b", "pyannote-speaker-diarization-community-1"))
+            self.assertEqual(result["transcript"]["source_language"], "ru")
+
+            override_data = {**data, "diarization_model_id": "pyannote-embedding"}
+            with mock.patch.object(dubbing_worker, "_qwen_asr", side_effect=fake_qwen):
+                dubbing_worker.asr_diarize("request", override_data, parameters)
+            self.assertEqual(captured["ids"][1], "pyannote-embedding")
+
+            with mock.patch.object(dubbing_worker, "_qwen_asr", side_effect=fake_qwen):
+                dubbing_worker.asr_diarize("request", data, {**parameters, "diarization_model_id": "pyannote-embedding"})
+            self.assertEqual(captured["ids"][1], "pyannote-embedding")
+
+    def test_requirements_pin_torch_below_2_16(self):
+        requirements = Path(__file__).resolve().parents[1] / "requirements-diffusers.txt"
+        lines = [line.strip() for line in requirements.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("torch<2.16", lines)
+
+
 if __name__ == "__main__":
     unittest.main()

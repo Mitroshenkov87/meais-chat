@@ -1,6 +1,8 @@
 # Image worker environment. Keep this separate from requirements-qwen-tts.txt.
 huggingface-hub>=1.32.0,<3.0
 diffusers==0.43.0
+# diffusers 0.43.0 still calls torch.jit.script, which was removed in torch 2.16.
+torch<2.16
 transformers==5.27.1
 accelerate==1.16.0
 peft==0.22.0

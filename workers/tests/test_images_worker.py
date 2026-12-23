@@ -1,3 +1,4 @@
+import inspect
 import json
 import sys
 import tempfile
@@ -696,6 +697,66 @@ class ImagesWorkerMemoryControlUnitTests(unittest.TestCase):
         self.assertTrue(raised.exception.retryable)
         self.assertEqual(images_worker._PIPELINE_CACHE, {})
         self.assertGreater(fake_torch.cuda.empty_cache.call_count, 0)
+
+
+class LoraTrainingProgressAndMetadataTests(unittest.TestCase):
+    def test_clamp_fraction_bounds_and_usage(self):
+        self.assertGreater(0.2 + 0.8 * 6 / 6, 1.0)
+        for steps in range(1, 65):
+            self.assertEqual(images_worker._clamp_fraction(0.2 + 0.8 * steps / steps), 1.0)
+        self.assertEqual(images_worker._clamp_fraction(-0.5), 0.0)
+        self.assertEqual(images_worker._clamp_fraction(0.5), 0.5)
+        source = inspect.getsource(images_worker._train_diffusion)
+        self.assertIn("_clamp_fraction(0.2 + 0.8 * (step + 1) / steps)", source)
+        self.assertIn("_clamp_fraction(0.2 * (index + 1) / len(paths))", source)
+
+    def test_lora_identity_metadata(self):
+        self.assertEqual(
+            images_worker._lora_identity_metadata(
+                {"lora_name": " Anna ", "lora_description": " Soft light "}, {}
+            ),
+            {
+                "meais.lora.name": "Anna",
+                "meais.lora.description": "Soft light",
+                "meais.lora.notes": "Soft light",
+            },
+        )
+        self.assertEqual(images_worker._lora_identity_metadata({}, {}), {})
+        self.assertEqual(
+            images_worker._lora_identity_metadata(
+                {"lora_name": "   ", "lora_description": "\t\n "}, {}
+            ),
+            {},
+        )
+        self.assertEqual(
+            images_worker._lora_identity_metadata(
+                {"lora_name": "Anna", "lora_notes": " Notes "}, {}
+            ),
+            {
+                "meais.lora.name": "Anna",
+                "meais.lora.description": "Notes",
+                "meais.lora.notes": "Notes",
+            },
+        )
+        self.assertEqual(
+            images_worker._lora_identity_metadata(
+                {}, {"lora_name": " Bob ", "lora_description": " Warm tones "}
+            ),
+            {
+                "meais.lora.name": "Bob",
+                "meais.lora.description": "Warm tones",
+                "meais.lora.notes": "Warm tones",
+            },
+        )
+        self.assertEqual(
+            images_worker._lora_identity_metadata(
+                {}, {"lora_name": 123, "lora_notes": " data notes "}
+            ),
+            {
+                "meais.lora.description": "data notes",
+                "meais.lora.notes": "data notes",
+            },
+        )
 
 
 if __name__ == "__main__":
