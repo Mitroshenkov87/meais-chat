@@ -39,6 +39,7 @@ pub(super) struct AutomaticApplyKey {
 
 pub struct RightPanelViewState {
     pub collapsed: bool,
+    pub open_explicitly_set: bool,
     pub automatic: bool,
     pub manual_settings: bool,
     pub automatic_reason: String,
@@ -70,7 +71,8 @@ impl RightPanelViewState {
             Err(error) => (None, Some(error.to_string())),
         };
         Self {
-            collapsed: false,
+            collapsed: true,
+            open_explicitly_set: false,
             automatic: true,
             manual_settings: false,
             automatic_reason: String::new(),
@@ -88,6 +90,11 @@ impl RightPanelViewState {
             hf_receiver: None,
             last_automatic: None,
         }
+    }
+
+    pub fn set_collapsed(&mut self, collapsed: bool) {
+        self.collapsed = collapsed;
+        self.open_explicitly_set = true;
     }
 
     pub fn set_automatic(&mut self, automatic: bool) {

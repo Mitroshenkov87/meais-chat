@@ -24,6 +24,7 @@ use meais_viewer::handoff::ViewerHandoffEnvelope;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::TryRecvError;
 
@@ -76,7 +77,7 @@ impl StudioTab {
                 Self::Books => "BookCraft · narration and drafting",
                 Self::CanvasStudio => "ForgeCraft · image generation",
                 Self::ModelForge => "ForgeCraft · image LoRA and voice training",
-                Self::Dubbing => "Movie Dubber · resumable local pipelines",
+                Self::Dubbing => "Dubbing · resumable local pipelines",
                 Self::Viewer => "ViewCraft · inspection and restoration",
             },
         )
@@ -103,6 +104,32 @@ pub enum Overlay {
     CommandPalette,
     Shortcuts,
     SetupWizard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    #[default]
+    Optimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl QualityPreset {
+    pub const ALL: [Self; 4] = [Self::Optimal, Self::Low, Self::Medium, Self::High];
+
+    pub fn label(self, language: Language) -> &'static str {
+        crate::i18n::t(
+            language,
+            match self {
+                Self::Optimal => "Optimal for your hardware",
+                Self::Low => "Low",
+                Self::Medium => "Medium",
+                Self::High => "High",
+            },
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +304,7 @@ pub struct AppState {
     pub viewer: ViewerViewState,
     pub models: ModelsViewState,
     pub settings: SettingsViewState,
+    pub quality_preset: QualityPreset,
     pub wizard: crate::setup_wizard::SetupWizardState,
     pub jobs: JobsState,
     pub thumbnails: ThumbnailCache,
@@ -299,6 +327,30 @@ impl AppState {
                 .into_owned(),
             ..Default::default()
         };
+        let exports = paths.home().join("exports");
+        let mut dubbing = DubbingViewState::default();
+        let dubbing_work = paths.state().join("dubbing").join("work");
+        dubbing.output_path = exports
+            .join("dubbing")
+            .join("dubbed.mkv")
+            .to_string_lossy()
+            .into_owned();
+        dubbing.work_dir = dubbing_work.to_string_lossy().into_owned();
+        dubbing.checkpoint_path = dubbing_work
+            .join(meais_dubbing::DEFAULT_CHECKPOINT_FILE)
+            .to_string_lossy()
+            .into_owned();
+        let mut viewer = ViewerViewState::default();
+        let viewer_output: PathBuf = exports.join("viewer");
+        viewer.batch.output_directory = viewer_output.clone();
+        viewer.enlarge_output = viewer_output
+            .join("enlarged.webp")
+            .to_string_lossy()
+            .into_owned();
+        viewer.clarity_output = viewer_output
+            .join("restored.webp")
+            .to_string_lossy()
+            .into_owned();
         let hardware = HardwareSnapshot::probe();
         let gpu_lock = GpuLockSnapshot::read(&paths);
         let wizard = crate::setup_wizard::SetupWizardState::new(&paths, &hardware);
@@ -317,10 +369,11 @@ impl AppState {
             books,
             images: ImagesViewState::default(),
             voices: VoiceTrainingState::default(),
-            dubbing: DubbingViewState::default(),
-            viewer: ViewerViewState::default(),
+            dubbing,
+            viewer,
             models,
             settings,
+            quality_preset: QualityPreset::Optimal,
             wizard,
             jobs,
             thumbnails: ThumbnailCache::default(),
@@ -458,7 +511,15 @@ impl AppState {
     }
 
     pub fn set_right_panel_collapsed(&mut self, collapsed: bool) {
-        self.right_panel.collapsed = collapsed;
+        self.right_panel.set_collapsed(collapsed);
+    }
+
+    pub fn set_expert_mode(&mut self, enabled: bool) {
+        self.right_panel.set_manual_settings(enabled);
+    }
+
+    pub fn expert_mode(&self) -> bool {
+        self.right_panel.manual_settings
     }
 
     pub fn toggle_overlay(&mut self, overlay: Overlay) {

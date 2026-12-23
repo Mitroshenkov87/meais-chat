@@ -2,7 +2,7 @@ use egui::{Response, RichText, Sense, Ui, Vec2, WidgetInfo};
 
 use crate::i18n::{message, t, Language};
 use crate::icons::{paint_icon_tinted, OrbIcon};
-use crate::theme::{ERROR, SUCCESS, TEXT_SECONDARY, WARNING};
+use crate::theme::{ERROR, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING};
 
 pub use meais_images::forge::{ValidationRow, ValidationStatus};
 
@@ -20,14 +20,18 @@ pub fn validation_checklist(ui: &mut Ui, language: Language, rows: &[ValidationR
                 paint_icon_tinted(ui.painter(), rect, icon, color, color);
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(message(language, &row.label)).strong());
+                        ui.label(
+                            RichText::new(message(language, &row.label))
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        );
                         ui.label(RichText::new(t(language, status)).small().color(color));
                     });
                     if let Some(reason) = &row.reason {
                         ui.label(
                             RichText::new(message(language, reason))
                                 .small()
-                                .color(color),
+                                .color(TEXT_SECONDARY),
                         );
                     }
                     if let Some(hint) = &row.fix_hint {

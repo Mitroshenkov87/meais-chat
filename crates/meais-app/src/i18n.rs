@@ -75,8 +75,11 @@ fn dynamic_message(english: &str) -> Option<String> {
     if let Some(error) = english.strip_prefix("Final autosave failed: ") {
         return Some(format!("Ошибка финального автосохранения: {error}"));
     }
-    if let Some(error) = english.strip_prefix("Sidecar start failed: ") {
-        return Some(format!("Не удалось запустить локальный сервер: {error}"));
+    if let Some(error) = english.strip_prefix("Model load failed: ") {
+        return Some(format!("Не удалось загрузить модель: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Model unload failed: ") {
+        return Some(format!("Не удалось выгрузить модель: {error}"));
     }
     if let Some(error) = english.strip_prefix("Invalid seed: ") {
         return Some(format!("Некорректное начальное число: {error}"));
@@ -377,7 +380,6 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("BookCraft · narration and drafting", "BookCraft · озвучание и работа над текстом"),
     ("ForgeCraft · image generation", "ForgeCraft · генерация изображений"),
     ("ForgeCraft · image LoRA and voice training", "ForgeCraft · обучение LoRA и голосов"),
-    ("Movie Dubber · resumable local pipelines", "Movie Dubber · локальная обработка с возобновлением"),
     ("ViewCraft · inspection and restoration", "ViewCraft · просмотр и восстановление"),
     ("Expand sidebar", "Развернуть панель"),
     ("Collapse sidebar", "Свернуть панель"),
@@ -397,8 +399,6 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("GPU lock free", "GPU свободен"),
     ("Cross-tab action queued", "Действие между экранами поставлено в очередь"),
     ("ViewCraft handoff received", "Данные из ViewCraft получены"),
-    ("Local chat sidecar is ready", "Локальный сервер чата готов"),
-    ("Local chat sidecar stopped", "Локальный сервер чата остановлен"),
     ("Session restored", "Сессия восстановлена"),
     ("Session saved", "Сессия сохранена"),
     ("Saved session discarded; new changes will be autosaved", "Сохранённая сессия удалена; новые изменения будут сохраняться автоматически"),
@@ -408,7 +408,6 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Appearance, diagnostics, and GPU arbitration", "Внешний вид, диагностика и доступ к GPU"),
     ("Appearance & accessibility", "Внешний вид и доступность"),
     ("Graphite palette and interaction preferences", "Палитра Graphite и параметры взаимодействия"),
-    ("Language / Язык", "Language / Язык"),
     ("Interface language", "Язык интерфейса"),
     ("Reduce motion", "Уменьшить анимацию"),
     ("Panel, tab, dialog, and notification transitions become instant.", "Переходы панелей, вкладок, окон и уведомлений станут мгновенными."),
@@ -482,11 +481,6 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Start a private local conversation with a new chat.", "Начните приватный локальный диалог."),
     ("New chat", "Новый чат"),
     ("Untitled", "Без названия"),
-    ("Sidecar Ready", "Локальный сервер: готов"),
-    ("Sidecar Failed", "Локальный сервер: ошибка"),
-    ("Sidecar Starting", "Локальный сервер: запуск"),
-    ("Sidecar Stopped", "Локальный сервер: остановлен"),
-    ("Start local server", "Запустить локальный сервер"),
     ("Stop", "Остановить"),
     ("Branch", "Ветка"),
     ("Root", "Корневая ветка"),
@@ -1034,8 +1028,6 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Open Theme & Settings", "Открыть тему и настройки"),
     ("Turn reduced motion off", "Включить анимацию"),
     ("Turn reduced motion on", "Уменьшить анимацию"),
-    ("Start local chat server", "Запустить локальный сервер чата"),
-    ("Stop local chat server", "Остановить локальный сервер чата"),
     ("Cancel chat generation", "Отменить генерацию ответа"),
     ("Cancel image generation", "Отменить генерацию изображения"),
     ("Start image generation", "Начать генерацию изображения"),
@@ -1183,6 +1175,54 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("The project export worker disconnected", "Процесс экспорта проекта отключился"),
     ("Nothing is available to export. Add finished book, image, or dubbing outputs and try again.", "Нет доступных результатов для экспорта. Добавьте готовые книги, изображения или файлы дубляжа и повторите."),
     ("The project export was cancelled", "Экспорт проекта был отменён"),
+    ("Expert Mode", "Режим эксперта"),
+    ("Optimal for your hardware", "Оптимальное под ваше железо"),
+    ("Low", "Низкое"),
+    ("Medium", "Среднее"),
+    ("High", "Высокое"),
+    ("Quality", "Качество"),
+    ("Choose folder...", "Изменить папку…"),
+    ("Choose file...", "Выбрать файл…"),
+    ("Choose video...", "Выбрать видео…"),
+    ("Load model", "Загрузить модель"),
+    ("Model ready", "Модель готова"),
+    ("Model not loaded", "Модель не загружена"),
+    ("Loading model...", "Загрузка модели…"),
+    ("Unload model", "Выгрузить модель"),
+    ("Model load failed", "Ошибка загрузки модели"),
+    ("Video dubbing", "Дубляж видео"),
+    ("Video dubbing and voice translation", "Перевод и озвучивание видео"),
+    ("Dubbing · resumable local pipelines", "Дубляж · локальная обработка с возобновлением"),
+    ("Start dubbing", "Начать дубляж"),
+    ("Filter files", "Фильтр файлов"),
+    ("Filter by file name…", "Фильтр по имени файла…"),
+    ("Output folder", "Папка результатов"),
+    ("Save folder", "Папка сохранения"),
+    ("Input file", "Исходный файл"),
+    ("No file selected", "Файл не выбран"),
+    ("Choose a book file to start", "Выберите файл книги, чтобы начать"),
+    ("Recommended for this computer", "Рекомендовано для этого компьютера"),
+    ("Book file", "Файл книги"),
+    ("Video file", "Видеофайл"),
+    ("Enter path manually", "Ввести путь вручную"),
+    ("Convert indexed images and write them to the output directory", "Конвертирует выбранные изображения и сохраняет их в папку результатов"),
+    ("Human model status", "Статус модели"),
+    ("Cancel model loading", "Отменить загрузку модели"),
+    ("Ready to chat", "Готов к диалогу"),
+    ("The model will load automatically when you send a message.", "Модель загрузится автоматически при отправке первого сообщения."),
+    ("Voice", "Голос"),
+    ("Show advanced technical settings and paths", "Показать расширенные технические параметры и пути"),
+    ("Model unloaded", "Модель выгружена"),
+    ("Load chat model", "Загрузить модель чата"),
+    ("Unload chat model", "Выгрузить модель чата"),
+    ("Choose a video file to start", "Выберите видеофайл, чтобы начать"),
+    ("Video dubbing ready", "Готово к дубляжу"),
+    ("All files", "Все файлы"),
+    ("Start narration", "Начать озвучание"),
+    ("Audiobook", "Аудиокнига"),
+    ("Verify model files", "Проверить файлы модели"),
+    ("Job restarted", "Задача запущена повторно"),
+    ("Filter models by name…", "Фильтр моделей по названию…"),
 ];
 
 #[cfg(test)]

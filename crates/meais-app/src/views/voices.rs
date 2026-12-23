@@ -51,7 +51,21 @@ pub fn show(
                 );
                 ui.end_row();
                 ui.label(tr("Dataset directory"));
-                path_editor(ui, &mut state.config.dataset_dir);
+                if manual_settings {
+                    path_editor(ui, &mut state.config.dataset_dir);
+                } else {
+                    ui.label(
+                        RichText::new(crate::views::folder_label(&state.config.dataset_dir))
+                            .color(crate::theme::TEXT_PRIMARY),
+                    );
+                    if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
+                        if let Some(folder) =
+                            crate::views::native_pick_folder(&state.config.dataset_dir)
+                        {
+                            state.config.dataset_dir = folder;
+                        }
+                    }
+                }
                 ui.end_row();
             });
         ui.add_space(SPACE_2);
@@ -107,15 +121,19 @@ pub fn show(
                     });
                 });
         }
-        ui.checkbox(
-            &mut state.config.tempo_tags,
-            tr("Analyze and apply tempo tags"),
-        );
+        if manual_settings {
+            ui.checkbox(
+                &mut state.config.tempo_tags,
+                tr("Analyze and apply tempo tags"),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             if icon_text_button(ui, OrbIcon::Scan, tr("Scan dataset")).clicked() {
                 action = Some(Action::Scan);
             }
-            if primary_icon_text_button(ui, OrbIcon::Train, tr("Dry run")).clicked() {
+            if manual_settings
+                && primary_icon_text_button(ui, OrbIcon::Train, tr("Dry run")).clicked()
+            {
                 action = Some(Action::DryRun);
             }
             let running = jobs
@@ -127,7 +145,9 @@ pub fn show(
             {
                 action = Some(Action::StartTraining);
             }
-            if icon_text_button(ui, OrbIcon::Save, tr("Save dry-run manifest")).clicked() {
+            if manual_settings
+                && icon_text_button(ui, OrbIcon::Save, tr("Save dry-run manifest")).clicked()
+            {
                 action = Some(Action::SaveManifest);
             }
             if icon_text_button(ui, OrbIcon::Voice, tr("Register voice in Books")).clicked() {

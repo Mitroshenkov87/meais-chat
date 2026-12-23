@@ -10,16 +10,17 @@ use meais_viewer::{
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
-use crate::state::{CrossTabQueue, ViewerViewState};
+use crate::state::{CrossTabQueue, QualityPreset, ViewerViewState};
 use crate::theme::{
-    page_header, pill, section_header, show_card, ERROR, SPACE_3, SUCCESS, TEXT_SECONDARY,
+    pill, section_header, show_card, ERROR, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::{
     drop_notice, drop_zone, empty_state, job_progress_card, thumbnail_tile, DropSelection,
     DropTarget, EmptyState, ThumbnailCache,
 };
-use crate::views::{format_bytes, notice};
+use crate::views::{file_name_label, folder_picker_row, format_bytes, notice, quality_combo};
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     language: Language,
@@ -28,179 +29,216 @@ pub fn show(
     thumbnails: &mut ThumbnailCache,
     jobs: &mut JobsState,
     reduced_motion: bool,
+    quality_preset: &mut QualityPreset,
+    expert_mode: bool,
 ) {
     let tr = |text| t(language, text);
     let mut action = None;
-    ui.horizontal(|ui| {
-        page_header(
-            ui,
-            "ViewCraft",
-            Some(tr("Fast browsing, inspection, restoration, and conversion")),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.checkbox(&mut state.inspector_open, tr("Inspector"));
-        });
-    });
-    crate::views::text_edit_row(ui, &mut state.folder_path, tr("Image folder"), |ui| {
-        ui.checkbox(&mut state.scan_options.include_videos, tr("Video"));
-        ui.checkbox(&mut state.scan_options.recursive, tr("Recursive"));
-        if primary_icon_text_button(ui, OrbIcon::Folder, tr("Open folder")).clicked() {
-            action = Some(Action::Scan);
-        }
-    });
-    if let Some(selection) = drop_zone(
-        ui,
-        "viewer-folder-drop",
-        language,
-        tr("Drop an image folder"),
-        tr("Drop a folder or an image; multiple drops use the first suitable item"),
-        DropTarget::Folder,
-    ) {
-        action = Some(Action::FolderDrop(selection));
-    }
-    ui.add_space(SPACE_3);
-    ui.horizontal(|ui| {
-        if ui.text_edit_singleline(&mut state.filter_text).changed() {
-            action = Some(Action::Filter);
-        }
-        ComboBox::from_id_salt("viewer-sort")
-            .selected_text(message(
-                language,
-                &format!(
-                    "{:?}",
-                    state
-                        .index
-                        .as_ref()
-                        .map(|index| index.sort_order)
-                        .unwrap_or(SortOrder::NaturalName)
-                ),
-            ))
-            .show_ui(ui, |ui| {
-                for order in [
-                    SortOrder::Name,
-                    SortOrder::NaturalName,
-                    SortOrder::ModifiedTime,
-                    SortOrder::Size,
-                    SortOrder::Dimensions,
-                    SortOrder::Extension,
-                ] {
-                    if ui
-                        .button(message(language, &format!("{order:?}")))
-                        .clicked()
-                    {
-                        action = Some(Action::Sort(order));
-                    }
+    ScrollArea::vertical()
+        .id_salt("viewer-workspace-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(tr("Viewer"))
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut state.inspector_open, tr("Inspector"));
+                });
+            });
+            crate::views::text_edit_row(ui, &mut state.folder_path, tr("Image folder"), |ui| {
+                if primary_icon_text_button(ui, OrbIcon::Folder, tr("Open folder")).clicked() {
+                    action = Some(Action::Scan);
                 }
             });
-        if icon_text_button(ui, OrbIcon::Refresh, tr("Toggle direction")).clicked() {
-            action = Some(Action::Direction);
-        }
-        if let Some(index) = &state.index {
-            ui.label(format!(
-                "{}: {} / {}: {}",
-                tr("Visible"),
-                index.visible_len(),
-                tr("Total"),
-                index.entries().len()
-            ));
-        }
-    });
-    ui.separator();
-    let main_height = (ui.available_height() - 184.0).max(320.0);
-    let thumbnails_width = 160.0;
-    let inspector_width = if state.inspector_open { 280.0 } else { 0.0 };
-    let viewport_width =
-        (ui.available_width() - thumbnails_width - inspector_width - SPACE_3 * 3.0).max(320.0);
-    if state.index.is_none() {
-        show_card(ui, |ui| {
-            if empty_state(
+            if let Some(folder) = folder_picker_row(
                 ui,
-                EmptyState::new(
-                    OrbIcon::Folder,
-                    tr("No folder open"),
-                    tr("Open an image folder to browse files and inspect their metadata."),
-                )
-                .action(tr("Open folder")),
+                language,
+                tr("Image folder"),
+                std::path::Path::new(state.folder_path.trim()),
             ) {
-                action = Some(Action::Scan);
+                state.open_folder(folder);
             }
-        });
-    } else {
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(thumbnails_width, main_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if let Some(index) = &state.index {
-                                let thumbnail_window = index.thumbnail_window(80);
-                                for visible_index in thumbnail_window.indices {
-                                    if let Some(entry) = index.entry(visible_index) {
-                                        let selected =
-                                            index.selected_index() == Some(visible_index);
-                                        let dimensions = entry
-                                            .dimensions
-                                            .map(|value| {
-                                                format!(" · {}×{}", value.width, value.height)
-                                            })
-                                            .unwrap_or_default();
-                                        let clicked = thumbnail_tile(
-                                            ui,
-                                            language,
-                                            thumbnails,
-                                            &entry.path,
-                                            egui::vec2(136.0, 88.0),
-                                            selected,
-                                        )
-                                        .clicked();
-                                        if clicked
-                                            || ui
-                                                .selectable_label(
+            if expert_mode {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut state.scan_options.include_videos, tr("Video"));
+                    ui.checkbox(&mut state.scan_options.recursive, tr("Recursive"));
+                });
+            }
+            if let Some(selection) = drop_zone(
+                ui,
+                "viewer-folder-drop",
+                language,
+                tr("Drop an image folder"),
+                tr("Drop a folder or an image; multiple drops use the first suitable item"),
+                DropTarget::Folder,
+            ) {
+                action = Some(Action::FolderDrop(selection));
+            }
+            ui.add_space(SPACE_3);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Filter files"));
+                let filter = ui.add(
+                    TextEdit::singleline(&mut state.filter_text)
+                        .hint_text(tr("Filter by file name…"))
+                        .desired_width(220.0),
+                );
+                if filter.changed() {
+                    action = Some(Action::Filter);
+                }
+                ComboBox::from_id_salt("viewer-sort")
+                    .selected_text(message(
+                        language,
+                        &format!(
+                            "{:?}",
+                            state
+                                .index
+                                .as_ref()
+                                .map(|index| index.sort_order)
+                                .unwrap_or(SortOrder::NaturalName)
+                        ),
+                    ))
+                    .show_ui(ui, |ui| {
+                        for order in [
+                            SortOrder::Name,
+                            SortOrder::NaturalName,
+                            SortOrder::ModifiedTime,
+                            SortOrder::Size,
+                            SortOrder::Dimensions,
+                            SortOrder::Extension,
+                        ] {
+                            if ui
+                                .button(message(language, &format!("{order:?}")))
+                                .clicked()
+                            {
+                                action = Some(Action::Sort(order));
+                            }
+                        }
+                    });
+                if icon_text_button(ui, OrbIcon::Refresh, tr("Toggle direction")).clicked() {
+                    action = Some(Action::Direction);
+                }
+                if let Some(index) = &state.index {
+                    ui.label(format!(
+                        "{}: {} / {}: {}",
+                        tr("Visible"),
+                        index.visible_len(),
+                        tr("Total"),
+                        index.entries().len()
+                    ));
+                }
+            });
+            ui.separator();
+            let main_height = 340.0_f32;
+            let thumbnails_width = 160.0;
+            let inspector_width = if state.inspector_open { 280.0 } else { 0.0 };
+            let viewport_width =
+                (ui.available_width() - thumbnails_width - inspector_width - SPACE_3 * 3.0)
+                    .max(320.0);
+            if state.index.is_none() {
+                show_card(ui, |ui| {
+                    if empty_state(
+                        ui,
+                        EmptyState::new(
+                            OrbIcon::Folder,
+                            tr("No folder open"),
+                            tr("Open an image folder to browse files and inspect their metadata."),
+                        )
+                        .action(tr("Open folder")),
+                    ) {
+                        action = Some(Action::Scan);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(thumbnails_width, main_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if let Some(index) = &state.index {
+                                        let thumbnail_window = index.thumbnail_window(80);
+                                        for visible_index in thumbnail_window.indices {
+                                            if let Some(entry) = index.entry(visible_index) {
+                                                let selected =
+                                                    index.selected_index() == Some(visible_index);
+                                                let dimensions = entry
+                                                    .dimensions
+                                                    .map(|value| {
+                                                        format!(
+                                                            " · {}×{}",
+                                                            value.width, value.height
+                                                        )
+                                                    })
+                                                    .unwrap_or_default();
+                                                let clicked = thumbnail_tile(
+                                                    ui,
+                                                    language,
+                                                    thumbnails,
+                                                    &entry.path,
+                                                    egui::vec2(136.0, 88.0),
                                                     selected,
-                                                    format!(
-                                                        "{}{}\n{}",
-                                                        entry.file_name,
-                                                        dimensions,
-                                                        format_bytes(entry.size_bytes)
-                                                    ),
                                                 )
-                                                .clicked()
-                                        {
-                                            action = Some(Action::Select(visible_index));
+                                                .clicked();
+                                                if clicked
+                                                    || ui
+                                                        .selectable_label(
+                                                            selected,
+                                                            format!(
+                                                                "{}{}\n{}",
+                                                                entry.file_name,
+                                                                dimensions,
+                                                                format_bytes(entry.size_bytes)
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    action = Some(Action::Select(visible_index));
+                                                }
+                                            }
                                         }
                                     }
-                                }
-                            }
-                        });
-                },
-            );
-            ui.separator();
-            ui.allocate_ui_with_layout(
-                egui::vec2(viewport_width, main_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| viewport(ui, language, state, &mut action),
-            );
-            if state.inspector_open {
-                ui.separator();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(inspector_width, main_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| inspector(ui, language, state, &mut action),
-                );
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(viewport_width, main_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| viewport(ui, language, state, &mut action),
+                    );
+                    if state.inspector_open {
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inspector_width, main_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| inspector(ui, language, state, &mut action, expert_mode),
+                        );
+                    }
+                });
             }
+            ui.add_space(SPACE_3);
+            batch_panel(
+                ui,
+                language,
+                state,
+                &mut action,
+                quality_preset,
+                expert_mode,
+            );
+            if let Some(progress) = &jobs.viewer.progress {
+                ui.add_space(SPACE_3);
+                if job_progress_card(ui, language, progress, reduced_motion) {
+                    jobs.cancel_viewer();
+                }
+            }
+            notice(ui, language, &state.notice);
         });
-    }
-    ui.add_space(SPACE_3);
-    batch_panel(ui, language, state, &mut action);
-    if let Some(progress) = &jobs.viewer.progress {
-        ui.add_space(SPACE_3);
-        if job_progress_card(ui, language, progress, reduced_motion) {
-            jobs.cancel_viewer();
-        }
-    }
-    notice(ui, language, &state.notice);
 
     if let Some(action) = action {
         match action {
@@ -266,7 +304,10 @@ pub fn show(
             }
             Action::Enlarge => state.start_enlarge(jobs),
             Action::Clarity => state.start_clarity(jobs),
-            Action::Batch => state.start_batch(jobs),
+            Action::Batch => {
+                apply_viewer_quality(*quality_preset, state);
+                state.start_batch(jobs);
+            }
             Action::Handoff(target) => {
                 if let Some(path) = state.selected_path() {
                     let mut handoff = ViewerHandoff::new(path);
@@ -418,7 +459,7 @@ fn viewport(
             egui::Align2::CENTER_CENTER,
             state
                 .selected_path()
-                .map(|path| path.display().to_string())
+                .and_then(|path| file_name_label(&path.to_string_lossy()))
                 .unwrap_or_else(|| tr("Select an item to inspect").into()),
             egui::FontId::proportional(15.0),
             TEXT_SECONDARY,
@@ -463,6 +504,7 @@ fn inspector(
     language: Language,
     state: &mut ViewerViewState,
     action: &mut Option<Action>,
+    expert_mode: bool,
 ) {
     let tr = |text| t(language, text);
     ui.vertical(|ui| {
@@ -555,39 +597,35 @@ fn inspector(
                 }
                 ui.separator();
                 section_header(ui, tr("Enlarge"), None);
-                crate::views::text_edit_row(
-                    ui,
-                    &mut state.worker_model_id,
-                    tr("MDL upscaler ID"),
-                    |ui| {
-                        ComboBox::from_id_salt("enlarge-scale")
-                            .selected_text(format!("{}×", state.enlarge_scale.factor()))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut state.enlarge_scale,
-                                    EnlargeScale::X4,
-                                    "4×",
-                                );
-                                ui.selectable_value(
-                                    &mut state.enlarge_scale,
-                                    EnlargeScale::X8,
-                                    "8×",
-                                );
-                            });
-                    },
-                );
-                ui.add(
-                    TextEdit::singleline(&mut state.enlarge_output)
-                        .hint_text(tr("Enlarge output"))
-                        .desired_width(f32::INFINITY),
-                );
-                ui.horizontal(|ui| {
+                if expert_mode {
+                    ui.add(
+                        TextEdit::singleline(&mut state.worker_model_id)
+                            .hint_text(tr("MDL upscaler ID"))
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ComboBox::from_id_salt("enlarge-scale")
+                        .selected_text(format!("{}×", state.enlarge_scale.factor()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.enlarge_scale, EnlargeScale::X4, "4×");
+                            ui.selectable_value(&mut state.enlarge_scale, EnlargeScale::X8, "8×");
+                        });
+                    ui.checkbox(&mut state.face_enhance, tr("Face enhance"));
+                });
+                if expert_mode {
+                    ui.add(
+                        TextEdit::singleline(&mut state.enlarge_output)
+                            .hint_text(tr("Enlarge output"))
+                            .desired_width(f32::INFINITY),
+                    );
                     ui.add(
                         DragValue::new(&mut state.enlarge_tiles)
                             .prefix("Tile ")
                             .range(64..=4096),
                     );
-                    ui.checkbox(&mut state.face_enhance, tr("Face enhance"));
+                }
+                ui.horizontal_wrapped(|ui| {
                     ComboBox::from_id_salt("enlarge-format")
                         .selected_text(format!("{:?}", state.enlarge_format))
                         .show_ui(ui, |ui| {
@@ -614,30 +652,32 @@ fn inspector(
                     tr("Clarity"),
                     Some(tr("SDR, non-generative restoration")),
                 );
-                ui.add(
-                    TextEdit::singleline(&mut state.clarity_output)
-                        .hint_text(tr("Clarity output"))
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add(
-                    DragValue::new(&mut state.clarity.denoise_strength)
-                        .prefix("Denoise ")
-                        .range(0.0..=1.0)
-                        .fixed_decimals(2),
-                );
-                ui.add(
-                    DragValue::new(&mut state.clarity.deblock_strength)
-                        .prefix("Deblock ")
-                        .range(0.0..=1.0)
-                        .fixed_decimals(2),
-                );
-                ui.add(
-                    DragValue::new(&mut state.clarity.sharpen_strength)
-                        .prefix("Sharpen ")
-                        .range(0.0..=ClarityLimits::STRICT.max_sharpen_strength)
-                        .fixed_decimals(2),
-                );
-                if matches!(state.clarity.media_kind, ClarityMediaKind::Video) {
+                if expert_mode {
+                    ui.add(
+                        TextEdit::singleline(&mut state.clarity_output)
+                            .hint_text(tr("Clarity output"))
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add(
+                        DragValue::new(&mut state.clarity.denoise_strength)
+                            .prefix("Denoise ")
+                            .range(0.0..=1.0)
+                            .fixed_decimals(2),
+                    );
+                    ui.add(
+                        DragValue::new(&mut state.clarity.deblock_strength)
+                            .prefix("Deblock ")
+                            .range(0.0..=1.0)
+                            .fixed_decimals(2),
+                    );
+                    ui.add(
+                        DragValue::new(&mut state.clarity.sharpen_strength)
+                            .prefix("Sharpen ")
+                            .range(0.0..=ClarityLimits::STRICT.max_sharpen_strength)
+                            .fixed_decimals(2),
+                    );
+                }
+                if expert_mode && matches!(state.clarity.media_kind, ClarityMediaKind::Video) {
                     ComboBox::from_id_salt("clarity-video-codec")
                         .selected_text(format!("{:?}", state.clarity.video_codec))
                         .show_ui(ui, |ui| {
@@ -669,11 +709,24 @@ fn inspector(
     });
 }
 
+fn apply_viewer_quality(preset: QualityPreset, state: &mut ViewerViewState) {
+    let (jpeg_quality, avif_quality) = match preset {
+        QualityPreset::Low => (75, 60),
+        QualityPreset::Medium => (85, 75),
+        QualityPreset::Optimal => (90, 80),
+        QualityPreset::High => (96, 95),
+    };
+    state.batch.encoder.jpeg_quality = jpeg_quality;
+    state.batch.encoder.avif_quality = avif_quality;
+}
+
 fn batch_panel(
     ui: &mut egui::Ui,
     language: Language,
     state: &mut ViewerViewState,
     action: &mut Option<Action>,
+    quality_preset: &mut QualityPreset,
+    expert_mode: bool,
 ) {
     let tr = |text| t(language, text);
     show_card(ui, |ui| {
@@ -684,46 +737,63 @@ fn batch_panel(
                 "Convert indexed images and write them to the output directory",
             )),
         );
-        ui.label(tr("Output"));
-        crate::views::path_edit_row(
+        if let Some(folder) = folder_picker_row(
             ui,
-            &mut state.batch.output_directory,
-            tr("Output directory"),
-            |ui| {
-                ComboBox::from_id_salt("batch-format")
-                    .selected_text(state.batch.encoder.format.canonical_extension())
-                    .show_ui(ui, |ui| {
-                        for format in [
-                            MediaFormat::Webp,
-                            MediaFormat::Png,
-                            MediaFormat::Jpeg,
-                            MediaFormat::Avif,
-                            MediaFormat::Gif,
-                            MediaFormat::Bmp,
-                            MediaFormat::Tiff,
-                        ] {
-                            ui.selectable_value(
-                                &mut state.batch.encoder.format,
-                                format,
-                                format.canonical_extension(),
-                            );
-                        }
-                    });
-            },
-        );
+            language,
+            tr("Output folder"),
+            &state.batch.output_directory,
+        ) {
+            state.batch.output_directory = folder;
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut state.batch.naming_template).hint_text("{name}-{index}"),
-            );
-            ui.checkbox(
-                &mut state.batch.preserve_provenance,
-                tr("Preserve provenance"),
-            );
+            ui.label(tr("Format"));
+            ComboBox::from_id_salt("batch-format")
+                .selected_text(state.batch.encoder.format.canonical_extension())
+                .show_ui(ui, |ui| {
+                    for format in [
+                        MediaFormat::Webp,
+                        MediaFormat::Png,
+                        MediaFormat::Jpeg,
+                        MediaFormat::Avif,
+                        MediaFormat::Gif,
+                        MediaFormat::Bmp,
+                        MediaFormat::Tiff,
+                    ] {
+                        ui.selectable_value(
+                            &mut state.batch.encoder.format,
+                            format,
+                            format.canonical_extension(),
+                        );
+                    }
+                });
             if icon_text_button(ui, OrbIcon::Play, tr("Convert images")).clicked() {
                 *action = Some(Action::Batch);
             }
         });
+        quality_combo(ui, "viewer-batch-quality", language, quality_preset);
+        if expert_mode {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Output"));
+                crate::views::path_edit_row(
+                    ui,
+                    &mut state.batch.output_directory,
+                    tr("Output directory"),
+                    |_ui| {},
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.batch.naming_template)
+                        .hint_text("{name}-{index}"),
+                );
+                ui.checkbox(
+                    &mut state.batch.preserve_provenance,
+                    tr("Preserve provenance"),
+                );
+            });
+        }
         if let Some(plan) = &state.batch_plan {
+            ui.add_space(SPACE_2);
             pill(
                 ui,
                 format!(

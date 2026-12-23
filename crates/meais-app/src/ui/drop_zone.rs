@@ -11,6 +11,7 @@ pub enum DropTarget {
     Folder,
     MediaFile,
     ProjectFile,
+    Document,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +132,20 @@ pub fn select_dropped_path(paths: &[PathBuf], target: DropTarget) -> Option<Path
                         .extension()
                         .and_then(|extension| extension.to_str())
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+            })
+            .cloned(),
+        DropTarget::Document => paths
+            .iter()
+            .find(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| {
+                            ["txt", "fb2", "epub", "docx"]
+                                .iter()
+                                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+                        })
             })
             .cloned(),
     }
@@ -283,6 +298,19 @@ mod tests {
         assert_eq!(
             select_dropped_path(&[media, project.clone()], DropTarget::ProjectFile),
             Some(project)
+        );
+    }
+
+    #[test]
+    fn document_drop_accepts_book_files() {
+        let directory = TestDirectory::new("document");
+        let media = directory.0.join("input.mkv");
+        let book = directory.0.join("novel.EPUB");
+        std::fs::write(&media, []).expect("media");
+        std::fs::write(&book, []).expect("book");
+        assert_eq!(
+            select_dropped_path(&[media, book.clone()], DropTarget::Document),
+            Some(book)
         );
     }
 }

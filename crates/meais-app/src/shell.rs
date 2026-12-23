@@ -18,10 +18,10 @@ use crate::state::{
     AppState, BackgroundTask, ChatControl, ChatSendRequest, Overlay, StudioTab, TaskPoll,
 };
 use crate::theme::{
-    apply_theme, nested_panel_frame, paint_focus_ring, pill, show_card, TypeRole, CANVAS, ELEVATED,
-    PANEL, RIGHT_PANEL_COLLAPSED_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH,
-    RIGHT_PANEL_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_ROW_HEIGHT, SIDEBAR_WIDTH, SPACE_1,
-    SPACE_2, SPACE_3, SPACE_4, SPACE_6, TEXT_PRIMARY, TEXT_SECONDARY,
+    apply_theme, nested_panel_frame, paint_focus_ring, pill, show_card, CANVAS, ELEVATED, PANEL,
+    RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_WIDTH, SIDEBAR_COLLAPSED_WIDTH,
+    SIDEBAR_ROW_HEIGHT, SIDEBAR_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_6, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::ui::motion::{Fade, Motion, OverlayFade, TAB_CHANGE};
 use crate::views;
@@ -60,29 +60,6 @@ struct ActiveChat {
 enum ChatEvent {
     Delta(String),
     Finished(Result<String, String>),
-}
-
-fn ellipsize_to_width(ui: &egui::Ui, text: &str, max_width: f32, font_id: egui::FontId) -> String {
-    let width = |value: &str| {
-        ui.painter()
-            .layout_no_wrap(value.to_owned(), font_id.clone(), TEXT_PRIMARY)
-            .size()
-            .x
-    };
-    if width(text) <= max_width {
-        return text.to_owned();
-    }
-    if width("…") > max_width {
-        return String::new();
-    }
-    for length in (0..text.chars().count()).rev() {
-        let prefix = text.chars().take(length).collect::<String>();
-        let candidate = format!("{}…", prefix.trim_end());
-        if width(&candidate) <= max_width {
-            return candidate;
-        }
-    }
-    "…".to_owned()
 }
 
 impl MeaisApp {
@@ -279,7 +256,7 @@ impl MeaisApp {
                 if navigation_item(
                     ui,
                     OrbIcon::Settings,
-                    t(language, "Theme"),
+                    t(language, "Settings"),
                     t(language, "Theme & Settings"),
                     Some(ShortcutId::Settings),
                     self.state.overlay == Some(Overlay::Settings),
@@ -331,60 +308,23 @@ impl MeaisApp {
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
+        if self.state.right_panel.collapsed {
+            return;
+        }
         let ctx = ui.ctx().clone();
-        let collapsed = self.state.right_panel.collapsed;
-        let motion = Motion::new(self.state.reduce_motion());
-        let openness = motion.openness(
-            &ctx,
-            egui::Id::unique(egui::IdSalt::new("right-panel-collapse")),
-            !collapsed,
-        );
-        let width = motion.width(RIGHT_PANEL_COLLAPSED_WIDTH, RIGHT_PANEL_WIDTH, openness);
         let max_width = RIGHT_PANEL_MAX_WIDTH
             .min((ctx.content_rect().width() - 360.0).max(RIGHT_PANEL_MIN_WIDTH));
-        let fully_open = !collapsed && openness >= 1.0;
-        let panel = egui::Panel::right("graphite-setup-guide")
-            .resizable(fully_open)
+        egui::Panel::right("graphite-setup-guide")
+            .resizable(true)
+            .default_size(RIGHT_PANEL_WIDTH)
+            .min_size(RIGHT_PANEL_MIN_WIDTH)
+            .max_size(max_width)
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(if openness < 0.5 { SPACE_2 } else { SPACE_3 }),
-            );
-        let panel = if fully_open {
-            panel
-                .default_size(RIGHT_PANEL_WIDTH)
-                .min_size(RIGHT_PANEL_MIN_WIDTH)
-                .max_size(max_width)
-        } else {
-            panel.exact_size(width)
-        };
-        panel.show(ui, |ui| {
-            if openness < 0.5 {
-                ui.vertical_centered(|ui| {
-                    if icon_button_with_shortcut(
-                        ui,
-                        OrbIcon::Expand,
-                        t(self.state.settings.language, "Open setup guide"),
-                        false,
-                        ShortcutId::ToggleSetupGuide,
-                    )
-                    .clicked()
-                    {
-                        self.state.set_right_panel_collapsed(false);
-                    }
-                    ui.add_space(SPACE_2);
-                    if icon_button(
-                        ui,
-                        OrbIcon::Models,
-                        t(self.state.settings.language, "Open model sources"),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.state.set_right_panel_collapsed(false);
-                    }
-                });
-            } else {
+                    .inner_margin(egui::Margin::same(SPACE_3 as i8)),
+            )
+            .show(ui, |ui| {
                 views::right_panel::show(
                     ui,
                     self.state.settings.language,
@@ -399,8 +339,7 @@ impl MeaisApp {
                     self.state.settings.reduce_motion,
                     &self.runtime,
                 );
-            }
-        });
+            });
         if self.state.right_panel.hf_needs_repaint() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -409,46 +348,42 @@ impl MeaisApp {
     fn context_bar(&mut self, ui: &mut egui::Ui) {
         let language = self.state.settings.language;
         egui::Panel::top("graphite-context")
-            .exact_size(56.0)
+            .exact_size(62.0)
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
                     .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_2 as i8)),
             )
             .show(ui, |ui| {
-                ui.set_clip_rect(ui.max_rect());
-                ui.horizontal_top(|ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(44.0);
                     let row_width = ui.available_width();
-                    let title_width = (row_width - 280.0)
-                        .clamp(120.0, 320.0)
-                        .min((row_width - 80.0).max(0.0));
-                    let (title_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(title_width, 40.0), egui::Sense::hover());
-                    let title = self.state.active_tab.title(language);
-                    let title_font = egui::FontId::proportional(TypeRole::PageTitle.size());
-                    let title = ellipsize_to_width(ui, title, title_width, title_font.clone());
-                    ui.painter().text(
-                        title_rect.left_top(),
-                        egui::Align2::LEFT_TOP,
-                        title,
-                        title_font,
-                        TEXT_PRIMARY,
+                    let title_width = (row_width * 0.3).clamp(120.0, 300.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(title_width, 44.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.state.active_tab.title(language))
+                                        .size(18.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.state.active_tab.subtitle(language))
+                                        .size(11.0)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                        },
                     );
-                    let subtitle = self.state.active_tab.subtitle(language);
-                    let subtitle = ellipsize_to_width(
-                        ui,
-                        subtitle,
-                        title_width,
-                        egui::FontId::proportional(12.0),
-                    );
-                    ui.painter().text(
-                        title_rect.left_top() + Vec2::new(0.0, 24.0),
-                        egui::Align2::LEFT_TOP,
-                        subtitle,
-                        egui::FontId::proportional(12.0),
-                        TEXT_SECONDARY,
-                    );
-                    if row_width >= 560.0 {
+                    if row_width >= 480.0 {
                         ui.separator();
                     }
                     let command = if row_width >= 1000.0 {
@@ -470,7 +405,17 @@ impl MeaisApp {
                         self.state.open_command_palette();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::icons::icon_text_button(ui, OrbIcon::Info, t(language, "About"))
+                        if row_width >= 980.0 {
+                            if crate::icons::icon_text_button(
+                                ui,
+                                OrbIcon::Info,
+                                t(language, "About"),
+                            )
+                            .clicked()
+                            {
+                                self.state.toggle_overlay(Overlay::About);
+                            }
+                        } else if icon_button(ui, OrbIcon::Info, t(language, "About"), false)
                             .clicked()
                         {
                             self.state.toggle_overlay(Overlay::About);
@@ -491,7 +436,37 @@ impl MeaisApp {
                         {
                             self.state.set_right_panel_collapsed(open);
                         }
-                        if row_width >= 760.0 {
+                        let expert = self.state.right_panel.manual_settings;
+                        let expert_button = egui::Button::new(
+                            RichText::new(t(language, "Expert Mode"))
+                                .color(if expert { CANVAS } else { TEXT_PRIMARY })
+                                .strong(),
+                        )
+                        .fill(if expert {
+                            crate::theme::HONEY
+                        } else {
+                            ELEVATED
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if expert {
+                                crate::theme::HONEY_HOVER
+                            } else {
+                                crate::theme::BORDER
+                            },
+                        ))
+                        .min_size(Vec2::new(40.0, 32.0));
+                        if ui
+                            .add(expert_button)
+                            .on_hover_text(t(
+                                language,
+                                "Show advanced technical settings and paths",
+                            ))
+                            .clicked()
+                        {
+                            self.state.set_expert_mode(!expert);
+                        }
+                        if expert {
                             pill(
                                 ui,
                                 message(
@@ -500,26 +475,21 @@ impl MeaisApp {
                                 ),
                             );
                         }
-                        let status = format!(
+                        let status_key = match self.state.chat.sidecar_status {
+                            SidecarStatus::Ready => "Model ready",
+                            SidecarStatus::Starting => "Loading model...",
+                            SidecarStatus::Stopped | SidecarStatus::Failed => "Model not loaded",
+                        };
+                        let status_label = t(language, status_key);
+                        pill(ui, status_label).on_hover_text(format!(
                             "{} · {}",
                             DEFAULT_MODEL_ID,
-                            message(
-                                language,
-                                &format!("Sidecar {:?}", self.state.chat.sidecar_status)
-                            )
-                        );
-                        let available_width = ui.available_width();
-                        if available_width >= SPACE_4 {
-                            let text_width = (available_width - 2.0 * SPACE_2 - 2.0).max(0.0);
-                            let font_id = egui::FontId::proportional(11.0);
-                            let text = ellipsize_to_width(ui, &status, text_width, font_id.clone());
-                            let text = if text == status {
-                                text
-                            } else {
-                                ellipsize_to_width(ui, DEFAULT_MODEL_ID, text_width, font_id)
-                            };
-                            pill(ui, text).on_hover_text(status);
-                        }
+                            self.state
+                                .chat
+                                .sidecar_error
+                                .as_deref()
+                                .unwrap_or(status_label)
+                        ));
                     });
                 });
             });
@@ -548,6 +518,7 @@ impl MeaisApp {
                             &mut self.state.chat,
                             &self.state.chat_store,
                             reduced,
+                            self.state.right_panel.manual_settings,
                         );
                         for command in commands {
                             self.state.dispatch(command);
@@ -559,6 +530,8 @@ impl MeaisApp {
                         &mut self.state.books,
                         &mut self.state.jobs,
                         reduced,
+                        &mut self.state.quality_preset,
+                        self.state.right_panel.manual_settings,
                     ),
                     StudioTab::CanvasStudio => {
                         if let Some(command) = views::images::show_canvas(
@@ -600,6 +573,8 @@ impl MeaisApp {
                         &mut self.state.dubbing,
                         &mut self.state.jobs,
                         reduced,
+                        &mut self.state.quality_preset,
+                        self.state.right_panel.manual_settings,
                     ),
                     StudioTab::Viewer => views::viewer::show(
                         ui,
@@ -609,6 +584,8 @@ impl MeaisApp {
                         &mut self.state.thumbnails,
                         &mut self.state.jobs,
                         reduced,
+                        &mut self.state.quality_preset,
+                        self.state.right_panel.manual_settings,
                     ),
                 }
             });
@@ -643,9 +620,9 @@ impl MeaisApp {
         let language = self.state.settings.language;
         let mut open = true;
         let title = match overlay {
-            Overlay::Models => t(language, "Model Manager · MDL"),
+            Overlay::Models => t(language, "Model Manager"),
             Overlay::JobLog => t(language, "Job log"),
-            Overlay::Settings => t(language, "Theme & Settings"),
+            Overlay::Settings => t(language, "Settings"),
             Overlay::About => t(language, "About"),
             Overlay::CommandPalette | Overlay::Shortcuts | Overlay::SetupWizard => unreachable!(),
         };
@@ -685,6 +662,7 @@ impl MeaisApp {
                         &self.state.paths,
                         &self.state.hardware,
                         self.state.settings.reduce_motion,
+                        self.state.right_panel.manual_settings,
                     ),
                     Overlay::JobLog => views::job_log::show(ui, &mut self.state),
                     Overlay::Settings => {
@@ -817,15 +795,14 @@ impl MeaisApp {
             }) => match task.poll() {
                 TaskPoll::Ready(result) => finished_start = Some((result, *stop_after_start)),
                 TaskPoll::Disconnected => {
-                    finished_start =
-                        Some((Err("The sidecar start task disconnected".into()), false))
+                    finished_start = Some((Err("Model loading task disconnected".into()), false))
                 }
                 TaskPoll::Pending => {}
             },
             Some(SidecarOperation::Stopping { task }) => match task.poll() {
                 TaskPoll::Ready(result) => finished_stop = Some(result),
                 TaskPoll::Disconnected => {
-                    finished_stop = Some(Err("The sidecar stop task disconnected".into()))
+                    finished_stop = Some(Err("Model unload task disconnected".into()))
                 }
                 TaskPoll::Pending => {}
             },
@@ -842,13 +819,18 @@ impl MeaisApp {
                 Ok(sidecar) => {
                     self.state.chat.sidecar_status = SidecarStatus::Ready;
                     self.sidecar = Some(sidecar);
-                    self.state.toast("Local chat sidecar is ready");
+                    self.state.success_toast("Model ready");
                 }
                 Err(error) => {
                     self.state.chat.sidecar_status = SidecarStatus::Failed;
                     self.state.chat.sidecar_error = Some(error.clone());
+                    if self.state.chat.pending_send.take().is_some() {
+                        self.state.chat.generating = false;
+                        self.state.chat.cancellation = None;
+                    }
+                    self.state.chat.notice = Some(format!("Model load failed: {error}"));
                     self.state
-                        .error_toast(format!("Sidecar start failed: {error}"));
+                        .error_toast(format!("Model load failed: {error}"));
                 }
             }
         } else if let Some(result) = finished_stop {
@@ -856,42 +838,44 @@ impl MeaisApp {
             self.sidecar = None;
             self.state.chat.sidecar_status = SidecarStatus::Stopped;
             match result {
-                Ok(()) => self.state.toast("Local chat sidecar stopped"),
+                Ok(()) => self.state.toast("Model unloaded"),
                 Err(error) => {
                     self.state.chat.sidecar_error = Some(error.clone());
                     self.state
-                        .error_toast(format!("Sidecar stop failed: {error}"));
+                        .error_toast(format!("Model unload failed: {error}"));
                 }
             }
+        }
+    }
+
+    fn start_model_loading(&mut self) {
+        if self.sidecar_op.is_none() && self.state.chat.sidecar_status != SidecarStatus::Ready {
+            self.state.chat.sidecar_status = SidecarStatus::Starting;
+            self.state.chat.sidecar_error = None;
+            let paths = self.state.paths.clone();
+            let config = self.state.chat.sidecar_config.clone();
+            let mut sidecar = self
+                .sidecar
+                .take()
+                .unwrap_or_else(|| LlamaSidecar::new(paths, config));
+            let task = BackgroundTask::from_runtime(&self.runtime, async move {
+                sidecar
+                    .start(DEFAULT_MODEL_ID)
+                    .await
+                    .map(|()| sidecar)
+                    .map_err(|error| error.to_string())
+            });
+            self.sidecar_op = Some(SidecarOperation::Starting {
+                task: Box::new(task),
+                stop_after_start: false,
+            });
         }
     }
 
     fn process_chat(&mut self) {
         if let Some(control) = self.state.chat.pending_control.take() {
             match control {
-                ChatControl::StartSidecar => {
-                    if self.sidecar_op.is_none() {
-                        self.state.chat.sidecar_status = SidecarStatus::Starting;
-                        self.state.chat.sidecar_error = None;
-                        let paths = self.state.paths.clone();
-                        let config = self.state.chat.sidecar_config.clone();
-                        let mut sidecar = self
-                            .sidecar
-                            .take()
-                            .unwrap_or_else(|| LlamaSidecar::new(paths, config));
-                        let task = BackgroundTask::from_runtime(&self.runtime, async move {
-                            sidecar
-                                .start(DEFAULT_MODEL_ID)
-                                .await
-                                .map(|()| sidecar)
-                                .map_err(|error| error.to_string())
-                        });
-                        self.sidecar_op = Some(SidecarOperation::Starting {
-                            task: Box::new(task),
-                            stop_after_start: false,
-                        });
-                    }
-                }
+                ChatControl::StartSidecar => self.start_model_loading(),
                 ChatControl::StopSidecar => match &mut self.sidecar_op {
                     Some(SidecarOperation::Starting {
                         stop_after_start, ..
@@ -904,7 +888,7 @@ impl MeaisApp {
                             self.begin_sidecar_stop(sidecar);
                         } else {
                             self.state.chat.sidecar_status = SidecarStatus::Stopped;
-                            self.state.toast("Local chat sidecar stopped");
+                            self.state.toast("Model unloaded");
                         }
                     }
                 },
@@ -912,57 +896,82 @@ impl MeaisApp {
         }
         self.poll_sidecar_operation();
 
-        if let Some(request) = self.state.chat.pending_send.take() {
-            if self.active_chat.is_none() {
-                let client = LocalChatClient::new(
-                    format!(
-                        "http://{}:{}",
-                        self.state.chat.sidecar_config.host, self.state.chat.sidecar_config.port
-                    ),
-                    request.model_id.clone(),
-                );
-                let paths = self.state.paths.clone();
-                let sidecar_config = self.state.chat.sidecar_config.clone();
-                let task_request = request.clone();
-                let (sender, receiver) = mpsc::channel();
-                self.runtime.spawn(async move {
-                    let result = async {
-                        let gpu_guard = tokio::select! {
-                            _ = task_request.cancellation.cancelled() => {
-                                return Err("chat request was cancelled".to_owned());
+        let pending_cancelled = self
+            .state
+            .chat
+            .pending_send
+            .as_ref()
+            .is_some_and(|request| request.cancellation.is_cancelled());
+        let needs_model = self.state.chat.pending_send.is_some()
+            && (self.state.chat.sidecar_status != SidecarStatus::Ready
+                || self.sidecar.is_none()
+                || self.sidecar_op.is_some());
+        if pending_cancelled {
+            self.state.chat.pending_send = None;
+            self.state.chat.generating = false;
+            self.state.chat.cancellation = None;
+            self.state.chat.streaming_text.clear();
+        } else if needs_model {
+            self.start_model_loading();
+        }
+        if self.state.chat.sidecar_status == SidecarStatus::Ready
+            && self.sidecar.is_some()
+            && self.sidecar_op.is_none()
+        {
+            let pending_request = self.state.chat.pending_send.take();
+            if let Some(request) = pending_request {
+                if self.active_chat.is_none() {
+                    let client = LocalChatClient::new(
+                        format!(
+                            "http://{}:{}",
+                            self.state.chat.sidecar_config.host,
+                            self.state.chat.sidecar_config.port
+                        ),
+                        request.model_id.clone(),
+                    );
+                    let paths = self.state.paths.clone();
+                    let sidecar_config = self.state.chat.sidecar_config.clone();
+                    let task_request = request.clone();
+                    let (sender, receiver) = mpsc::channel();
+                    self.runtime.spawn(async move {
+                        let result = async {
+                            let gpu_guard = tokio::select! {
+                                _ = task_request.cancellation.cancelled() => {
+                                    return Err("chat request was cancelled".to_owned());
+                                }
+                                result = LlamaSidecar::acquire_inference_lock(
+                                    &paths,
+                                    &sidecar_config,
+                                    &task_request.model_id,
+                                    Duration::from_secs(30),
+                                ) => result.map_err(|error| error.to_string())?,
+                            };
+                            let mut stream = client
+                                .stream_chat_with_cancellation(
+                                    task_request.messages.clone(),
+                                    task_request.sampling.clone(),
+                                    task_request.cancellation.clone(),
+                                )
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            let mut content = String::new();
+                            while let Some(chunk) = stream.recv().await {
+                                let delta = chunk.map_err(|error| error.to_string())?.delta;
+                                content.push_str(&delta);
+                                if sender.send(ChatEvent::Delta(delta)).is_err() {
+                                    break;
+                                }
                             }
-                            result = LlamaSidecar::acquire_inference_lock(
-                                &paths,
-                                &sidecar_config,
-                                &task_request.model_id,
-                                Duration::from_secs(30),
-                            ) => result.map_err(|error| error.to_string())?,
-                        };
-                        let mut stream = client
-                            .stream_chat_with_cancellation(
-                                task_request.messages.clone(),
-                                task_request.sampling.clone(),
-                                task_request.cancellation.clone(),
-                            )
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let mut content = String::new();
-                        while let Some(chunk) = stream.recv().await {
-                            let delta = chunk.map_err(|error| error.to_string())?.delta;
-                            content.push_str(&delta);
-                            if sender.send(ChatEvent::Delta(delta)).is_err() {
-                                break;
-                            }
+                            drop(gpu_guard);
+                            Ok(content)
                         }
-                        drop(gpu_guard);
-                        Ok(content)
-                    }
-                    .await;
-                    let _ = sender.send(ChatEvent::Finished(result));
-                });
-                self.active_chat = Some(ActiveChat { request, receiver });
-            } else {
-                self.state.chat.pending_send = Some(request);
+                        .await;
+                        let _ = sender.send(ChatEvent::Finished(result));
+                    });
+                    self.active_chat = Some(ActiveChat { request, receiver });
+                } else {
+                    self.state.chat.pending_send = Some(request);
+                }
             }
         }
 
@@ -1017,10 +1026,20 @@ impl eframe::App for MeaisApp {
             self.state.gpu_lock = crate::state::GpuLockSnapshot::read(&self.state.paths);
             self.last_status_refresh = Instant::now();
         }
-        self.navigation(ui);
-        self.right_panel(ui);
-        self.context_bar(ui);
-        self.central(ui);
+        let clean_modal_background = matches!(
+            self.state.overlay,
+            Some(Overlay::Models | Overlay::JobLog | Overlay::Settings | Overlay::About)
+        );
+        if clean_modal_background {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(CANVAS))
+                .show(ui, |_ui| {});
+        } else {
+            self.navigation(ui);
+            self.right_panel(ui);
+            self.context_bar(ui);
+            self.central(ui);
+        }
         self.overlays(&ctx);
         self.state.toasts.show(
             &ctx,
@@ -1070,34 +1089,48 @@ fn navigation_item(
             })
             .inner;
     }
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), SIDEBAR_ROW_HEIGHT),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            egui::Frame::new()
-                .fill(if active { ELEVATED } else { CANVAS })
-                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS as u8))
-                .inner_margin(egui::Margin::symmetric(SPACE_1 as i8, 0))
-                .show(ui, |ui| {
-                    let mut clicked = if let Some(shortcut) = shortcut {
-                        icon_button_with_shortcut(ui, icon, tooltip, active, shortcut).clicked()
-                    } else {
-                        icon_button(ui, icon, tooltip, active).clicked()
-                    };
-                    let label_response =
-                        ui.selectable_label(active, RichText::new(label).size(14.0));
-                    let label_response = if let Some(shortcut) = shortcut {
-                        shortcut_tooltip(label_response, tooltip, shortcut)
-                    } else {
-                        label_response.on_hover_text(tooltip)
-                    };
-                    clicked |= label_response.clicked();
-                    clicked
-                })
-                .inner
-        },
-    )
-    .inner
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, SIDEBAR_ROW_HEIGHT), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        ui.painter().rect(
+            rect,
+            crate::theme::RADIUS,
+            if active || hovered { ELEVATED } else { CANVAS },
+            egui::Stroke::new(
+                1.0_f32,
+                if active {
+                    crate::theme::HONEY
+                } else {
+                    egui::Color32::TRANSPARENT
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = egui::Rect::from_center_size(
+            egui::Pos2::new(rect.left() + 20.0, rect.center().y),
+            Vec2::splat(22.0),
+        );
+        paint_icon(ui.painter(), icon_rect, icon, active || hovered);
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(14.0),
+            TEXT_PRIMARY,
+        );
+        ui.painter().galley(
+            egui::Pos2::new(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            TEXT_PRIMARY,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, label));
+    let response = if let Some(shortcut) = shortcut {
+        shortcut_tooltip(response, tooltip, shortcut)
+    } else {
+        response.on_hover_text(tooltip)
+    };
+    response.clicked()
 }
 
 fn tab_icon(tab: StudioTab) -> OrbIcon {

@@ -5,8 +5,8 @@ use egui::{
 };
 
 use crate::theme::{
-    BORDER, CANVAS, CONTROL_HEIGHT, ELEVATED, HONEY, HONEY_HOVER, RADIUS, SPACE_2, SPACE_3,
-    TEXT_PRIMARY,
+    BORDER, CANVAS, CONTROL_HEIGHT, ELEVATED, HONEY, HONEY_HOVER, RADIUS, SPACE_1, SPACE_2,
+    SPACE_3, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -442,14 +442,40 @@ pub fn icon_button_with_shortcut(
 }
 
 fn icon_button_base(ui: &mut Ui, icon: OrbIcon, tooltip: &str, active: bool) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::splat(CONTROL_HEIGHT.max(28.0)), Sense::click());
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(CONTROL_HEIGHT.max(28.0)), sense);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), tooltip)
     });
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let pressed = response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        if !enabled {
+            let mut painter = ui.painter().clone();
+            painter.set_opacity(
+                (ui.painter().opacity() / ui.visuals().disabled_alpha.max(0.01)).min(1.0),
+            );
+            painter.rect(
+                rect,
+                RADIUS,
+                ELEVATED,
+                Stroke::new(1.0_f32, BORDER),
+                StrokeKind::Middle,
+            );
+            paint_icon_tinted(
+                &painter,
+                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
+                icon,
+                crate::theme::TEXT_SECONDARY,
+                crate::theme::TEXT_SECONDARY,
+            );
+            return response;
+        }
         let fill = if pressed {
             crate::theme::DEEP_HONEY
         } else if active || hovered {
@@ -504,15 +530,50 @@ pub fn primary_icon_text_button_with_shortcut(
 }
 
 fn styled_icon_text_button(ui: &mut Ui, icon: OrbIcon, label: &str, primary: bool) -> Response {
+    let enabled = ui.is_enabled();
     let font = FontId::proportional(14.0);
     let text_width = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), TEXT_PRIMARY)
         .size()
         .x;
-    let width = SPACE_3 * 2.0 + 20.0 + SPACE_2 + text_width;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
+    let width = SPACE_3 * 2.0 + 20.0 + SPACE_2 + text_width + SPACE_1;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), sense);
     if ui.is_rect_visible(rect) {
+        if !enabled {
+            let mut painter = ui.painter().clone();
+            painter.set_opacity(
+                (ui.painter().opacity() / ui.visuals().disabled_alpha.max(0.01)).min(1.0),
+            );
+            painter.rect(
+                rect,
+                RADIUS,
+                ELEVATED,
+                Stroke::new(1.0_f32, BORDER),
+                StrokeKind::Middle,
+            );
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.left() + SPACE_3 + 10.0, rect.center().y),
+                Vec2::splat(20.0),
+            );
+            let muted = crate::theme::TEXT_SECONDARY;
+            paint_icon_tinted(&painter, icon_rect, icon, muted, muted);
+            let galley = painter.layout_no_wrap(label.to_owned(), font, muted);
+            painter.galley(
+                Pos2::new(
+                    icon_rect.right() + SPACE_2,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                muted,
+            );
+            return response;
+        }
         let hovered = response.hovered();
         let pressed = response.is_pointer_button_down_on();
         let text_color = if primary || pressed {

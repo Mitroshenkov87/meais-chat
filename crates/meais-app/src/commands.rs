@@ -152,14 +152,14 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
         meais_chat_engine::SidecarStatus::Ready | meais_chat_engine::SidecarStatus::Starting => {
             commands.push(Command::new(
                 AppAction::StopChatServer,
-                "Stop local chat server",
+                "Unload chat model",
                 "Chat jobs",
                 "sidecar stop",
             ));
         }
         _ => commands.push(Command::new(
             AppAction::StartChatServer,
-            "Start local chat server",
+            "Load chat model",
             "Chat jobs",
             "sidecar start",
         )),
@@ -770,7 +770,7 @@ mod tests {
         assert!(search_score("настройки", "Настройки · внешний вид").is_some());
         assert!(
             search_score("chat", "Open Chat").unwrap()
-                < search_score("chat", "Start local chat server").unwrap()
+                < search_score("chat", "Model for chat").unwrap()
         );
     }
 }

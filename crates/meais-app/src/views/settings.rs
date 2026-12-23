@@ -1,15 +1,15 @@
-use egui::{CollapsingHeader, Color32, ComboBox, RichText};
-use meais_core::gpu_lock::GPU_LOCK_SCHEMA;
+use egui::{Color32, ComboBox, RichText};
 use meais_core::MeaisPaths;
+use std::path::{Path, PathBuf};
 
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, OrbIcon};
 use crate::state::{AppState, Overlay};
 use crate::theme::{
-    page_header, pill, section_header, show_card, BORDER, CANVAS, DEEP_HONEY, ELEVATED, ERROR,
-    HONEY, PANEL, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    section_header, show_card, BORDER, CANVAS, DEEP_HONEY, ELEVATED, ERROR, HONEY, PANEL, SPACE_2,
+    SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
-use crate::views::notice;
+use crate::views::{file_name_label, folder_picker_row, quality_combo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAction {
@@ -19,14 +19,20 @@ pub enum SettingsAction {
     ExportProject,
 }
 
+pub fn language_label(language: Language) -> &'static str {
+    match language {
+        Language::Russian => "Язык",
+        Language::English => "Language",
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
     let language = state.settings.language;
     let tr = |text| t(language, text);
+    let expert_mode = state.expert_mode();
     let mut action = None;
-    page_header(
-        ui,
-        tr("Theme & Settings"),
-        Some(tr("Appearance, diagnostics, and GPU arbitration")),
+    ui.label(
+        RichText::new(tr("Appearance, diagnostics, and GPU arbitration")).color(TEXT_SECONDARY),
     );
     ui.add_space(SPACE_3);
     show_card(ui, |ui| {
@@ -36,7 +42,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
             Some(tr("Graphite palette and interaction preferences")),
         );
         ui.horizontal(|ui| {
-            ui.label(tr("Language / Язык"));
+            ui.label(RichText::new(language_label(language)).color(TEXT_PRIMARY));
             ComboBox::from_id_salt("interface-language")
                 .selected_text(match state.settings.language {
                     Language::English => "English",
@@ -47,6 +53,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
                     ui.selectable_value(&mut state.settings.language, Language::Russian, "Русский");
                 });
         });
+        ui.add_space(SPACE_2);
+        quality_combo(
+            ui,
+            "settings-quality-preset",
+            language,
+            &mut state.quality_preset,
+        );
+        ui.add_space(SPACE_2);
+        let mut expert = state.expert_mode();
+        if ui.checkbox(&mut expert, tr("Expert Mode")).changed() {
+            state.set_expert_mode(expert);
+        }
+        ui.label(
+            RichText::new(tr("Show advanced technical settings and paths"))
+                .small()
+                .color(TEXT_SECONDARY),
+        );
         let mut reduce_motion = state.reduce_motion();
         if ui
             .checkbox(&mut reduce_motion, tr("Reduce motion"))
@@ -66,28 +89,36 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
     show_card(ui, |ui| {
         section_header(
             ui,
-            tr("First-run setup"),
-            Some(tr("Check hardware, review recommendations, download selected components, or open examples.")),
-        );
-        if icon_text_button(ui, OrbIcon::Info, tr("Open setup wizard")).clicked() {
-            state.open_setup_wizard();
-        }
-        if icon_text_button(ui, OrbIcon::Info, tr("About")).clicked() {
-            state.toggle_overlay(Overlay::About);
-        }
-    });
-    ui.add_space(SPACE_3);
-    show_card(ui, |ui| {
-        section_header(
-            ui,
             tr("Project archive"),
-            Some(tr("Bundle finished books, generated images, dubbed media, and metadata into one ZIP archive.")),
+            Some(tr(
+                "Bundle finished books, generated images, dubbed media, and metadata into one ZIP archive.",
+            )),
         );
-        ui.label(tr("Archive output path"));
-        ui.add(
-            egui::TextEdit::singleline(&mut state.settings.project_export_output)
-                .desired_width(f32::INFINITY),
-        );
+        let archive_path = PathBuf::from(state.settings.project_export_output.trim());
+        if let Some(folder) = folder_picker_row(
+            ui,
+            language,
+            tr("Save folder"),
+            archive_path.parent().unwrap_or_else(|| Path::new(".")),
+        ) {
+            let file_name = archive_path
+                .file_name()
+                .map(|name| name.to_owned())
+                .unwrap_or_else(|| "meais-project.zip".into());
+            state.settings.project_export_output =
+                folder.join(file_name).to_string_lossy().into_owned();
+        }
+        if let Some(file_name) = file_name_label(&state.settings.project_export_output) {
+            ui.label(RichText::new(file_name).color(TEXT_PRIMARY).strong());
+        }
+        if expert_mode {
+            ui.add_space(SPACE_2);
+            ui.label(tr("Archive output path"));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.settings.project_export_output)
+                    .desired_width(f32::INFINITY),
+            );
+        }
         ui.add_space(SPACE_2);
         let running = state
             .jobs
@@ -112,6 +143,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
     show_card(ui, |ui| {
         section_header(
             ui,
+            tr("First-run setup"),
+            Some(tr("Check hardware, review recommendations, download selected components, or open examples.")),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if icon_text_button(ui, OrbIcon::Info, tr("Open setup wizard")).clicked() {
+                state.open_setup_wizard();
+            }
+            if icon_text_button(ui, OrbIcon::Info, tr("About")).clicked() {
+                state.toggle_overlay(Overlay::About);
+            }
+        });
+    });
+    ui.add_space(SPACE_3);
+    show_card(ui, |ui| {
+        section_header(
+            ui,
             tr("Session autosave"),
             Some(tr("Restore the last session silently after a clean exit and with a notification after a crash")),
         );
@@ -128,12 +175,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
                     .speed(5),
             );
         });
-        ui.label(
-            RichText::new(state.paths.home().join("autosave").display().to_string())
-                .monospace()
-                .small()
-                .color(TEXT_SECONDARY),
-        );
+        if expert_mode {
+            ui.label(
+                RichText::new(state.paths.home().join("autosave").display().to_string())
+                    .monospace()
+                    .small()
+                    .color(TEXT_SECONDARY),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             if icon_text_button(ui, OrbIcon::Save, tr("Save session now")).clicked() {
                 action = Some(SettingsAction::SaveSession);
@@ -160,90 +209,67 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
         });
     });
     ui.add_space(SPACE_3);
-    ui.columns(2, |columns| {
-        show_card(&mut columns[0], |ui| {
-            section_header(ui, tr("Paths & storage"), None);
-            CollapsingHeader::new(tr("Details")).show(ui, |ui| paths(ui, language, &state.paths));
-            ui.separator();
-            section_header(ui, tr("Hardware profile"), None);
-            if let Some(profile) = &state.hardware.profile {
-                for gpu in &profile.gpus {
-                    ui.label(format!(
-                        "{} · {} · {}/{} MiB VRAM",
-                        gpu.name, gpu.vendor, gpu.free_vram_mb, gpu.total_vram_mb
-                    ));
-                    if let Some(driver) = &gpu.driver_version {
-                        ui.label(format!("{} {driver}", tr("Driver")));
-                    }
-                }
-                if profile.gpus.is_empty() {
-                    ui.label(tr("No discrete GPU reported; CPU workers remain available"));
-                }
+    show_card(ui, |ui| {
+        section_header(ui, tr("Hardware profile"), None);
+        if let Some(profile) = &state.hardware.profile {
+            for gpu in &profile.gpus {
                 ui.label(format!(
-                    "RAM: {} MiB / {} MiB",
-                    profile.ram.available_mb, profile.ram.total_mb
+                    "{} · {:.1} / {:.1} GiB VRAM",
+                    gpu.name,
+                    gpu.free_vram_mb as f64 / 1024.0,
+                    gpu.total_vram_mb as f64 / 1024.0
                 ));
-                ui.label(
-                    RichText::new(profile.probed_at.to_rfc3339())
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
             }
-            if let Some(error) = state.hardware.gpu_detection_error() {
-                ui.colored_label(ERROR, message(language, error));
+            if profile.gpus.is_empty() {
+                ui.label(tr("No discrete GPU reported; CPU workers remain available"));
             }
-            if icon_text_button(ui, OrbIcon::Refresh, tr("Refresh hardware + GPU lock")).clicked() {
-                state.refresh_runtime_status();
-            }
-        });
-        show_card(&mut columns[1], |ui| {
-            section_header(ui, tr("GPU lock"), Some(GPU_LOCK_SCHEMA));
-            CollapsingHeader::new(tr("Details")).show(ui, |ui| {
-                ui.label(
-                    RichText::new(state.paths.gpu_lock_file().display().to_string()).monospace(),
-                );
-            });
-            if let Some(lock) = &state.gpu_lock.state {
+            ui.label(format!(
+                "RAM: {:.1} / {:.1} GiB",
+                profile.ram.available_mb as f64 / 1024.0,
+                profile.ram.total_mb as f64 / 1024.0
+            ));
+        }
+        if let Some(error) = state.hardware.gpu_detection_error() {
+            ui.colored_label(ERROR, message(language, error));
+        }
+        ui.separator();
+        section_header(ui, tr("GPU lock"), None);
+        if let Some(lock) = &state.gpu_lock.state {
+            ui.label(format!("{}: {}", tr("Model"), lock.holder.model_id));
+            if expert_mode {
                 ui.label(format!(
-                    "{}: {} / {}",
+                    "{}: {} / {} · PID {} · {}",
                     tr("Holder"),
                     lock.holder.app,
-                    lock.holder.tab
-                ));
-                ui.label(format!(
-                    "{}: {} · {} MiB · {}",
-                    tr("Model"),
-                    lock.holder.model_id,
-                    lock.holder.vram_mb,
-                    lock.holder.priority
-                ));
-                ui.label(format!(
-                    "PID {} · {}",
+                    lock.holder.tab,
                     lock.holder.pid,
                     lock.holder.heartbeat_at.to_rfc3339()
                 ));
-                ui.label(format!("{} {}", lock.waiting.len(), tr("waiting requests")));
-                for waiting in &lock.waiting {
-                    ui.label(format!(
-                        "{}: {} / {} · PID {}",
-                        tr("Waiting"),
-                        waiting.app,
-                        waiting.tab,
-                        waiting.pid
-                    ));
-                }
-            } else {
-                ui.colored_label(SUCCESS, tr("GPU lock is free"));
+                ui.label(format!(
+                    "{} · {} {}",
+                    state.paths.gpu_lock_file().display(),
+                    lock.waiting.len(),
+                    tr("waiting requests")
+                ));
             }
-            if let Some(error) = &state.gpu_lock.error {
-                ui.colored_label(ERROR, message(language, error));
-            }
+        } else {
+            ui.colored_label(SUCCESS, tr("GPU lock is free"));
+        }
+        if let Some(error) = &state.gpu_lock.error {
+            ui.colored_label(ERROR, message(language, error));
+        }
+        if icon_text_button(ui, OrbIcon::Refresh, tr("Refresh hardware + GPU lock")).clicked() {
+            state.refresh_runtime_status();
+        }
+    });
+    if expert_mode {
+        ui.add_space(SPACE_3);
+        show_card(ui, |ui| {
+            section_header(ui, tr("Paths & storage"), None);
+            paths(ui, language, &state.paths);
+            ui.label(RichText::new(state.paths.gpu_lock_file().display().to_string()).monospace());
             ui.separator();
-            section_header(
-                ui,
-                tr("Palette"),
-                Some(tr("Maximally dark graphite · nuclear honey accents")),
-            );
+            section_header(ui, tr("Palette"), None);
             for (name, color) in [
                 (tr("Canvas"), CANVAS),
                 (tr("Panel"), PANEL),
@@ -259,8 +285,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
             ] {
                 swatch(ui, name, color);
             }
+            if let Some(profile) = &state.hardware.profile {
+                ui.label(RichText::new(profile.probed_at.to_rfc3339()).small());
+            }
         });
-    });
+    }
     ui.add_space(SPACE_3);
     show_card(ui, |ui| {
         section_header(ui, tr("Keyboard shortcuts"), None);
@@ -268,15 +297,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
         if crate::theme::secondary_button(ui, tr("Show shortcut guide")).clicked() {
             state.show_shortcuts();
         }
-        ui.add_space(SPACE_2);
-        pill(ui, tr("Graphite surfaces · honey actions · 4/8 px grid"));
     });
-    let message = state
-        .settings
-        .command_query
-        .is_empty()
-        .then(|| tr("Use Ctrl+K to search studios, settings, and actions.").to_owned());
-    notice(ui, language, &message);
     action
 }
 
@@ -286,11 +307,11 @@ pub(crate) fn can_restore_session(has_running_jobs: bool) -> bool {
 
 fn paths(ui: &mut egui::Ui, language: Language, paths: &MeaisPaths) {
     for (name, path) in [
-        (t(language, "Home"), paths.home()),
-        (t(language, "Models"), paths.models()),
-        (t(language, "Runtime"), &paths.runtime()),
-        (t(language, "Cache"), &paths.cache()),
-        (t(language, "State"), &paths.state()),
+        (t(language, "Home"), paths.home().to_path_buf()),
+        (t(language, "Models"), paths.models().to_path_buf()),
+        (t(language, "Runtime"), paths.runtime()),
+        (t(language, "Cache"), paths.cache()),
+        (t(language, "State"), paths.state()),
     ] {
         ui.label(name);
         ui.label(
@@ -317,11 +338,18 @@ fn swatch(ui: &mut egui::Ui, name: &str, color: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::can_restore_session;
+    use super::{can_restore_session, language_label};
+    use crate::i18n::Language;
 
     #[test]
     fn restoring_is_blocked_while_jobs_can_still_write_state() {
         assert!(can_restore_session(false));
         assert!(!can_restore_session(true));
+    }
+
+    #[test]
+    fn language_label_is_never_mixed() {
+        assert_eq!(language_label(Language::Russian), "Язык");
+        assert_eq!(language_label(Language::English), "Language");
     }
 }

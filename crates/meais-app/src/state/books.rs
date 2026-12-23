@@ -1,3 +1,4 @@
+use crate::state::QualityPreset;
 use meais_books::audiobook::assembly::AssemblyPlan;
 use meais_books::audiobook::assembly::AssemblyPlanner;
 use meais_books::audiobook::assembly::AssemblySpec;
@@ -105,12 +106,24 @@ impl BooksViewState {
             narration_queue: NarrationQueue::new(),
             playback: None,
             playback_pending: None,
-            audiobook_output: "audiobook.m4b".into(),
+            audiobook_output: paths
+                .home()
+                .join("exports")
+                .join("audiobooks")
+                .join("audiobook.m4b")
+                .to_string_lossy()
+                .into_owned(),
             audiobook_format: ExportFormat::M4b,
             playback_path: None,
             assembly: None,
             plot: None,
-            plot_path: String::new(),
+            plot_path: paths
+                .home()
+                .join("exports")
+                .join("plotweaver")
+                .join("plot-project.json")
+                .to_string_lossy()
+                .into_owned(),
             plot_title: "Untitled story".into(),
             plot_premise: String::new(),
             plot_genre: String::new(),
@@ -121,7 +134,13 @@ impl BooksViewState {
             draft_content: String::new(),
             continuity: None,
             manuscript_format: ManuscriptFormat::Markdown,
-            manuscript_output: "manuscript.md".into(),
+            manuscript_output: paths
+                .home()
+                .join("exports")
+                .join("manuscripts")
+                .join("manuscript.md")
+                .to_string_lossy()
+                .into_owned(),
             notice: None,
         }
     }
@@ -436,6 +455,9 @@ impl BooksViewState {
         };
         let result = if self.plot_path.trim().is_empty() {
             None
+        } else if let Err(error) = ensure_parent_directory(&self.plot_path) {
+            self.notice = Some(error.to_string());
+            return;
         } else {
             Some(plot.save_to(self.plot_path.trim()))
         };
@@ -533,6 +555,10 @@ impl BooksViewState {
                 url: None,
             },
         });
+        if let Err(error) = ensure_parent_directory(&self.manuscript_output) {
+            self.notice = Some(error.to_string());
+            return;
+        }
         match exporter.export(plot, self.manuscript_format, self.manuscript_output.trim()) {
             Ok(export) => {
                 self.notice = Some(format!("Exported {}", export.output_path.display()));
@@ -540,6 +566,16 @@ impl BooksViewState {
             Err(error) => self.notice = Some(error.to_string()),
         }
     }
+}
+
+fn ensure_parent_directory(path: &str) -> std::io::Result<()> {
+    if let Some(parent) = Path::new(path.trim())
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
 }
 
 pub struct DubbingViewState {
@@ -580,12 +616,27 @@ impl Default for DubbingViewState {
 
 impl DubbingViewState {
     pub fn set_input_path(&mut self, path: PathBuf) {
+        if self.input_path.trim() != path.to_string_lossy().trim() {
+            self.state = None;
+        }
         self.input_path = path.to_string_lossy().into_owned();
         self.probe = None;
     }
 
     pub fn set_project_path(&mut self, path: PathBuf) {
         self.checkpoint_path = path.to_string_lossy().into_owned();
+    }
+
+    pub fn apply_quality_preset(&mut self, preset: QualityPreset) {
+        let (context_tokens, max_output_tokens, max_segments_per_batch) = match preset {
+            QualityPreset::Low => (8_192, 1_024, 4),
+            QualityPreset::Medium => (12_288, 1_536, 8),
+            QualityPreset::Optimal => (16_384, 2_048, 12),
+            QualityPreset::High => (16_384, 2_048, 6),
+        };
+        self.translation_options.context_tokens = context_tokens;
+        self.translation_options.max_output_tokens = max_output_tokens;
+        self.translation_options.max_segments_per_batch = max_segments_per_batch;
     }
 
     pub fn build_config(&self) -> Result<DubbingJobConfig, String> {
@@ -681,6 +732,12 @@ impl DubbingViewState {
             .as_ref()
             .ok_or_else(|| "Create or load a dubbing job first".to_owned())?;
         let path = PathBuf::from(self.checkpoint_path.trim());
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
         job.save(&path).map_err(|error| error.to_string())?;
         Ok(path)
     }

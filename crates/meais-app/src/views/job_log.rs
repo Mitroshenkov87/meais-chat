@@ -4,17 +4,16 @@ use meais_core::job_history::JobHistoryStatus;
 use crate::i18n::{message, t};
 use crate::state::AppState;
 use crate::theme::{
-    page_header, secondary_button, show_card, ERROR, SPACE_2, SPACE_3, SUCCESS, TEXT_SECONDARY,
-    WARNING,
+    secondary_button, show_card, ERROR, SPACE_2, SPACE_3, SUCCESS, TEXT_SECONDARY, WARNING,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     let language = state.settings.language;
     let tr = |text| t(language, text);
-    page_header(
-        ui,
-        tr("Job log"),
-        Some(tr("The last 500 completed, failed, and cancelled jobs")),
+    let expert_mode = state.right_panel.manual_settings;
+    ui.label(
+        RichText::new(tr("The last 500 completed, failed, and cancelled jobs"))
+            .color(TEXT_SECONDARY),
     );
     ui.add_space(SPACE_2);
     let mut clear = false;
@@ -58,20 +57,25 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                             JobHistoryStatus::Cancelled => (tr("Cancelled"), WARNING),
                         };
                         ui.colored_label(color, status);
-                        ui.label(
-                            RichText::new(format!("{} · {}", entry.kind, entry.id))
-                                .small()
-                                .monospace()
-                                .color(TEXT_SECONDARY),
-                        );
+                        if expert_mode {
+                            ui.label(
+                                RichText::new(format!("{} · {}", entry.kind, entry.id))
+                                    .small()
+                                    .monospace()
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
                     });
                     ui.label(
                         RichText::new(format!(
                             "{} {} · {} {}",
                             tr("Started"),
-                            entry.started_at.to_rfc3339(),
+                            entry
+                                .started_at
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M"),
                             tr("ended"),
-                            entry.ended_at.to_rfc3339()
+                            entry.ended_at.with_timezone(&chrono::Local).format("%H:%M")
                         ))
                         .small()
                         .color(TEXT_SECONDARY),
@@ -97,12 +101,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                     if !entry.output_paths.is_empty() {
                         ui.label(tr("Outputs:"));
                         for path in &entry.output_paths {
-                            ui.label(
-                                RichText::new(path.display().to_string())
-                                    .small()
-                                    .monospace()
-                                    .color(TEXT_SECONDARY),
-                            );
+                            let text = if expert_mode {
+                                path.display().to_string()
+                            } else {
+                                path.file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string())
+                            };
+                            ui.label(RichText::new(text).small().color(TEXT_SECONDARY));
                         }
                     }
                     let busy = state.jobs.snapshots().iter().any(|job| {
@@ -125,7 +131,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         match history_json(&state.jobs.history) {
             Ok(json) => {
                 ui.ctx().copy_text(json);
-                state.toast("Job history copied");
+                state.success_toast(tr("Job history copied"));
             }
             Err(error) => state.error_toast(error.to_string()),
         }
@@ -134,14 +140,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         if let Err(error) = state.jobs.clear_history() {
             state.error_toast(error.to_string());
         } else {
-            state.toast("Job history cleared");
+            state.success_toast(tr("Job history cleared"));
         }
     }
     if let Some(id) = retry {
         match state.retry_job(&id) {
-            Ok(new_id) => {
+            Ok(_) => {
                 state.overlay = None;
-                state.success_toast(format!("Retried {id} as job {new_id}"));
+                state.success_toast(tr("Job restarted"));
             }
             Err(error) => state.error_toast(error),
         }

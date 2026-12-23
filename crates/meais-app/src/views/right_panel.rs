@@ -45,7 +45,7 @@ pub fn show(
             )
             .clicked()
             {
-                state.collapsed = true;
+                state.set_collapsed(true);
             }
         });
     });
@@ -77,26 +77,25 @@ pub fn show(
 
 fn mode_controls(ui: &mut egui::Ui, language: Language, state: &mut RightPanelViewState) {
     show_card(ui, |ui| {
-        let mut automatic = state.automatic;
+        let mut expert = state.manual_settings;
         if ui
-            .checkbox(&mut automatic, t(language, "Automatic mode"))
+            .checkbox(&mut expert, t(language, "Expert Mode"))
             .changed()
         {
-            state.set_automatic(automatic);
+            state.set_manual_settings(expert);
         }
         ui.label(
-            RichText::new(t(language, "Choose models and settings for this computer"))
-                .small()
-                .color(TEXT_SECONDARY),
+            RichText::new(if expert {
+                t(
+                    language,
+                    "Manual settings are active. Adjust the Advanced controls on the page.",
+                )
+            } else {
+                t(language, "Choose models and settings for this computer")
+            })
+            .small()
+            .color(TEXT_SECONDARY),
         );
-        ui.add_space(SPACE_1);
-        let mut manual = state.manual_settings;
-        if ui
-            .checkbox(&mut manual, t(language, "Manual settings"))
-            .changed()
-        {
-            state.set_manual_settings(manual);
-        }
     });
 }
 

@@ -191,6 +191,19 @@ impl ChatViewState {
         if content.is_empty() {
             return;
         }
+        if self.session.is_none() || self.selected_session.is_none() {
+            let title: String = content.chars().take(48).collect();
+            match store.create_session(title, DEFAULT_MODEL_ID, None) {
+                Ok(metadata) => {
+                    self.refresh(store);
+                    self.select(store, &metadata.id);
+                }
+                Err(error) => {
+                    self.notice = Some(error.to_string());
+                    return;
+                }
+            }
+        }
         let Some(session) = self.session.clone() else {
             self.notice = Some("Create or select a conversation first".into());
             return;
@@ -287,5 +300,25 @@ impl ChatViewState {
         }
         self.select(store, &request.session_id);
         self.refresh(store);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_send_creates_a_conversation_and_queues_the_message() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let store = ChatStore::new(&paths);
+        let mut state = ChatViewState::new(&store);
+        assert!(state.session.is_none());
+        state.composer = "Привет, расскажи о море".into();
+        state.begin_send(&store);
+        assert!(state.session.is_some());
+        assert!(state.pending_send.is_some());
+        assert!(state.generating);
+        assert_eq!(state.active_messages().len(), 1);
     }
 }

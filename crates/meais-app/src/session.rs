@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::i18n::Language;
 use crate::jobs::DownloadFormState;
-use crate::state::{AppState, BooksMode, ModelForgeTab, StudioTab};
+use crate::state::{AppState, BooksMode, ModelForgeTab, QualityPreset, StudioTab};
 
 const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 const SNAPSHOT_POLL: Duration = Duration::from_secs(1);
@@ -55,6 +55,8 @@ pub struct SessionSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RightPanelSnapshot {
     pub collapsed: bool,
+    #[serde(default)]
+    pub explicit: bool,
     pub automatic: bool,
     pub manual_settings: bool,
 }
@@ -176,6 +178,8 @@ pub struct SettingsSnapshot {
     pub autosave_interval_seconds: u64,
     #[serde(default)]
     pub project_export_output: String,
+    #[serde(default)]
+    pub quality_preset: QualityPreset,
 }
 
 impl SessionSnapshot {
@@ -185,6 +189,7 @@ impl SessionSnapshot {
             sidebar_collapsed: state.sidebar_collapsed,
             right_panel: RightPanelSnapshot {
                 collapsed: state.right_panel.collapsed,
+                explicit: state.right_panel.open_explicitly_set,
                 automatic: state.right_panel.automatic,
                 manual_settings: state.right_panel.manual_settings,
             },
@@ -291,6 +296,7 @@ impl SessionSnapshot {
                 autosave_enabled: state.settings.autosave_enabled,
                 autosave_interval_seconds: state.settings.autosave_interval_seconds,
                 project_export_output: state.settings.project_export_output.clone(),
+                quality_preset: state.quality_preset,
             },
         }
     }
@@ -298,9 +304,13 @@ impl SessionSnapshot {
     pub fn apply(self, state: &mut AppState) -> Result<(), String> {
         state.active_tab = self.active_tab;
         state.sidebar_collapsed = self.sidebar_collapsed;
-        state.right_panel.collapsed = self.right_panel.collapsed;
-        state.right_panel.set_automatic(self.right_panel.automatic);
-        state.right_panel.manual_settings = self.right_panel.manual_settings;
+        state.right_panel.collapsed = if self.right_panel.explicit {
+            self.right_panel.collapsed
+        } else {
+            true
+        };
+        state.right_panel.open_explicitly_set = self.right_panel.explicit;
+        state.right_panel.set_automatic(true);
 
         if let Some(saved) = self.chat.session {
             let use_saved = match state.chat_store.load_session(&saved.metadata.id) {
@@ -421,6 +431,7 @@ impl SessionSnapshot {
         if !self.settings.project_export_output.trim().is_empty() {
             state.settings.project_export_output = self.settings.project_export_output;
         }
+        state.quality_preset = self.settings.quality_preset;
         Ok(())
     }
 }
@@ -628,6 +639,42 @@ mod tests {
     use meais_core::session::SessionEnvelope;
 
     use super::*;
+
+    #[test]
+    fn legacy_session_without_explicit_panel_choice_restores_collapsed_simple_defaults() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut saved_state = AppState::new(paths.clone());
+        saved_state.right_panel.set_collapsed(false);
+        saved_state.right_panel.set_manual_settings(true);
+        let mut legacy = serde_json::to_value(SessionSnapshot::capture(&saved_state))
+            .expect("serialize legacy snapshot");
+        legacy["right_panel"]
+            .as_object_mut()
+            .expect("right panel object")
+            .remove("explicit");
+        legacy["right_panel"]["collapsed"] = serde_json::json!(false);
+        let snapshot: SessionSnapshot =
+            serde_json::from_value(legacy).expect("decode legacy snapshot without explicit flag");
+
+        let mut restored = AppState::new(paths);
+        snapshot
+            .apply(&mut restored)
+            .expect("apply legacy snapshot");
+        assert!(restored.right_panel.collapsed);
+        assert!(!restored.right_panel.manual_settings);
+        assert_eq!(
+            restored.quality_preset,
+            crate::state::QualityPreset::Optimal
+        );
+
+        saved_state.right_panel.set_collapsed(false);
+        saved_state.right_panel.set_manual_settings(true);
+        SessionSnapshot::capture(&saved_state)
+            .apply(&mut restored)
+            .expect("apply explicit open panel");
+        assert!(!restored.right_panel.collapsed);
+    }
 
     #[test]
     fn snapshot_round_trip_preserves_model_age_and_windows_paths() {

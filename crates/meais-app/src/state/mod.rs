@@ -10,7 +10,7 @@ mod tests;
 
 pub use app::{
     AppState, BackgroundTask, CrossTabQueue, GpuLockSnapshot, HardwareSnapshot, Overlay,
-    SettingsViewState, StudioTab, TaskPoll,
+    QualityPreset, SettingsViewState, StudioTab, TaskPoll,
 };
 pub use books::{BooksMode, BooksViewState, DubbingViewState};
 pub use chat::{ChatControl, ChatSendRequest, ChatViewState};

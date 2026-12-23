@@ -68,15 +68,17 @@ pub fn model_card(
                 ui.add(Label::new(RichText::new(data.name).strong().color(TEXT_PRIMARY)).wrap());
                 fit_badge(ui, language, data.fit);
             });
-            ui.add(
-                Label::new(
-                    RichText::new(data.id)
-                        .monospace()
-                        .small()
-                        .color(TEXT_SECONDARY),
-                )
-                .wrap(),
-            );
+            if !data.id.is_empty() {
+                ui.add(
+                    Label::new(
+                        RichText::new(data.id)
+                            .monospace()
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format_bytes(data.size_bytes))

@@ -1,4 +1,4 @@
-use egui::{CollapsingHeader, Grid, RichText, ScrollArea, TextEdit};
+use egui::{CollapsingHeader, Grid, Label, RichText, ScrollArea, TextEdit};
 use meais_core::automode::{HardwareCapacity, FULL_PRECISION_TURBO_MODEL};
 use meais_core::mdl::ModelDescriptor;
 use meais_core::MeaisPaths;
@@ -8,7 +8,7 @@ use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
 use crate::state::{HardwareSnapshot, ModelsViewState};
 use crate::theme::{
-    page_header, pill, section_header, show_card, SPACE_2, SPACE_3, SUCCESS, TEXT_SECONDARY,
+    pill, section_header, show_card, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
     WARNING,
 };
 use crate::ui::{
@@ -16,6 +16,7 @@ use crate::ui::{
 };
 use crate::views::{format_bytes, notice};
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     language: Language,
@@ -24,6 +25,7 @@ pub fn show(
     paths: &MeaisPaths,
     hardware: &HardwareSnapshot,
     reduced_motion: bool,
+    expert_mode: bool,
 ) {
     let tr = |text| t(language, text);
     let mut refresh = false;
@@ -32,13 +34,12 @@ pub fn show(
     let mut download_model = None;
     let mut cancel_download = None;
     let mut select_model = None;
-    ui.horizontal(|ui| {
-        page_header(
-            ui,
-            tr("Model Manager"),
-            Some(tr(
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(tr(
                 "MDL catalog, installation, integrity, and license gates",
-            )),
+            ))
+            .color(TEXT_SECONDARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_text_button(ui, OrbIcon::Refresh, tr("Refresh")).clicked() {
@@ -51,6 +52,8 @@ pub fn show(
             ui,
             format!("{}: {}", tr("Installed"), state.installed.len()),
         );
+    });
+    if expert_mode {
         CollapsingHeader::new(tr("Details")).show(ui, |ui| {
             ui.label(
                 RichText::new(paths.models().display().to_string())
@@ -58,89 +61,94 @@ pub fn show(
                     .color(TEXT_SECONDARY),
             );
         });
-    });
-    crate::views::text_edit_row(
-        ui,
-        &mut state.catalog_path,
-        tr("Signed catalog index.json"),
-        |ui| {
-            if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify + load catalog")).clicked() {
-                load_catalog = true;
-            }
-        },
-    );
-    if let Some(catalog) = &state.catalog {
-        ui.label(format!(
-            "{}: {} · {}: {}",
-            tr("Catalog serial"),
-            catalog.serial(),
-            tr("Entries"),
-            catalog.entries().len()
-        ));
+        crate::views::text_edit_row(
+            ui,
+            &mut state.catalog_path,
+            tr("Signed catalog index.json"),
+            |ui| {
+                if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify + load catalog"))
+                    .clicked()
+                {
+                    load_catalog = true;
+                }
+            },
+        );
+        if let Some(catalog) = &state.catalog {
+            ui.label(format!(
+                "{}: {} · {}: {}",
+                tr("Catalog serial"),
+                catalog.serial(),
+                tr("Entries"),
+                catalog.entries().len()
+            ));
+        }
+        if let Some(catalog) = &state.bundled_catalog {
+            ui.label(format!(
+                "{}: {} · {}: {}",
+                tr("Bundled catalog serial"),
+                catalog.serial,
+                tr("Entries"),
+                catalog.models.len()
+            ));
+        }
     }
-    if let Some(catalog) = &state.bundled_catalog {
-        ui.label(format!(
-            "{}: {} · {}: {}",
-            tr("Bundled catalog serial"),
-            catalog.serial,
-            tr("Entries"),
-            catalog.models.len()
-        ));
-    }
+    ui.label(tr("Filter files"));
     ui.add(
         TextEdit::singleline(&mut state.filter)
             .desired_width(f32::INFINITY)
-            .hint_text(tr("Filter models by name, ID, or kind")),
+            .hint_text(tr("Filter models by name…")),
     );
     ui.add_space(SPACE_3);
-    show_card(ui, |ui| {
-        section_header(
-            ui,
-            tr("Download model file"),
-            Some(tr(
-                "HTTPS download with resumable transfer and SHA-256 verification",
-            )),
-        );
-        Grid::new("model-download-fields")
-            .num_columns(2)
-            .spacing([SPACE_3, SPACE_2])
-            .show(ui, |ui| {
-                ui.label(tr("Model ID"));
-                ui.add(
-                    TextEdit::singleline(&mut jobs.download_form.model_id)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.end_row();
-                ui.label(tr("Download URL"));
-                ui.add(
-                    TextEdit::singleline(&mut jobs.download_form.url)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("https://…"),
-                );
-                ui.end_row();
-                ui.label(tr("Destination"));
-                ui.add(
-                    TextEdit::singleline(&mut jobs.download_form.destination)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.end_row();
-                ui.label(tr("Expected SHA-256"));
-                ui.add(
-                    TextEdit::singleline(&mut jobs.download_form.sha256)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.end_row();
-                ui.label(tr("Expected bytes (optional)"));
-                ui.add(
-                    TextEdit::singleline(&mut jobs.download_form.expected_size)
-                        .desired_width(160.0),
-                );
-                ui.end_row();
-            });
-        if primary_icon_text_button(ui, OrbIcon::Download, tr("Start download")).clicked() {
-            start_download = true;
-        }
-    });
+    if expert_mode {
+        show_card(ui, |ui| {
+            section_header(
+                ui,
+                tr("Download model file"),
+                Some(tr(
+                    "HTTPS download with resumable transfer and SHA-256 verification",
+                )),
+            );
+            Grid::new("model-download-fields")
+                .num_columns(2)
+                .spacing([SPACE_3, SPACE_2])
+                .show(ui, |ui| {
+                    ui.label(tr("Model ID"));
+                    ui.add(
+                        TextEdit::singleline(&mut jobs.download_form.model_id)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.end_row();
+                    ui.label(tr("Download URL"));
+                    ui.add(
+                        TextEdit::singleline(&mut jobs.download_form.url)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("https://…"),
+                    );
+                    ui.end_row();
+                    ui.label(tr("Destination"));
+                    ui.add(
+                        TextEdit::singleline(&mut jobs.download_form.destination)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.end_row();
+                    ui.label(tr("Expected SHA-256"));
+                    ui.add(
+                        TextEdit::singleline(&mut jobs.download_form.sha256)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.end_row();
+                    ui.label(tr("Expected bytes (optional)"));
+                    ui.add(
+                        TextEdit::singleline(&mut jobs.download_form.expected_size)
+                            .desired_width(160.0),
+                    );
+                    ui.end_row();
+                });
+            if primary_icon_text_button(ui, OrbIcon::Download, tr("Start download")).clicked() {
+                start_download = true;
+            }
+        });
+    }
 
     let vram_gib = hardware
         .profile
@@ -152,7 +160,8 @@ pub fn show(
     ui.columns(2, |columns| {
         show_card(&mut columns[0], |ui| {
             ScrollArea::vertical()
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
+                .max_height(460.0)
                 .show(ui, |ui| {
                     section_header(ui, tr("Available models"), None);
                     if state.installed.is_empty()
@@ -181,8 +190,8 @@ pub fn show(
                             language,
                             ModelCardData {
                                 name: &descriptor.name,
-                                id: &descriptor.id,
-                                detail: &detail,
+                                id: if expert_mode { &descriptor.id } else { "" },
+                                detail: if expert_mode { &detail } else { "" },
                                 size_bytes: descriptor.size_bytes(),
                                 fit: descriptor.fit(vram_gib),
                                 installed: true,
@@ -222,8 +231,8 @@ pub fn show(
                                 language,
                                 ModelCardData {
                                     name: &descriptor.name,
-                                    id: &descriptor.id,
-                                    detail: &detail,
+                                    id: if expert_mode { &descriptor.id } else { "" },
+                                    detail: if expert_mode { &detail } else { "" },
                                     size_bytes: descriptor.size_bytes(),
                                     fit: descriptor.fit(vram_gib),
                                     installed: false,
@@ -265,8 +274,8 @@ pub fn show(
                                 language,
                                 ModelCardData {
                                     name: &descriptor.name,
-                                    id: &descriptor.id,
-                                    detail: &detail,
+                                    id: if expert_mode { &descriptor.id } else { "" },
+                                    detail: if expert_mode { &detail } else { "" },
                                     size_bytes: descriptor.size_bytes(),
                                     fit: descriptor.fit(vram_gib),
                                     installed: false,
@@ -300,29 +309,34 @@ pub fn show(
                 .find(|model| Some(&model.descriptor.id) == state.selected.as_ref())
             {
                 ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
+                    .max_height(460.0)
                     .show(ui, |ui| {
                         pill(ui, &model.descriptor.name);
-                        ui.label(&model.descriptor.id);
-                        if let Some(description) = &model.descriptor.description {
-                            ui.label(description);
+                        if expert_mode {
+                            ui.label(&model.descriptor.id);
                         }
-                        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
-                            ui.label(
-                                RichText::new(model.root.display().to_string())
-                                    .monospace()
-                                    .small(),
-                            );
-                            for file in &model.descriptor.files {
-                                ui.label(format!(
-                                    "{} · {} · {}: {}",
-                                    file.path,
-                                    format_bytes(file.size_bytes),
-                                    tr("required"),
-                                    if file.required { tr("yes") } else { tr("no") }
-                                ));
-                            }
-                        });
+                        if let Some(description) = &model.descriptor.description {
+                            ui.add(Label::new(RichText::new(description).color(TEXT_PRIMARY)).wrap());
+                        }
+                        if expert_mode {
+                            CollapsingHeader::new(tr("Details")).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(model.root.display().to_string())
+                                        .monospace()
+                                        .small(),
+                                );
+                                for file in &model.descriptor.files {
+                                    ui.label(format!(
+                                        "{} · {} · {}: {}",
+                                        file.path,
+                                        format_bytes(file.size_bytes),
+                                        tr("required"),
+                                        if file.required { tr("yes") } else { tr("no") }
+                                    ));
+                                }
+                            });
+                        }
                         ui.label(format!("{}: {}", tr("License"), model.descriptor.license.spdx));
                         let allowed = state
                             .license_gate
@@ -349,13 +363,7 @@ pub fn show(
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ));
-                        if primary_icon_text_button(
-                            ui,
-                            OrbIcon::Check,
-                            tr("Verify manifest + required file checksums"),
-                        )
-                        .clicked()
-                        {
+                        if icon_text_button(ui, OrbIcon::Check, tr("Verify model files")).clicked() {
                             state.verify_requested = Some(model.descriptor.id.clone());
                         }
                         if let Some(result) = state.verification.get(&model.descriptor.id) {

@@ -12,8 +12,9 @@ pub const CANVAS: Color32 = Color32::from_rgb(11, 11, 12);
 pub const PANEL: Color32 = Color32::from_rgb(20, 20, 22);
 pub const ELEVATED: Color32 = Color32::from_rgb(29, 29, 32);
 pub const BORDER: Color32 = Color32::from_rgb(44, 44, 48);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 235, 221);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(163, 156, 144);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 240, 229);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(202, 196, 184);
+pub const TEXT_DISABLED: Color32 = Color32::from_rgb(182, 177, 167);
 pub const HONEY: Color32 = Color32::from_rgb(255, 182, 39);
 pub const HONEY_HOVER: Color32 = Color32::from_rgb(255, 209, 102);
 pub const DEEP_HONEY: Color32 = Color32::from_rgb(201, 138, 18);
@@ -66,7 +67,7 @@ pub const SPACE_6: f32 = 24.0;
 pub const SPACE_8: f32 = 32.0;
 pub const CONTROL_HEIGHT: f32 = 32.0;
 pub const SIDEBAR_ROW_HEIGHT: f32 = 44.0;
-pub const SIDEBAR_WIDTH: f32 = 232.0;
+pub const SIDEBAR_WIDTH: f32 = 256.0;
 pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
 pub const RIGHT_PANEL_WIDTH: f32 = 344.0;
 pub const RIGHT_PANEL_MIN_WIDTH: f32 = 280.0;
@@ -169,6 +170,8 @@ fn graphite_style() -> egui::Style {
     let mut visuals = Visuals::dark();
     visuals.dark_mode = true;
     visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.weak_text_color = Some(TEXT_SECONDARY);
+    visuals.disabled_alpha = 0.88;
     visuals.panel_fill = CANVAS;
     visuals.window_fill = PANEL;
     visuals.extreme_bg_color = CANVAS;
@@ -315,12 +318,22 @@ pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
 }
 
 pub fn primary_button(ui: &mut Ui, text: impl Into<RichText>) -> Response {
-    ui.add(
-        Button::new(text.into().color(CANVAS).strong())
-            .fill(HONEY)
-            .stroke(Stroke::new(1.0_f32, HONEY_HOVER))
-            .min_size(egui::vec2(40.0, CONTROL_HEIGHT)),
-    )
+    let text = text.into();
+    if ui.is_enabled() {
+        ui.add(
+            Button::new(text.color(CANVAS).strong())
+                .fill(HONEY)
+                .stroke(Stroke::new(1.0_f32, HONEY_HOVER))
+                .min_size(egui::vec2(40.0, CONTROL_HEIGHT)),
+        )
+    } else {
+        ui.add(
+            Button::new(text.color(TEXT_DISABLED).strong())
+                .fill(ELEVATED)
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .min_size(egui::vec2(40.0, CONTROL_HEIGHT)),
+        )
+    }
 }
 
 pub fn secondary_button(ui: &mut Ui, text: impl Into<RichText>) -> Response {
@@ -388,6 +401,39 @@ mod tests {
         let definitions = FontDefinitions::default();
         assert!(family_has_cyrillic(&definitions, &FontFamily::Proportional));
         assert!(family_has_cyrillic(&definitions, &FontFamily::Monospace));
+    }
+
+    fn relative_luminance(color: Color32) -> f32 {
+        let channel = |value: u8| {
+            let c = f32::from(value) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
+        let a = relative_luminance(foreground);
+        let b = relative_luminance(background);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_colors_meet_wcag_aa_on_dark_surfaces() {
+        for surface in [CANVAS, PANEL, ELEVATED] {
+            assert!(contrast_ratio(TEXT_PRIMARY, surface) >= 4.5);
+            assert!(contrast_ratio(TEXT_SECONDARY, surface) >= 4.5);
+            assert!(contrast_ratio(TEXT_DISABLED, surface) >= 4.5);
+        }
+        for status in [SUCCESS, WARNING, ERROR, HONEY, HONEY_HOVER] {
+            assert!(contrast_ratio(status, PANEL) >= 4.5);
+            assert!(contrast_ratio(status, ELEVATED) >= 4.5);
+        }
+        assert!(contrast_ratio(CANVAS, HONEY) >= 4.5);
+        assert!(contrast_ratio(CANVAS, DEEP_HONEY) >= 4.5);
     }
 
     #[test]

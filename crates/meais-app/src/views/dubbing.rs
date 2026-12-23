@@ -1,21 +1,68 @@
 use std::path::PathBuf;
 
-use egui::{CollapsingHeader, Grid, RichText, ScrollArea, Sense, TextEdit, Vec2, WidgetInfo};
+use egui::{CollapsingHeader, RichText, ScrollArea, Sense, TextEdit, Vec2, WidgetInfo};
 use meais_dubbing::translate::spoken_duration_budgets;
 use meais_dubbing::{DubbingJobState, PipelineStage, StageArtifacts, StageStatus, PIPELINE_STAGES};
 
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, paint_icon_tinted, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
-use crate::state::DubbingViewState;
+use crate::state::{DubbingViewState, QualityPreset};
 use crate::theme::{
-    page_header, pill, section_header, show_card, BORDER, ELEVATED, ERROR, HONEY, HOVER_FILL,
-    RADIUS, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    pill, section_header, show_card, BORDER, ELEVATED, ERROR, HONEY, HOVER_FILL, RADIUS, SPACE_2,
+    SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use crate::ui::{
     drop_notice, drop_zone, empty_state, job_progress_card, DropSelection, DropTarget, EmptyState,
 };
-use crate::views::{format_duration, notice};
+use crate::views::{
+    file_name_label, folder_picker_row, format_duration, native_pick_file, notice, quality_combo,
+};
+
+fn language_code_label(code: &str) -> &'static str {
+    match code {
+        "ru" => "Русский",
+        "en" => "English",
+        "de" => "Deutsch",
+        "fr" => "Français",
+        "es" => "Español",
+        "it" => "Italiano",
+        "pt" => "Português",
+        "zh" => "中文",
+        "ja" => "日本語",
+        _ => "",
+    }
+}
+
+fn dubbing_language_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    language: Language,
+    value: &mut String,
+    allow_auto: bool,
+) {
+    let options: &[&str] = &["ru", "en", "de", "fr", "es", "it", "pt", "zh", "ja"];
+    let selected = if value.trim().is_empty() {
+        t(language, "Auto")
+    } else {
+        let native = language_code_label(value.trim());
+        if native.is_empty() {
+            value.trim()
+        } else {
+            native
+        }
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            if allow_auto {
+                ui.selectable_value(value, String::new(), t(language, "Auto"));
+            }
+            for code in options {
+                ui.selectable_value(value, (*code).to_owned(), language_code_label(code));
+            }
+        });
+}
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -23,6 +70,8 @@ pub fn show(
     state: &mut DubbingViewState,
     jobs: &mut JobsState,
     reduced_motion: bool,
+    quality_preset: &mut QualityPreset,
+    expert_mode: bool,
 ) {
     let tr = |text| t(language, text);
     let mut action = None;
@@ -31,215 +80,314 @@ pub fn show(
         .progress
         .as_ref()
         .is_some_and(|progress| progress.is_running());
-    page_header(
-        ui,
-        "Movie Dubber",
-        Some(tr("Local media translation with resumable checkpoints")),
-    );
-    ui.add_space(SPACE_2);
-    show_card(ui, |ui| {
-        ui.columns(2, |columns| {
-            columns[0].add(
-                TextEdit::singleline(&mut state.input_path)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(tr("Source video")),
-            );
-            columns[1].add(
-                TextEdit::singleline(&mut state.output_path)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("dubbed.mkv"),
-            );
-        });
-        if let Some(selection) = drop_zone(
-            ui,
-            "dubbing-media-drop",
-            language,
-            tr("Drop input media"),
-            tr("Video or audio file; multiple drops use the first supported media file"),
-            DropTarget::MediaFile,
-        ) {
-            action = Some(Action::InputDrop(selection));
-        }
-        Grid::new("dubbing-job-fields")
-            .num_columns(2)
-            .spacing([SPACE_3, SPACE_2])
-            .show(ui, |ui| {
-                ui.label(tr("Working directory"));
-                ui.add(TextEdit::singleline(&mut state.work_dir).desired_width(f32::INFINITY));
-                ui.end_row();
-                ui.label(tr("Source language"));
-                ui.add(
-                    TextEdit::singleline(&mut state.source_language)
-                        .desired_width(72.0)
-                        .hint_text(tr("Auto")),
-                );
-                ui.end_row();
-                ui.label(tr("Target language"));
-                ui.add(TextEdit::singleline(&mut state.target_language).desired_width(72.0));
-                ui.end_row();
-            });
-        if primary_icon_text_button(ui, OrbIcon::Play, tr("Run pipeline")).clicked() && !running {
-            action = Some(Action::Run);
-        }
-        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
+    ScrollArea::vertical()
+        .id_salt("dubbing-workspace-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
             ui.label(
-                RichText::new(state.probe_command().display_command())
-                    .monospace()
-                    .small()
-                    .color(TEXT_SECONDARY),
+                RichText::new(tr("Video dubbing"))
+                    .size(20.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
             );
-            crate::views::text_edit_row(
-                ui,
-                &mut state.probe_json_path,
-                tr("Existing ffprobe JSON output"),
-                |ui| {
-                    if icon_text_button(ui, OrbIcon::Folder, tr("Load probe JSON")).clicked() {
-                        action = Some(Action::Probe);
+            ui.label(
+                RichText::new(tr("Video dubbing and voice translation")).color(TEXT_SECONDARY),
+            );
+            ui.add_space(SPACE_2);
+            show_card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("Video file"));
+                    let label = file_name_label(&state.input_path)
+                        .unwrap_or_else(|| tr("No file selected").to_owned());
+                    ui.label(RichText::new(label).color(TEXT_PRIMARY).strong());
+                    if icon_text_button(ui, OrbIcon::Folder, tr("Choose video...")).clicked() {
+                        let initial = PathBuf::from(state.input_path.trim());
+                        if let Some(path) = native_pick_file(&initial, tr("Choose video...")) {
+                            state.set_input_path(path);
+                        }
                     }
-                },
-            );
-        });
-    });
-    if let Some(probe) = &state.probe {
-        ui.add_space(SPACE_2);
-        show_card(ui, |ui| {
-            section_header(
-                ui,
-                tr("Media probe"),
-                Some(&format_duration(probe.duration_ms)),
-            );
-            ui.horizontal_wrapped(|ui| {
-                pill(
+                });
+                if let Some(selection) = drop_zone(
                     ui,
-                    format!("{}: {}", tr("Video"), probe.video_streams.len()),
-                );
-                pill(
+                    "dubbing-media-drop",
+                    language,
+                    tr("Drop input media"),
+                    tr("Video or audio file; multiple drops use the first supported media file"),
+                    DropTarget::MediaFile,
+                ) {
+                    action = Some(Action::InputDrop(selection));
+                }
+                let output_path = PathBuf::from(state.output_path.trim());
+                if let Some(folder) = folder_picker_row(
                     ui,
-                    format!("{}: {}", tr("Audio"), probe.audio_streams.len()),
-                );
-                pill(
-                    ui,
-                    format!("{}: {}", tr("Subtitles"), probe.subtitle_streams.len()),
-                );
-            });
-            for stream in &probe.video_streams {
-                ui.label(format!(
-                    "V{} · {} · {}×{} · {}",
-                    stream.index,
-                    stream.codec_name,
-                    stream.width.unwrap_or(0),
-                    stream.height.unwrap_or(0),
-                    stream
-                        .frame_rate
-                        .as_deref()
-                        .unwrap_or_else(|| tr("unknown rate"))
-                ));
-            }
-            for stream in &probe.audio_streams {
-                ui.label(format!(
-                    "A{} · {} · {} {} · {} Hz · {}",
-                    stream.index,
-                    stream.codec_name,
-                    stream.channels,
-                    tr("channels"),
-                    stream.sample_rate.unwrap_or(0),
-                    stream
-                        .language
-                        .as_deref()
-                        .unwrap_or_else(|| tr("unknown language"))
-                ));
-            }
-            for stream in &probe.subtitle_streams {
-                ui.label(format!(
-                    "S{} · {} · {}",
-                    stream.index,
-                    stream.codec_name,
-                    stream
-                        .language
-                        .as_deref()
-                        .unwrap_or_else(|| tr("unknown language"))
-                ));
-            }
-        });
-    }
-    ui.add_space(SPACE_2);
-    show_card(ui, |ui| {
-        section_header(
-            ui,
-            tr("Pipeline checkpoint"),
-            Some(tr("Completed stages are preserved when resuming")),
-        );
-        let resume_stage = state.resume_stage();
-        let has_job = state.state.is_some();
-        crate::views::text_edit_row(
-            ui,
-            &mut state.checkpoint_path,
-            tr("Checkpoint JSON"),
-            |ui| {
-                if let Some(stage) = resume_stage {
-                    pill(
+                    language,
+                    tr("Output folder"),
+                    output_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new(".")),
+                ) {
+                    let name = output_path
+                        .file_name()
+                        .map(|name| name.to_os_string())
+                        .unwrap_or_else(|| "dubbed.mkv".into());
+                    state.output_path = folder.join(name).to_string_lossy().into_owned();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("Source language"));
+                    dubbing_language_combo(
                         ui,
-                        format!("{}: {}", tr("Resume at"), stage_label(language, stage)),
+                        "dubbing-source-language",
+                        language,
+                        &mut state.source_language,
+                        true,
+                    );
+                    ui.label(tr("Target language"));
+                    dubbing_language_combo(
+                        ui,
+                        "dubbing-target-language",
+                        language,
+                        &mut state.target_language,
+                        false,
+                    );
+                });
+                quality_combo(ui, "dubbing-quality-preset", language, quality_preset);
+                if *quality_preset == QualityPreset::Optimal {
+                    ui.label(
+                        RichText::new(tr("Recommended for this computer"))
+                            .small()
+                            .color(TEXT_SECONDARY),
                     );
                 }
-                if has_job {
-                    if resume_stage.is_none()
-                        && primary_icon_text_button(ui, OrbIcon::Play, tr("Run pipeline")).clicked()
+                ui.horizontal_wrapped(|ui| {
+                    let can_start = !running && !state.input_path.trim().is_empty();
+                    if ui
+                        .add_enabled_ui(can_start, |ui| {
+                            primary_icon_text_button(ui, OrbIcon::Play, tr("Start dubbing"))
+                        })
+                        .inner
+                        .clicked()
                     {
-                        action = Some(Action::Resume);
+                        action = Some(Action::Run);
                     }
-                    if icon_text_button(ui, OrbIcon::Refresh, tr("Reset job")).clicked() {
-                        action = Some(Action::Reset);
+                    if state.input_path.trim().is_empty() {
+                        ui.label(
+                            RichText::new(tr("Choose a video file to start")).color(TEXT_SECONDARY),
+                        );
                     }
+                });
+                if expert_mode {
+                    ui.separator();
+                    ui.label(tr("Working directory"));
+                    ui.add(TextEdit::singleline(&mut state.work_dir).desired_width(f32::INFINITY));
+                    if let Some(probe) = &state.probe {
+                        ui.label(format!(
+                            "{}: {}",
+                            tr("Source video"),
+                            format_duration(probe.duration_ms)
+                        ));
+                    }
+                    CollapsingHeader::new(tr("Details")).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(state.probe_command().display_command())
+                                .monospace()
+                                .small()
+                                .color(TEXT_SECONDARY),
+                        );
+                        crate::views::text_edit_row(
+                            ui,
+                            &mut state.probe_json_path,
+                            tr("Existing ffprobe JSON output"),
+                            |ui| {
+                                if icon_text_button(ui, OrbIcon::Folder, tr("Load probe JSON"))
+                                    .clicked()
+                                {
+                                    action = Some(Action::Probe);
+                                }
+                            },
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr("Output"));
+                            ui.add(
+                                TextEdit::singleline(&mut state.output_path)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    });
                 }
-                if icon_text_button(ui, OrbIcon::Save, tr("Save")).clicked() {
-                    action = Some(Action::Save);
+            });
+            if let Some(probe) = &state.probe {
+                ui.add_space(SPACE_2);
+                show_card(ui, |ui| {
+                    section_header(
+                        ui,
+                        tr("Media probe"),
+                        Some(&format_duration(probe.duration_ms)),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        pill(
+                            ui,
+                            format!("{}: {}", tr("Video"), probe.video_streams.len()),
+                        );
+                        pill(
+                            ui,
+                            format!("{}: {}", tr("Audio"), probe.audio_streams.len()),
+                        );
+                        pill(
+                            ui,
+                            format!("{}: {}", tr("Subtitles"), probe.subtitle_streams.len()),
+                        );
+                    });
+                    if expert_mode {
+                        for stream in &probe.video_streams {
+                            ui.label(format!(
+                                "V{} · {} · {}×{} · {}",
+                                stream.index,
+                                stream.codec_name,
+                                stream.width.unwrap_or(0),
+                                stream.height.unwrap_or(0),
+                                stream
+                                    .frame_rate
+                                    .as_deref()
+                                    .unwrap_or_else(|| tr("unknown rate"))
+                            ));
+                        }
+                        for stream in &probe.audio_streams {
+                            ui.label(format!(
+                                "A{} · {} · {} {} · {} Hz · {}",
+                                stream.index,
+                                stream.codec_name,
+                                stream.channels,
+                                tr("channels"),
+                                stream.sample_rate.unwrap_or(0),
+                                stream
+                                    .language
+                                    .as_deref()
+                                    .unwrap_or_else(|| tr("unknown language"))
+                            ));
+                        }
+                        for stream in &probe.subtitle_streams {
+                            ui.label(format!(
+                                "S{} · {} · {}",
+                                stream.index,
+                                stream.codec_name,
+                                stream
+                                    .language
+                                    .as_deref()
+                                    .unwrap_or_else(|| tr("unknown language"))
+                            ));
+                        }
+                    }
+                });
+            }
+            if !expert_mode {
+                if let Some(job) = &state.state {
+                    ui.add_space(SPACE_2);
+                    show_card(ui, |ui| {
+                        ui.add(
+                            egui::ProgressBar::new(job.progress_fraction())
+                                .desired_width(f32::INFINITY)
+                                .text(format!(
+                                    "{:.1}% · {}",
+                                    job.progress_percentage(),
+                                    stage_label(language, job.current_stage)
+                                )),
+                        );
+                    });
                 }
-                if icon_text_button(ui, OrbIcon::Folder, tr("Load")).clicked() {
-                    action = Some(Action::Load);
+            }
+            if expert_mode {
+                ui.add_space(SPACE_2);
+                show_card(ui, |ui| {
+                    section_header(
+                        ui,
+                        tr("Pipeline checkpoint"),
+                        Some(tr("Completed stages are preserved when resuming")),
+                    );
+                    let resume_stage = state.resume_stage();
+                    let has_job = state.state.is_some();
+                    crate::views::text_edit_row(
+                        ui,
+                        &mut state.checkpoint_path,
+                        tr("Checkpoint JSON"),
+                        |ui| {
+                            if let Some(stage) = resume_stage {
+                                pill(
+                                    ui,
+                                    format!(
+                                        "{}: {}",
+                                        tr("Resume at"),
+                                        stage_label(language, stage)
+                                    ),
+                                );
+                            }
+                            if has_job {
+                                if resume_stage.is_none()
+                                    && primary_icon_text_button(
+                                        ui,
+                                        OrbIcon::Play,
+                                        tr("Run pipeline"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::Resume);
+                                }
+                                if icon_text_button(ui, OrbIcon::Refresh, tr("Reset job")).clicked()
+                                {
+                                    action = Some(Action::Reset);
+                                }
+                            }
+                            if icon_text_button(ui, OrbIcon::Save, tr("Save")).clicked() {
+                                action = Some(Action::Save);
+                            }
+                            if icon_text_button(ui, OrbIcon::Folder, tr("Load")).clicked() {
+                                action = Some(Action::Load);
+                            }
+                        },
+                    );
+                    if let Some(selection) = drop_zone(
+                        ui,
+                        "dubbing-project-drop",
+                        language,
+                        tr("Drop a dubbing project"),
+                        tr("Checkpoint JSON; multiple drops use the first JSON file"),
+                        DropTarget::ProjectFile,
+                    ) {
+                        action = Some(Action::ProjectDrop(selection));
+                    }
+                    let selected = if let Some(job) = &state.state {
+                        ui.add(
+                            egui::ProgressBar::new(job.progress_fraction())
+                                .desired_width(f32::INFINITY)
+                                .text(format!(
+                                    "{:.1}% · {:?}",
+                                    job.progress_percentage(),
+                                    stage_label(language, job.current_stage)
+                                )),
+                        );
+                        ui.add_space(SPACE_2);
+                        let selected = stage_stepper(ui, language, job, state.selected_stage);
+                        ui.add_space(SPACE_2);
+                        stage_details(ui, language, job, selected.unwrap_or(state.selected_stage));
+                        selected
+                    } else {
+                        None
+                    };
+                    if let Some(stage) = selected {
+                        state.select_stage(stage);
+                    }
+                });
+            }
+            if let Some(progress) = &jobs.dubbing.progress {
+                ui.add_space(SPACE_2);
+                if job_progress_card(ui, language, progress, reduced_motion) {
+                    jobs.cancel_dubbing();
                 }
-            },
-        );
-        if let Some(selection) = drop_zone(
-            ui,
-            "dubbing-project-drop",
-            language,
-            tr("Drop a dubbing project"),
-            tr("Checkpoint JSON; multiple drops use the first JSON file"),
-            DropTarget::ProjectFile,
-        ) {
-            action = Some(Action::ProjectDrop(selection));
-        }
-        let selected = if let Some(job) = &state.state {
-            ui.add(
-                egui::ProgressBar::new(job.progress_fraction())
-                    .desired_width(f32::INFINITY)
-                    .text(format!(
-                        "{:.1}% · {:?}",
-                        job.progress_percentage(),
-                        stage_label(language, job.current_stage)
-                    )),
-            );
-            ui.add_space(SPACE_2);
-            let selected = stage_stepper(ui, language, job, state.selected_stage);
-            ui.add_space(SPACE_2);
-            stage_details(ui, language, job, selected.unwrap_or(state.selected_stage));
-            selected
-        } else {
-            None
-        };
-        if let Some(stage) = selected {
-            state.select_stage(stage);
-        }
-    });
-    if let Some(progress) = &jobs.dubbing.progress {
-        ui.add_space(SPACE_2);
-        if job_progress_card(ui, language, progress, reduced_motion) {
-            jobs.cancel_dubbing();
-        }
-    }
-    transcript_editor(ui, language, state, &mut action);
-    notice(ui, language, &state.notice);
+            }
+            if expert_mode {
+                transcript_editor(ui, language, state, &mut action);
+            }
+            notice(ui, language, &state.notice);
+        });
     match action {
         Some(Action::InputDrop(selection)) => {
             let notice = drop_notice(language, &selection, tr("media file"));
@@ -264,7 +412,15 @@ pub fn show(
         Some(Action::Load) => state.load_checkpoint(),
         Some(Action::Save) => state.save_checkpoint(),
         Some(Action::Reset) => state.create_job(),
-        Some(Action::Run) | Some(Action::Resume) => {
+        Some(Action::Run) => {
+            state.apply_quality_preset(*quality_preset);
+            state.state = None;
+            if let Err(error) = state.start_pipeline(jobs) {
+                state.notice = Some(error);
+            }
+        }
+        Some(Action::Resume) => {
+            state.apply_quality_preset(*quality_preset);
             if let Err(error) = state.start_pipeline(jobs) {
                 state.notice = Some(error);
             }
