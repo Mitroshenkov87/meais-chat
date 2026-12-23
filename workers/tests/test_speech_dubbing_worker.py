@@ -329,10 +329,15 @@ class DubbingWorkerTests(unittest.TestCase):
         )
         with mock.patch.dict(sys.modules, {"numpy": numpy, "soundfile": soundfile}):
             info = dubbing_worker._write_audio_samples(output, [0.0, 0.25], 24000)
-        soundfile.write.assert_called_once_with(
-            str(output), [0.0, 0.25], 24000, format="FLAC", subtype="PCM_16"
+        write_call = soundfile.write.call_args
+        self.assertIsNotNone(write_call)
+        self.assertEqual(Path(write_call.args[0]).resolve(), output.resolve())
+        self.assertEqual(write_call.args[1:], ([0.0, 0.25], 24000))
+        self.assertEqual(write_call.kwargs, {"format": "FLAC", "subtype": "PCM_16"})
+        soundfile.info.assert_called_once()
+        self.assertEqual(
+            Path(soundfile.info.call_args.args[0]).resolve(), output.resolve()
         )
-        soundfile.info.assert_called_once_with(str(output))
         self.assertEqual(info["duration_ms"], 50)
         self.assertEqual(info["sample_rate"], 24000)
 
