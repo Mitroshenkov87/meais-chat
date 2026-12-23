@@ -325,7 +325,12 @@ mod tests {
             (12 * 1024, 32 * 1024, 12.0, VramTier::Below16),
             (VRAM_16_GIB_MB, 64 * 1024, 16.0, VramTier::From16To23),
             (VRAM_24_MIN_MB - 1, 64 * 1024, 22.0, VramTier::From16To23),
-            (VRAM_24_MIN_MB, BF16_RAM_MIN_MB - 1, 22.5, VramTier::AtLeast24),
+            (
+                VRAM_24_MIN_MB,
+                BF16_RAM_MIN_MB - 1,
+                22.5,
+                VramTier::AtLeast24,
+            ),
             (24 * 1024, BF16_RAM_MIN_MB, 24.0, VramTier::AtLeast24),
         ] {
             let recommendation = recommend_for_vram(vram_mb, ram_mb);
@@ -334,7 +339,10 @@ mod tests {
             let automatic = generation_preset(hw_tier, budget_gib, ram_mb as f64 / 1024.0, &[]);
             assert_eq!(recommendation.image_model_id, automatic.model_id);
             assert_eq!(recommendation.image_precision, automatic.precision);
-            assert!(!matches!(recommendation.image_precision.as_str(), "fp32" | "float32"));
+            assert!(!matches!(
+                recommendation.image_precision.as_str(),
+                "fp32" | "float32"
+            ));
 
             let mut job = CanvasJobSpec::new("a portrait");
             job.base_model_id = recommendation.image_model_id.clone();

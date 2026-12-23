@@ -736,7 +736,9 @@ mod tests {
         assert_eq!(stereo_output.frame_count(), mono_output.frame_count());
         for (frame, expected) in stereo_output
             .samples
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(mono_output.samples)
         {
             assert!((frame[0] - expected).abs() < 1e-6);

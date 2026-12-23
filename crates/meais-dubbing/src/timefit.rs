@@ -51,15 +51,22 @@ pub struct TimeFitPlan {
 
 impl TimeFitPlan {
     pub fn get(&self, line_id: usize) -> Option<&PlacedLine> {
-        self.placements.iter().find(|placement| placement.line_id == line_id)
+        self.placements
+            .iter()
+            .find(|placement| placement.line_id == line_id)
     }
 
     pub fn is_complete(&self) -> bool {
-        self.placements.iter().all(|placement| !placement.needs_retry())
+        self.placements
+            .iter()
+            .all(|placement| !placement.needs_retry())
     }
 
     pub fn count(&self, verdict: FitVerdict) -> usize {
-        self.placements.iter().filter(|placement| placement.verdict == verdict).count()
+        self.placements
+            .iter()
+            .filter(|placement| placement.verdict == verdict)
+            .count()
     }
 }
 
@@ -224,11 +231,7 @@ pub fn slot_for(line: &ScriptLine, lines: &[ScriptLine], total_sec: Option<f64>)
         + EARLY_START_SEC
 }
 
-pub fn best_take(
-    durations: &[f64],
-    slot_sec: f64,
-    completeness: Option<&[f64]>,
-) -> Option<usize> {
+pub fn best_take(durations: &[f64], slot_sec: f64, completeness: Option<&[f64]>) -> Option<usize> {
     if durations.is_empty() || completeness.is_some_and(|scores| scores.len() != durations.len()) {
         return None;
     }
@@ -267,7 +270,8 @@ pub fn best_take(
                 .then_with(|| durations[*right].total_cmp(&durations[*left]))
         });
     }
-    near.into_iter().min_by(|left, right| durations[*left].total_cmp(&durations[*right]))
+    near.into_iter()
+        .min_by(|left, right| durations[*left].total_cmp(&durations[*right]))
 }
 
 pub fn build_atempo_chain(rate: f64) -> Result<String> {
@@ -393,7 +397,10 @@ mod tests {
         let plan = plan_timefit(&lines, &durations, &config(), Some(7.0)).expect("plan");
         assert_eq!(plan.get(1).expect("line").verdict, FitVerdict::Fits);
         assert_eq!(plan.get(2).expect("line").verdict, FitVerdict::Shifted);
-        assert!(matches!(plan.get(3).expect("line").verdict, FitVerdict::Shifted | FitVerdict::Stretched));
+        assert!(matches!(
+            plan.get(3).expect("line").verdict,
+            FitVerdict::Shifted | FitVerdict::Stretched
+        ));
         assert_eq!(plan.get(4).expect("line").verdict, FitVerdict::TooLong);
         assert_eq!(plan.get(4).expect("line").stretch_rate, 1.25);
         assert!(!plan.is_complete());
@@ -405,25 +412,49 @@ mod tests {
     #[test]
     fn starts_earlier_only_within_safe_limits() {
         let lines = vec![line(1, 1.0, 2.2, "A much longer line")];
-        let plan = plan_timefit(&lines, &BTreeMap::from([(1, 1.3)]), &config(), Some(2.2)).expect("plan");
-        assert!((plan.placements[0].start_sec - 0.84).abs() < 1e-6, "{:?}", plan.placements[0]);
+        let plan =
+            plan_timefit(&lines, &BTreeMap::from([(1, 1.3)]), &config(), Some(2.2)).expect("plan");
+        assert!(
+            (plan.placements[0].start_sec - 0.84).abs() < 1e-6,
+            "{:?}",
+            plan.placements[0]
+        );
         assert_eq!(plan.placements[0].verdict, FitVerdict::Shifted);
         let tight = TimeFitConfig {
             max_shift_ms: 0,
             ..config()
         };
-        let plan = plan_timefit(&lines, &BTreeMap::from([(1, 3.0)]), &tight, Some(2.0)).expect("plan");
+        let plan =
+            plan_timefit(&lines, &BTreeMap::from([(1, 3.0)]), &tight, Some(2.0)).expect("plan");
         assert!(plan.placements[0].start_sec >= 1.0);
     }
 
     #[test]
     fn short_interjections_use_following_pauses() {
-        let lines = vec![line(1, 0.0, 0.36, "Whoa!"), line(2, 1.4, 2.2, "Next words here")];
-        let plan = plan_timefit(&lines, &BTreeMap::from([(1, 0.9), (2, 0.6)]), &config(), Some(4.0)).expect("plan");
+        let lines = vec![
+            line(1, 0.0, 0.36, "Whoa!"),
+            line(2, 1.4, 2.2, "Next words here"),
+        ];
+        let plan = plan_timefit(
+            &lines,
+            &BTreeMap::from([(1, 0.9), (2, 0.6)]),
+            &config(),
+            Some(4.0),
+        )
+        .expect("plan");
         assert_ne!(plan.get(1).expect("line").verdict, FitVerdict::TooLong);
         assert_eq!(plan.get(1).expect("line").stretch_rate, 1.0);
-        let tight = vec![line(1, 0.0, 0.36, "Yes!"), line(2, 0.45, 1.2, "Go now please")];
-        let plan = plan_timefit(&tight, &BTreeMap::from([(1, 2.0), (2, 0.5)]), &config(), Some(3.0)).expect("plan");
+        let tight = vec![
+            line(1, 0.0, 0.36, "Yes!"),
+            line(2, 0.45, 1.2, "Go now please"),
+        ];
+        let plan = plan_timefit(
+            &tight,
+            &BTreeMap::from([(1, 2.0), (2, 0.5)]),
+            &config(),
+            Some(3.0),
+        )
+        .expect("plan");
         assert_eq!(plan.get(1).expect("line").verdict, FitVerdict::TooLong);
     }
 
@@ -431,7 +462,10 @@ mod tests {
     fn rejects_invalid_durations_and_rates() {
         let lines = vec![line(1, 0.0, 1.0, "Hello")];
         assert!(plan_timefit(&lines, &BTreeMap::from([(1, 0.0)]), &config(), None).is_err());
-        assert!(plan_timefit(&lines, &BTreeMap::new(), &config(), None).expect("empty").placements.is_empty());
+        assert!(plan_timefit(&lines, &BTreeMap::new(), &config(), None)
+            .expect("empty")
+            .placements
+            .is_empty());
         let invalid = TimeFitConfig {
             min_rate: 2.0,
             max_rate: 1.0,
@@ -452,9 +486,18 @@ mod tests {
     #[test]
     fn atempo_chain_decomposes_extreme_factors() {
         assert_eq!(build_atempo_chain(1.0).expect("chain"), "atempo=1.000000");
-        assert_eq!(build_atempo_chain(4.0).expect("chain"), "atempo=2.000000,atempo=2.000000");
-        assert_eq!(build_atempo_chain(0.25).expect("chain"), "atempo=0.500000,atempo=0.500000");
-        assert_eq!(build_atempo_chain(2.5).expect("chain"), "atempo=2.000000,atempo=1.250000");
+        assert_eq!(
+            build_atempo_chain(4.0).expect("chain"),
+            "atempo=2.000000,atempo=2.000000"
+        );
+        assert_eq!(
+            build_atempo_chain(0.25).expect("chain"),
+            "atempo=0.500000,atempo=0.500000"
+        );
+        assert_eq!(
+            build_atempo_chain(2.5).expect("chain"),
+            "atempo=2.000000,atempo=1.250000"
+        );
         assert!(build_atempo_chain(0.0).is_err());
         assert!(build_atempo_chain(f64::NAN).is_err());
     }
@@ -462,8 +505,14 @@ mod tests {
     #[test]
     fn command_uses_filter_chain_and_output_paths() {
         let command = time_stretch_command("ffmpeg", "in.wav", "out.wav", 2.5).expect("command");
-        let args: Vec<_> = command.argv.iter().map(|arg| arg.to_string_lossy()).collect();
-        assert!(args.windows(2).any(|pair| pair == ["-filter:a", "atempo=2.000000,atempo=1.250000"]));
+        let args: Vec<_> = command
+            .argv
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-filter:a", "atempo=2.000000,atempo=1.250000"]));
         assert_eq!(args.last().map(AsRef::as_ref), Some("out.wav"));
     }
 
@@ -472,7 +521,16 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let input = directory.path().join("in.wav");
         let output = directory.path().join("nested/out.wav");
-        write_wav(&input, &WavAudio::new((0..1_000).map(|index| index as f32 / 1_000.0).collect(), 1_000, 1).expect("audio")).expect("write");
+        write_wav(
+            &input,
+            &WavAudio::new(
+                (0..1_000).map(|index| index as f32 / 1_000.0).collect(),
+                1_000,
+                1,
+            )
+            .expect("audio"),
+        )
+        .expect("write");
         time_stretch_wav_pure_rust(&input, &output, 2.0).expect("stretch");
         let stretched = read_wav(output).expect("read");
         assert_eq!(stretched.frame_count(), 500);

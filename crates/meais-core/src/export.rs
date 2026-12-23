@@ -620,7 +620,14 @@ mod tests {
         let report = export_project(&request).expect("export project");
         let mut archive = ZipArchive::new(File::open(&output).expect("open archive")).unwrap();
         let mut names = (0..archive.len())
-            .map(|index| archive.by_index(index).unwrap().name().unwrap().into_owned())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(

@@ -93,7 +93,11 @@ pub struct ExportRunResult {
 }
 
 pub fn discover_ffmpeg() -> Option<PathBuf> {
-    let program = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let program = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     if let Some(path) = env::var_os("PATH") {
         for directory in env::split_paths(&path) {
             let candidate = directory.join(program);
@@ -154,16 +158,21 @@ pub fn execute_chapter_export(
     options.validate()?;
     let output = output.as_ref();
     if output.as_os_str().is_empty() {
-        return Err(BooksError::invalid_input("audio export", "output path is required"));
+        return Err(BooksError::invalid_input(
+            "audio export",
+            "output path is required",
+        ));
     }
     if chapters.is_empty() {
-        return Err(BooksError::invalid_input("audio export", "at least one chapter is required"));
+        return Err(BooksError::invalid_input(
+            "audio export",
+            "at least one chapter is required",
+        ));
     }
     let (joined, markers) = assemble_chapters(chapters, &options)?;
     if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            BooksError::io(format!("creating {}", parent.display()), error)
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
     }
     let used_ffmpeg = format != ExportFormat::Wav;
     let duration_ms = joined.duration_ms();
@@ -181,14 +190,7 @@ pub fn execute_chapter_export(
                 format.extension()
             ))
         })?;
-        run_ffmpeg(
-            &ffmpeg,
-            &joined,
-            &markers,
-            output,
-            format,
-            &options,
-        )?;
+        run_ffmpeg(&ffmpeg, &joined, &markers, output, format, &options)?;
     }
     let bytes_written = fs::metadata(output)
         .map_err(|error| BooksError::io(format!("inspecting {}", output.display()), error))?
@@ -252,12 +254,7 @@ fn assemble_chapters(
             clips.push(read_wav(path)?);
         }
         let gaps = vec![options.paragraph_silence_ms; clips.len().saturating_sub(1)];
-        let chapter_audio = concat_buffers(
-            &clips,
-            &gaps,
-            options.sample_rate,
-            options.channels,
-        )?;
+        let chapter_audio = concat_buffers(&clips, &gaps, options.sample_rate, options.channels)?;
         output.samples.extend(chapter_audio.samples);
         markers.push(ChapterMarker {
             chapter_id: Uuid::new_v4(),
@@ -320,16 +317,24 @@ fn run_ffmpeg(
             command.args(["-c:a", "flac"]);
         }
         ExportFormat::M4b => {
-            command.args(["-c:a", "aac", "-b:a", "128k", "-f", "ipod", "-movflags", "+faststart"]);
+            command.args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-f",
+                "ipod",
+                "-movflags",
+                "+faststart",
+            ]);
         }
         ExportFormat::Wav => unreachable!("WAV export does not invoke ffmpeg"),
     }
     let result = command.arg(output).output();
     let _ = fs::remove_file(&temporary_wav);
     let _ = fs::remove_file(&metadata);
-    let process = result.map_err(|error| {
-        BooksError::io(format!("running ffmpeg {}", ffmpeg.display()), error)
-    })?;
+    let process = result
+        .map_err(|error| BooksError::io(format!("running ffmpeg {}", ffmpeg.display()), error))?;
     if !process.status.success() {
         let _ = fs::remove_file(output);
         return Err(BooksError::InvalidState(format!(
@@ -350,7 +355,10 @@ pub fn ffmetadata(markers: &[ChapterMarker]) -> String {
     let mut output = String::from(";FFMETADATA1\n");
     for marker in markers {
         output.push_str("[CHAPTER]\nTIMEBASE=1/1000\n");
-        output.push_str(&format!("START={}\nEND={}\n", marker.start_ms, marker.end_ms));
+        output.push_str(&format!(
+            "START={}\nEND={}\n",
+            marker.start_ms, marker.end_ms
+        ));
         output.push_str(&format!("title={}\n", escape_ffmetadata(&marker.title)));
     }
     output

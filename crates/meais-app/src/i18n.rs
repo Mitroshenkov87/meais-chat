@@ -221,7 +221,8 @@ fn dynamic_message(english: &str) -> Option<String> {
     {
         return Some(format!("Файлов проиндексировано: {count}"));
     }
-    if let Some(rest) = english.strip_prefix("Batch plan preview only (no output files written): ") {
+    if let Some(rest) = english.strip_prefix("Batch plan preview only (no output files written): ")
+    {
         if let Some((planned, skipped)) = rest
             .split_once(" planned, ")
             .and_then(|(left, right)| right.strip_suffix(" skipped").map(|right| (left, right)))
@@ -301,12 +302,14 @@ fn dynamic_message(english: &str) -> Option<String> {
     if let Some(count) = english.strip_suffix(" checkpoint(s)") {
         return Some(format!("контрольных точек: {count}"));
     }
-    if let Some(rest) = english.strip_prefix("Enlarge plan preview only (no output file written): ") {
+    if let Some(rest) = english.strip_prefix("Enlarge plan preview only (no output file written): ")
+    {
         return Some(format!(
             "Только предпросмотр плана увеличения (файл результата не записан): {rest}"
         ));
     }
-    if let Some(rest) = english.strip_prefix("Clarity plan preview only (no output file written): ") {
+    if let Some(rest) = english.strip_prefix("Clarity plan preview only (no output file written): ")
+    {
         return Some(format!(
             "Только предпросмотр плана восстановления (файл результата не записан): {rest}"
         ));
@@ -1280,7 +1283,11 @@ mod tests {
             "Preview plan: image",
             "Preview playback",
         ] {
-            assert_ne!(t(Language::Russian, label), label, "untranslated label: {label}");
+            assert_ne!(
+                t(Language::Russian, label),
+                label,
+                "untranslated label: {label}"
+            );
         }
         for notice in [
             "Enlarge plan preview only (no output file written): 4× · /tmp/a.png",
@@ -1292,7 +1299,10 @@ mod tests {
         ] {
             let russian = message(Language::Russian, notice);
             assert_ne!(russian, notice, "untranslated notice: {notice}");
-            assert!(russian.contains("предпросмотр"), "unexpected Russian text: {russian}");
+            assert!(
+                russian.contains("предпросмотр"),
+                "unexpected Russian text: {russian}"
+            );
         }
     }
 

@@ -160,7 +160,11 @@ pub fn apply_colour_frame(
     white_balance: bool,
     levels: bool,
 ) -> Result<RgbFrame> {
-    let mut image: Vec<f32> = frame.pixels.iter().map(|value| *value as f32 / 255.0).collect();
+    let mut image: Vec<f32> = frame
+        .pixels
+        .iter()
+        .map(|value| *value as f32 / 255.0)
+        .collect();
     apply_colour_float(&mut image, stats, white_balance, levels);
     RgbFrame::new(
         frame.width,
@@ -198,7 +202,11 @@ pub fn unsharp(frame: &RgbFrame, amount: f32) -> Result<RgbFrame> {
     if amount <= 0.0 {
         return Ok(frame.clone());
     }
-    let image: Vec<f32> = frame.pixels.iter().map(|value| *value as f32 / 255.0).collect();
+    let image: Vec<f32> = frame
+        .pixels
+        .iter()
+        .map(|value| *value as f32 / 255.0)
+        .collect();
     let sharpened = unsharp_float(&image, frame.width, frame.height, amount);
     RgbFrame::new(
         frame.width,
@@ -236,7 +244,11 @@ pub fn post_frame(
     levels: bool,
     sharpen: f32,
 ) -> Result<RgbFrame> {
-    let mut image: Vec<f32> = frame.pixels.iter().map(|value| *value as f32 / 255.0).collect();
+    let mut image: Vec<f32> = frame
+        .pixels
+        .iter()
+        .map(|value| *value as f32 / 255.0)
+        .collect();
     apply_colour_float(&mut image, stats, white_balance, levels);
     if sharpen > 0.0 {
         image = unsharp_float(&image, frame.width, frame.height, sharpen);

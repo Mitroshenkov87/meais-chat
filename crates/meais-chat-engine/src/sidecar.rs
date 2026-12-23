@@ -155,7 +155,9 @@ async fn detect_vram_capacity(config: &SidecarConfig) -> Option<VramCapacity> {
     if gpu.total_vram_mb == 0 {
         return None;
     }
-    let free_mb = config_free_mb.unwrap_or(gpu.free_vram_mb).min(gpu.total_vram_mb);
+    let free_mb = config_free_mb
+        .unwrap_or(gpu.free_vram_mb)
+        .min(gpu.total_vram_mb);
     Some(VramCapacity {
         free_gb: free_mb as f64 / 1024.0,
         total_gb: gpu.total_vram_mb as f64 / 1024.0,
@@ -239,8 +241,7 @@ impl LlamaSidecar {
     }
 
     pub async fn start(&mut self, model_id: &str) -> Result<()> {
-        if self.status == SidecarStatus::Ready
-            && self.active_model_id.as_deref() == Some(model_id)
+        if self.status == SidecarStatus::Ready && self.active_model_id.as_deref() == Some(model_id)
         {
             return Ok(());
         }
@@ -341,11 +342,7 @@ impl LlamaSidecar {
         let previous = {
             let mut park = model_park.lock().await;
             let previous = park.reservation(model_id).cloned();
-            park.reserve(
-                model_id,
-                self.config.vram_estimate_mb,
-                50,
-            )?;
+            park.reserve(model_id, self.config.vram_estimate_mb, 50)?;
             previous
         };
         self.park_reservation = Some(ParkReservation {
@@ -386,8 +383,10 @@ impl LlamaSidecar {
                     return Ok(());
                 }
             }
-            sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())))
-                .await;
+            sleep(
+                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
         }
     }
 
@@ -405,13 +404,8 @@ impl LlamaSidecar {
         model_id: &str,
         timeout: Duration,
     ) -> Result<GpuLockGuard> {
-        let metadata = GpuLockMetadata::new(
-            "meais-chat",
-            "chat",
-            model_id,
-            config.vram_estimate_mb,
-            50,
-        );
+        let metadata =
+            GpuLockMetadata::new("meais-chat", "chat", model_id, config.vram_estimate_mb, 50);
         Ok(GpuLockGuard::acquire(paths.gpu_lock_file(), metadata, timeout).await?)
     }
 
@@ -690,7 +684,10 @@ mod tests {
         bytes.extend_from_slice(&5_u64.to_le_bytes());
         bytes.extend_from_slice(b"llama");
         std::fs::write(&gguf_path, &bytes).expect("write gguf");
-        assert_eq!(model_weight_gb(&gguf_path, 9216), bytes.len() as f64 / (1024.0 * 1024.0 * 1024.0));
+        assert_eq!(
+            model_weight_gb(&gguf_path, 9216),
+            bytes.len() as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
         assert_eq!(block_and_experts(&gguf_path), (0, 0));
         assert_eq!(model_weight_gb(&dir.0.join("missing.gguf"), 8192), 8.0);
         let _ = std::fs::remove_dir_all(&dir.0);

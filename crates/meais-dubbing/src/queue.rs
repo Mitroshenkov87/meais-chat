@@ -1,4 +1,7 @@
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -116,13 +119,19 @@ impl DubJobQueue {
 
     pub fn save_as(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|error| DubbingError::io(format!("creating {}", parent.display()), error))?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                DubbingError::io(format!("creating {}", parent.display()), error)
+            })?;
         }
         let temporary = path.with_file_name(format!(
             ".{}.{}.tmp",
-            path.file_name().and_then(|name| name.to_str()).unwrap_or("dub-queue.json"),
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("dub-queue.json"),
             Uuid::new_v4().simple()
         ));
         let payload = serde_json::to_string_pretty(self)? + "\n";
@@ -130,7 +139,10 @@ impl DubJobQueue {
             .map_err(|error| DubbingError::io(format!("writing {}", temporary.display()), error))?;
         if let Err(error) = fs::rename(&temporary, path) {
             let _ = fs::remove_file(&temporary);
-            return Err(DubbingError::io(format!("publishing {}", path.display()), error));
+            return Err(DubbingError::io(
+                format!("publishing {}", path.display()),
+                error,
+            ));
         }
         Ok(())
     }
@@ -149,7 +161,11 @@ impl DubJobQueue {
         output_path: Option<PathBuf>,
     ) -> bool {
         let path = absolute_path(path.into());
-        if self.items.iter().any(|item| item.path == path && item.status.is_active()) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.path == path && item.status.is_active())
+        {
             return false;
         }
         let mut item = DubQueueItem::new(path);
@@ -167,7 +183,11 @@ impl DubJobQueue {
     }
 
     pub fn reorder(&mut self, id_or_path: &str, new_index: usize) -> bool {
-        let Some(index) = self.items.iter().position(|item| matches_item(item, id_or_path)) else {
+        let Some(index) = self
+            .items
+            .iter()
+            .position(|item| matches_item(item, id_or_path))
+        else {
             return false;
         };
         let item = self.items.remove(index);
@@ -227,12 +247,17 @@ impl DubJobQueue {
     }
 
     pub fn running(&self) -> Option<&DubQueueItem> {
-        self.items.iter().find(|item| item.status == DubQueueStatus::Running)
+        self.items
+            .iter()
+            .find(|item| item.status == DubQueueStatus::Running)
     }
 
     pub fn mark_complete(&mut self, id_or_path: &str) -> bool {
         self.mutate_active(id_or_path, |item| {
-            if matches!(item.status, DubQueueStatus::Running | DubQueueStatus::Paused) {
+            if matches!(
+                item.status,
+                DubQueueStatus::Running | DubQueueStatus::Paused
+            ) {
                 item.status = DubQueueStatus::Completed;
                 item.error = None;
                 true
@@ -245,7 +270,10 @@ impl DubJobQueue {
     pub fn mark_failed(&mut self, id_or_path: &str, error: impl Into<String>) -> bool {
         let error = error.into();
         self.mutate_active(id_or_path, |item| {
-            if matches!(item.status, DubQueueStatus::Running | DubQueueStatus::Paused) {
+            if matches!(
+                item.status,
+                DubQueueStatus::Running | DubQueueStatus::Paused
+            ) {
                 item.status = DubQueueStatus::Failed;
                 item.error = Some(error);
                 true
@@ -267,10 +295,17 @@ impl DubJobQueue {
     }
 
     pub fn retry(&mut self, id_or_path: &str) -> bool {
-        let Some(item) = self.items.iter_mut().find(|item| matches_item(item, id_or_path)) else {
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| matches_item(item, id_or_path))
+        else {
             return false;
         };
-        if !matches!(item.status, DubQueueStatus::Failed | DubQueueStatus::Cancelled) {
+        if !matches!(
+            item.status,
+            DubQueueStatus::Failed | DubQueueStatus::Cancelled
+        ) {
             return false;
         }
         item.status = DubQueueStatus::Queued;
@@ -280,7 +315,10 @@ impl DubJobQueue {
     }
 
     pub fn waiting(&self) -> usize {
-        self.items.iter().filter(|item| item.status == DubQueueStatus::Queued).count()
+        self.items
+            .iter()
+            .filter(|item| item.status == DubQueueStatus::Queued)
+            .count()
     }
 
     pub fn summary(&self) -> QueueSummary {
@@ -306,7 +344,11 @@ impl DubJobQueue {
         id_or_path: &str,
         mutate: impl FnOnce(&mut DubQueueItem) -> bool,
     ) -> bool {
-        let Some(item) = self.items.iter_mut().find(|item| matches_item(item, id_or_path)) else {
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| matches_item(item, id_or_path))
+        else {
             return false;
         };
         let changed = mutate(item);
@@ -318,9 +360,8 @@ impl DubJobQueue {
 
     fn normalize(&mut self) {
         let mut running = false;
-        self.items.retain(|item| {
-            !item.id.is_empty() && !item.path.as_os_str().is_empty()
-        });
+        self.items
+            .retain(|item| !item.id.is_empty() && !item.path.as_os_str().is_empty());
         for item in &mut self.items {
             if item.status == DubQueueStatus::Running {
                 if running {
@@ -372,7 +413,10 @@ mod tests {
         let second_id = queue.items[1].id.clone();
         assert_eq!(queue.start_next().as_deref(), Some(first_id.as_str()));
         assert!(queue.start_next().is_none());
-        assert_eq!(queue.running().expect("running").path, fs::canonicalize(&first).expect("canonical first"));
+        assert_eq!(
+            queue.running().expect("running").path,
+            fs::canonicalize(&first).expect("canonical first")
+        );
         assert!(queue.mark_failed(&first_id, "decode failed"));
         assert_eq!(queue.items[0].error.as_deref(), Some("decode failed"));
         assert!(queue.retry(&first_id));

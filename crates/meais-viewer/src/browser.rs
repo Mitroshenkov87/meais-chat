@@ -203,7 +203,9 @@ impl FolderIndex {
             match FolderEntry::from_path(item.path().to_path_buf(), options.read_dimensions) {
                 Ok(entry) => {
                     if options.include_videos
-                        || entry.format.is_none_or(|format| format.class() != MediaClass::Video)
+                        || entry
+                            .format
+                            .is_none_or(|format| format.class() != MediaClass::Video)
                     {
                         entries.push(entry);
                     }
@@ -244,7 +246,9 @@ impl FolderIndex {
     }
 
     pub fn visible_entries(&self) -> impl Iterator<Item = &FolderEntry> {
-        self.visible.iter().filter_map(|index| self.entries.get(*index))
+        self.visible
+            .iter()
+            .filter_map(|index| self.entries.get(*index))
     }
 
     pub fn entry(&self, visible_index: usize) -> Option<&FolderEntry> {
@@ -616,7 +620,11 @@ mod tests {
     fn natural_sort_handles_numeric_runs() {
         let mut index = FolderIndex::from_entries(
             ".",
-            vec![entry("image10.png", 1), entry("image2.png", 2), entry("image1.png", 3)],
+            vec![
+                entry("image10.png", 1),
+                entry("image2.png", 2),
+                entry("image1.png", 3),
+            ],
         );
         index.sort().expect("sorting");
         let names: Vec<_> = index
@@ -639,9 +647,18 @@ mod tests {
             })
             .expect("filter");
         assert_eq!(index.visible_len(), 2);
-        assert_eq!(index.previous().map(|entry| entry.file_name.as_str()), Some("c.png"));
-        assert_eq!(index.previous().map(|entry| entry.file_name.as_str()), Some("b.png"));
-        assert_eq!(index.next().map(|entry| entry.file_name.as_str()), Some("c.png"));
+        assert_eq!(
+            index.previous().map(|entry| entry.file_name.as_str()),
+            Some("c.png")
+        );
+        assert_eq!(
+            index.previous().map(|entry| entry.file_name.as_str()),
+            Some("b.png")
+        );
+        assert_eq!(
+            index.next().map(|entry| entry.file_name.as_str()),
+            Some("c.png")
+        );
         index.clear_filter();
         assert_eq!(index.visible_len(), 3);
     }
@@ -650,21 +667,30 @@ mod tests {
     fn sorting_and_windows_keep_selection_stable() {
         let mut index = FolderIndex::from_entries(
             ".",
-            (0..10).map(|number| entry(&format!("{number}.png"), number)).collect(),
+            (0..10)
+                .map(|number| entry(&format!("{number}.png"), number))
+                .collect(),
         );
         index.select_path("5.png");
         index
             .set_sort(SortOrder::Size, SortDirection::Descending)
             .expect("sort");
-        assert_eq!(index.selected().map(|entry| entry.file_name.as_str()), Some("5.png"));
+        assert_eq!(
+            index.selected().map(|entry| entry.file_name.as_str()),
+            Some("5.png")
+        );
         let window = index.thumbnail_window(4);
         assert_eq!(window.indices.len(), 4);
-        assert!(window.indices.contains(&index.selected_index().expect("selection")));
+        assert!(window
+            .indices
+            .contains(&index.selected_index().expect("selection")));
     }
 
     #[test]
     fn thumbnail_cache_evicts_the_least_recently_used_item() {
-        let key = |name: &str| ThumbnailCacheKey { digest: name.into() };
+        let key = |name: &str| ThumbnailCacheKey {
+            digest: name.into(),
+        };
         let thumbnail = || super::CachedThumbnail {
             width: 1,
             height: 1,
@@ -703,6 +729,8 @@ mod tests {
         )
         .expect("large key");
         assert_ne!(small, large);
-        assert!(small.disk_path(directory.path()).ends_with(format!("{}.rgba", small.digest)));
+        assert!(small
+            .disk_path(directory.path())
+            .ends_with(format!("{}.rgba", small.digest)));
     }
 }

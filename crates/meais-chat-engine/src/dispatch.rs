@@ -98,9 +98,9 @@ impl CrossTabDispatcher {
             provenance_id,
             created_at: Utc::now(),
         };
-        self.sender.send(dispatch.clone()).map_err(|_| {
-            ChatEngineError::Dispatch("the cross-tab receiver is closed".into())
-        })?;
+        self.sender
+            .send(dispatch.clone())
+            .map_err(|_| ChatEngineError::Dispatch("the cross-tab receiver is closed".into()))?;
         Ok(dispatch)
     }
 
@@ -109,11 +109,7 @@ impl CrossTabDispatcher {
     }
 
     pub fn try_next(&self) -> Option<CrossTabDispatch> {
-        self.receiver
-            .try_lock()
-            .ok()?
-            .try_recv()
-            .ok()
+        self.receiver.try_lock().ok()?.try_recv().ok()
     }
 }
 

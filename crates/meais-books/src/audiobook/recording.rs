@@ -46,14 +46,18 @@ pub struct SpeechRun {
 
 impl SpeechRun {
     pub fn duration_ms(self, sample_rate: u32) -> u64 {
-        ((self.end_frame - self.start_frame) as u128 * 1_000 / u128::from(sample_rate.max(1))) as u64
+        ((self.end_frame - self.start_frame) as u128 * 1_000 / u128::from(sample_rate.max(1)))
+            as u64
     }
 }
 
 pub fn frame_rms_dbfs(audio: &AudioBuffer, frame_ms: u64) -> Result<Vec<f32>> {
     audio.validate()?;
     if frame_ms == 0 {
-        return Err(BooksError::invalid_input("recording analysis", "frame duration must be positive"));
+        return Err(BooksError::invalid_input(
+            "recording analysis",
+            "frame duration must be positive",
+        ));
     }
     let hop = (audio.sample_rate as u64 * frame_ms / 1_000).max(1) as usize;
     let channels = usize::from(audio.channels);
@@ -136,10 +140,7 @@ pub fn parse_reading_script(text: &str) -> Vec<ScriptLine> {
             in_statement = upper.contains("STATEMENT") || upper.contains("ЗАЯВЛЕНИЕ");
             continue;
         }
-        if line.is_empty()
-            || in_statement
-            || (line.starts_with('[') && line.ends_with(']'))
-        {
+        if line.is_empty() || in_statement || (line.starts_with('[') && line.ends_with(']')) {
             continue;
         }
         let clean = line
@@ -189,7 +190,10 @@ fn align_speech_to_script_with_limit(
         .map(|run| (run.end_frame - run.start_frame) as f32)
         .sum::<f32>()
         / sample_rate.max(1) as f32;
-    let total_chars = script.iter().map(|line| spoken_chars(&line.text)).sum::<usize>();
+    let total_chars = script
+        .iter()
+        .map(|line| spoken_chars(&line.text))
+        .sum::<usize>();
     let rate = (total_chars as f32 / speech_seconds.max(0.1)).max(1.0);
     let rows = script.len() + 1;
     let columns = runs.len() + 1;
@@ -404,8 +408,11 @@ pub fn export_recording_clips(
         let name = format!("clip-{:04}", clip.line_index + 1);
         let samples = clip_slice(&audio, clip.speech, config.padding_ms);
         write_wav(output_directory.join(format!("{name}.wav")), &samples)?;
-        fs::write(output_directory.join(format!("{name}.txt")), format!("{}\n", clip.text))
-            .map_err(|error| BooksError::io("writing clip transcript", error))?;
+        fs::write(
+            output_directory.join(format!("{name}.txt")),
+            format!("{}\n", clip.text),
+        )
+        .map_err(|error| BooksError::io("writing clip transcript", error))?;
     }
     let manifest_path = output_directory.join("recording-report.json");
     fs::write(&manifest_path, serde_json::to_vec_pretty(&analysis)?)
@@ -456,9 +463,15 @@ mod tests {
         let quality = check_clip_quality(&clipped, &config);
         assert!(quality.issues.iter().any(|issue| issue.code == "clipping"));
         let quiet = AudioBuffer::silence(8_000, 8_000, 1);
-        assert!(check_clip_quality(&quiet, &config).issues.iter().any(|issue| issue.code == "too_quiet"));
+        assert!(check_clip_quality(&quiet, &config)
+            .issues
+            .iter()
+            .any(|issue| issue.code == "too_quiet"));
         let short = AudioBuffer::silence(800, 8_000, 1);
-        assert!(check_clip_quality(&short, &config).issues.iter().any(|issue| issue.code == "too_short"));
+        assert!(check_clip_quality(&short, &config)
+            .issues
+            .iter()
+            .any(|issue| issue.code == "too_short"));
     }
 
     #[test]
@@ -476,7 +489,10 @@ mod tests {
         .unwrap();
         assert_eq!(result.clips_written, 2);
         assert!(output.join("clip-0001.wav").is_file());
-        assert_eq!(fs::read_to_string(output.join("clip-0002.txt")).unwrap(), "Second line.\n");
+        assert_eq!(
+            fs::read_to_string(output.join("clip-0002.txt")).unwrap(),
+            "Second line.\n"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 }

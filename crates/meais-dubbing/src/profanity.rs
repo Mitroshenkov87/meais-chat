@@ -72,7 +72,10 @@ fn soften_english(text: &str) -> String {
     for (pattern, replacement) in PHRASES.get_or_init(|| {
         vec![
             (english_pattern(r"what\s+the\s+fuck"), "what the heck"),
-            (english_pattern(r"for\s+fuck'?s\s+sake"), "for goodness' sake"),
+            (
+                english_pattern(r"for\s+fuck'?s\s+sake"),
+                "for goodness' sake",
+            ),
             (english_pattern(r"holy\s+shit"), "holy cow"),
             (english_pattern(r"god\s*damn(?:it)?"), "darn"),
         ]
@@ -109,7 +112,18 @@ fn soften_english(text: &str) -> String {
                 "damn" | "damned" => "darn",
                 _ => return source.to_owned(),
             };
-            if key.ends_with('s') && matches!(key.as_str(), "fuckers" | "motherfuckers" | "bastards" | "assholes" | "dicks" | "cunts" | "bitches") {
+            if key.ends_with('s')
+                && matches!(
+                    key.as_str(),
+                    "fuckers"
+                        | "motherfuckers"
+                        | "bastards"
+                        | "assholes"
+                        | "dicks"
+                        | "cunts"
+                        | "bitches"
+                )
+            {
                 case_like(source, &format!("{replacement}s"))
             } else {
                 case_like(source, replacement)
@@ -134,7 +148,9 @@ fn soften_russian(text: &str) -> String {
         .expect("Russian phrase regex")
     });
     let mut output = send_away
-        .replace_all(text, |captures: &Captures<'_>| format!("{} к чёрту", &captures["v"]))
+        .replace_all(text, |captures: &Captures<'_>| {
+            format!("{} к чёрту", &captures["v"])
+        })
         .into_owned();
     for (pattern, replacement) in PHRASES.get_or_init(|| {
         [
@@ -149,8 +165,7 @@ fn soften_russian(text: &str) -> String {
         .into_iter()
         .map(|(pattern, replacement)| {
             (
-                Regex::new(&format!(r"(?i)\b(?:{pattern})\b"))
-                    .expect("Russian phrase regex"),
+                Regex::new(&format!(r"(?i)\b(?:{pattern})\b")).expect("Russian phrase regex"),
                 replacement,
             )
         })
@@ -310,7 +325,10 @@ fn russian_fallback(word: &str) -> &'static str {
 }
 
 fn case_like(source: &str, replacement: &str) -> String {
-    let letters: Vec<char> = source.chars().filter(|character| character.is_alphabetic()).collect();
+    let letters: Vec<char> = source
+        .chars()
+        .filter(|character| character.is_alphabetic())
+        .collect();
     if letters.len() > 1 && letters.iter().all(|character| character.is_uppercase()) {
         return replacement.to_uppercase();
     }
@@ -334,7 +352,10 @@ mod tests {
             "What the heck! This is nonsense, JERK."
         );
         assert_eq!(soften_profanity("Holy shit...", "en"), "Holy cow...");
-        assert_eq!(soften_profanity("Classic Scunthorpe story.", "en"), "Classic Scunthorpe story.");
+        assert_eq!(
+            soften_profanity("Classic Scunthorpe story.", "en"),
+            "Classic Scunthorpe story."
+        );
         assert_eq!(soften_profanity("Fucked", "en"), "Messed up");
     }
 
@@ -351,10 +372,19 @@ mod tests {
     #[test]
     fn mode_detection_and_unknown_languages_are_stable() {
         assert_eq!(ProfanityMode::default(), ProfanityMode::Keep);
-        assert_eq!("soften".parse::<ProfanityMode>().expect("mode"), ProfanityMode::Soften);
+        assert_eq!(
+            "soften".parse::<ProfanityMode>().expect("mode"),
+            ProfanityMode::Soften
+        );
         assert!("other".parse::<ProfanityMode>().is_err());
-        assert_eq!(apply_profanity_policy("fuck", ProfanityMode::Keep, "en"), "fuck");
-        assert_eq!(apply_profanity_policy("fuck", ProfanityMode::Soften, "en"), "heck");
+        assert_eq!(
+            apply_profanity_policy("fuck", ProfanityMode::Keep, "en"),
+            "fuck"
+        );
+        assert_eq!(
+            apply_profanity_policy("fuck", ProfanityMode::Soften, "en"),
+            "heck"
+        );
         assert!(!contains_profanity(" Scheiße ", "de"));
         assert_eq!(soften_profanity("fuck", "de"), "fuck");
         assert!(!contains_profanity("ordinary text", "en"));

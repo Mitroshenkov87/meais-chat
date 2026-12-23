@@ -9,11 +9,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zip::{
-    read::ZipArchive,
-    write::SimpleFileOptions,
-    CompressionMethod, ZipWriter,
-};
+use zip::{read::ZipArchive, write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{DubbingError, Result};
 
@@ -152,7 +148,11 @@ impl DubArchive {
                 "asset members must be under assets/",
             ));
         }
-        if self.assets.keys().any(|name| self.extras.contains_key(name)) {
+        if self
+            .assets
+            .keys()
+            .any(|name| self.extras.contains_key(name))
+        {
             return Err(DubbingError::invalid_input(
                 "dub archive",
                 "an asset and an extra member have the same name",
@@ -189,8 +189,7 @@ pub fn is_dub_archive_path(path: impl AsRef<Path>) -> bool {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("meaisdub")
-                || extension.eq_ignore_ascii_case("vxdub")
+            extension.eq_ignore_ascii_case("meaisdub") || extension.eq_ignore_ascii_case("vxdub")
         })
 }
 
@@ -204,10 +203,14 @@ pub fn validate_archive_member_path(name: &str) -> Result<PathBuf> {
         || name.contains(['\\', '\0'])
         || name.chars().any(char::is_control)
     {
-        return Err(invalid("absolute paths, prefixes, backslashes, and controls are forbidden"));
+        return Err(invalid(
+            "absolute paths, prefixes, backslashes, and controls are forbidden",
+        ));
     }
     if name.split('/').any(|part| matches!(part, "." | "..")) {
-        return Err(invalid("current and parent directory components are forbidden"));
+        return Err(invalid(
+            "current and parent directory components are forbidden",
+        ));
     }
     let path = Path::new(name);
     if path.is_absolute() {
@@ -234,7 +237,9 @@ pub fn fingerprint_asset(path: impl AsRef<Path>) -> Result<String> {
         .map_err(|error| DubbingError::io(format!("opening {}", path.display()), error))?;
     let size = file
         .metadata()
-        .map_err(|error| DubbingError::io(format!("reading metadata for {}", path.display()), error))?
+        .map_err(|error| {
+            DubbingError::io(format!("reading metadata for {}", path.display()), error)
+        })?
         .len();
     let mut digest = Sha256::new();
     let chunk = FINGERPRINT_CHUNK_BYTES.min(size);
@@ -356,7 +361,11 @@ pub fn unpack_dub_archive(
             error,
         )
     })?;
-    safe_write(&root, Path::new(MIMETYPE_MEMBER), DUB_ARCHIVE_MIME.as_bytes())?;
+    safe_write(
+        &root,
+        Path::new(MIMETYPE_MEMBER),
+        DUB_ARCHIVE_MIME.as_bytes(),
+    )?;
     for (name, payload) in archive_json_members(&document)? {
         safe_write(&root, Path::new(name), &payload)?;
     }
@@ -367,9 +376,7 @@ pub fn unpack_dub_archive(
     Ok(document)
 }
 
-fn read_archive(
-    path: &Path,
-) -> Result<(DubArchive, Vec<DubArchiveEntry>, u64)> {
+fn read_archive(path: &Path) -> Result<(DubArchive, Vec<DubArchiveEntry>, u64)> {
     let file = File::open(path)
         .map_err(|error| DubbingError::io(format!("opening {}", path.display()), error))?;
     let mut archive = ZipArchive::new(file)
@@ -425,17 +432,20 @@ fn read_archive(
         }
     }
     if !names.contains("manifest.json") {
-        return Err(DubbingError::parse("dub archive", "manifest.json is missing"));
+        return Err(DubbingError::parse(
+            "dub archive",
+            "manifest.json is missing",
+        ));
     }
     let manifest: DubArchiveManifest = read_json_member(&mut archive, "manifest.json")?
         .ok_or_else(|| DubbingError::parse("dub archive", "manifest.json is missing"))?;
     check_schema(manifest.schema)?;
-    let transcript = read_json_member::<Value>(&mut archive, "transcript.json")?
-        .unwrap_or_else(empty_object);
-    let translation = read_json_member::<Value>(&mut archive, "translation.json")?
-        .unwrap_or_else(empty_object);
-    let voices = read_json_member::<Value>(&mut archive, "voices.json")?
-        .unwrap_or_else(empty_object);
+    let transcript =
+        read_json_member::<Value>(&mut archive, "transcript.json")?.unwrap_or_else(empty_object);
+    let translation =
+        read_json_member::<Value>(&mut archive, "translation.json")?.unwrap_or_else(empty_object);
+    let voices =
+        read_json_member::<Value>(&mut archive, "voices.json")?.unwrap_or_else(empty_object);
     let job = read_json_member::<Value>(&mut archive, "job.json")?.unwrap_or_else(empty_object);
     for (name, value) in [
         ("transcript.json", &transcript),
@@ -718,9 +728,12 @@ mod tests {
             .insert("target_language".into(), Value::String("ru".into()));
         document.transcript = serde_json::json!({"lines": [{"id": 1, "text": "Hello"}]});
         document.translation = serde_json::json!({"lines": [{"id": 1, "translation": "Привет"}]});
-        document.add_asset("assets/voices/speaker.wav", b"reference audio".to_vec())
+        document
+            .add_asset("assets/voices/speaker.wav", b"reference audio".to_vec())
             .expect("asset");
-        document.extras.insert("notes/readme.txt".into(), b"keep me".to_vec());
+        document
+            .extras
+            .insert("notes/readme.txt".into(), b"keep me".to_vec());
         document
     }
 
@@ -733,8 +746,14 @@ mod tests {
         expected.update(b"abcdefghij");
         expected.update(b"abcdefghij");
         expected.update(10_u64.to_be_bytes());
-        assert_eq!(fingerprint_asset(&path).expect("fingerprint"), hex::encode(expected.finalize()));
-        assert_eq!(sha256_file(&path).expect("full hash"), sha256_bytes(b"abcdefghij"));
+        assert_eq!(
+            fingerprint_asset(&path).expect("fingerprint"),
+            hex::encode(expected.finalize())
+        );
+        assert_eq!(
+            sha256_file(&path).expect("full hash"),
+            sha256_bytes(b"abcdefghij")
+        );
 
         let large = directory.path().join("large.bin");
         let mut bytes = vec![0_u8; FINGERPRINT_CHUNK_BYTES as usize + 5];
@@ -745,7 +764,10 @@ mod tests {
         expected.update(&bytes[..FINGERPRINT_CHUNK_BYTES as usize]);
         expected.update(&bytes[5..]);
         expected.update((bytes.len() as u64).to_be_bytes());
-        assert_eq!(fingerprint_asset(large).expect("large fingerprint"), hex::encode(expected.finalize()));
+        assert_eq!(
+            fingerprint_asset(large).expect("large fingerprint"),
+            hex::encode(expected.finalize())
+        );
     }
 
     #[test]
@@ -768,13 +790,24 @@ mod tests {
         assert_eq!(&raw[8..10], b"\x00\x00");
         let file = File::open(&path).expect("archive");
         let mut zip = ZipArchive::new(file).expect("ZIP");
-        assert_eq!(zip.by_index(0).expect("mimetype").compression(), CompressionMethod::Stored);
+        assert_eq!(
+            zip.by_index(0).expect("mimetype").compression(),
+            CompressionMethod::Stored
+        );
         let output = directory.path().join("unpacked");
         let unpacked = unpack_dub_archive(&path, &output).expect("unpack");
         assert_eq!(unpacked, original);
-        assert_eq!(fs::read(output.join("assets/voices/speaker.wav")).expect("asset"), b"reference audio");
-        assert_eq!(fs::read(output.join("notes/readme.txt")).expect("extra"), b"keep me");
-        assert!(fs::read_to_string(output.join("manifest.json")).expect("manifest").contains("meais-dub"));
+        assert_eq!(
+            fs::read(output.join("assets/voices/speaker.wav")).expect("asset"),
+            b"reference audio"
+        );
+        assert_eq!(
+            fs::read(output.join("notes/readme.txt")).expect("extra"),
+            b"keep me"
+        );
+        assert!(fs::read_to_string(output.join("manifest.json"))
+            .expect("manifest")
+            .contains("meais-dub"));
     }
 
     #[test]
@@ -785,7 +818,10 @@ mod tests {
         let legacy = directory.path().join("project.vxdub");
         fs::rename(primary, &legacy).expect("rename");
         assert!(is_dub_archive_path(&legacy));
-        assert_eq!(inspect_dub_archive(&legacy).expect("inspect").asset_count, 1);
+        assert_eq!(
+            inspect_dub_archive(&legacy).expect("inspect").asset_count,
+            1
+        );
         assert!(pack_dub_archive(&document(), directory.path().join("new.vxdub")).is_err());
         assert!(pack_dub_archive(&document(), directory.path().join("new.zip")).is_err());
     }
@@ -800,12 +836,17 @@ mod tests {
             "assets\\..\\outside.txt",
             "assets/./file.wav",
         ] {
-            assert!(validate_archive_member_path(path).is_err(), "accepted {path}");
+            assert!(
+                validate_archive_member_path(path).is_err(),
+                "accepted {path}"
+            );
         }
         assert!(validate_archive_member_path("assets/voice/ref.wav").is_ok());
         let directory = tempfile::tempdir().expect("temporary directory");
         let mut unsafe_document = document();
-        unsafe_document.assets.insert("assets/../../outside.txt".into(), b"bad".to_vec());
+        unsafe_document
+            .assets
+            .insert("assets/../../outside.txt".into(), b"bad".to_vec());
         assert!(pack_dub_archive(&unsafe_document, directory.path().join("bad.meaisdub")).is_err());
         assert!(!directory.path().join("outside.txt").exists());
     }
@@ -827,7 +868,9 @@ mod tests {
             let path = directory.path().join(format!("schema-{schema}.meaisdub"));
             write_raw_archive(&path, schema, None);
             let before = fs::read(&path).expect("raw archive");
-            let error = inspect_dub_archive(&path).expect_err("invalid schema").to_string();
+            let error = inspect_dub_archive(&path)
+                .expect_err("invalid schema")
+                .to_string();
             assert!(error.contains(&format!("{schema}")));
             assert!(pack_dub_archive(&document(), &path).is_err() || schema == 0);
             if schema == 2 {
@@ -843,27 +886,46 @@ mod tests {
         let file = File::create(&path).expect("archive");
         let mut writer = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        writer.start_file(MIMETYPE_MEMBER, options).expect("mimetype");
-        writer.write_all(DUB_ARCHIVE_MIME.as_bytes()).expect("write");
-        writer.start_file("manifest.json", options).expect("manifest");
         writer
-            .write_all(serde_json::to_string(&DubArchiveManifest::default()).expect("JSON").as_bytes())
+            .start_file(MIMETYPE_MEMBER, options)
+            .expect("mimetype");
+        writer
+            .write_all(DUB_ARCHIVE_MIME.as_bytes())
+            .expect("write");
+        writer
+            .start_file("manifest.json", options)
+            .expect("manifest");
+        writer
+            .write_all(
+                serde_json::to_string(&DubArchiveManifest::default())
+                    .expect("JSON")
+                    .as_bytes(),
+            )
             .expect("write");
         writer.finish().expect("finish");
-        assert!(inspect_dub_archive(path).expect_err("compressed MIME").to_string().contains("uncompressed"));
+        assert!(inspect_dub_archive(path)
+            .expect_err("compressed MIME")
+            .to_string()
+            .contains("uncompressed"));
     }
 
     fn write_raw_archive(path: &Path, schema: u32, extra: Option<(&str, &[u8])>) {
         let file = File::create(path).expect("archive");
         let mut writer = ZipWriter::new(file);
         let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        writer.start_file(MIMETYPE_MEMBER, stored).expect("mimetype");
-        writer.write_all(DUB_ARCHIVE_MIME.as_bytes()).expect("write MIME");
+        writer
+            .start_file(MIMETYPE_MEMBER, stored)
+            .expect("mimetype");
+        writer
+            .write_all(DUB_ARCHIVE_MIME.as_bytes())
+            .expect("write MIME");
         let manifest = DubArchiveManifest {
             schema,
             ..DubArchiveManifest::default()
         };
-        writer.start_file("manifest.json", stored).expect("manifest");
+        writer
+            .start_file("manifest.json", stored)
+            .expect("manifest");
         writer
             .write_all(serde_json::to_string(&manifest).expect("JSON").as_bytes())
             .expect("write manifest");

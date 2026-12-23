@@ -145,9 +145,10 @@ impl SampleQualityMetadata {
                 "signal-to-noise ratio must be a finite nonnegative value",
             ));
         }
-        if self.clipping_ratio.is_some_and(|value| {
-            !value.is_finite() || !(0.0..=1.0).contains(&value)
-        }) {
+        if self
+            .clipping_ratio
+            .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
             return Err(BooksError::invalid_input(
                 "voice sample quality",
                 "clipping ratio must be between zero and one",
@@ -225,9 +226,8 @@ impl VoiceRegistry {
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                BooksError::io(format!("creating {}", parent.display()), error)
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
         }
         let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(path, bytes)
@@ -297,7 +297,9 @@ impl VoiceRegistry {
             .get_mut(&profile_id)
             .ok_or_else(|| BooksError::not_found("voice profile", profile_id))?;
         let original_length = profile.reference_samples.len();
-        profile.reference_samples.retain(|sample| sample.id != sample_id);
+        profile
+            .reference_samples
+            .retain(|sample| sample.id != sample_id);
         if profile.reference_samples.len() == original_length {
             return Err(BooksError::not_found("voice sample", sample_id));
         }

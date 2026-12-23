@@ -94,15 +94,17 @@ fn insert_jpeg_xmp(encoded: &[u8], packet: &[u8]) -> Result<Vec<u8>> {
             "the encoded image has no JPEG start-of-image marker",
         ));
     }
-    let payload_length = XMP_HEADER
-        .len()
-        .checked_add(packet.len())
-        .ok_or_else(|| ImagesError::invalid_input("JPEG metadata", "the XMP packet is too large"))?;
+    let payload_length = XMP_HEADER.len().checked_add(packet.len()).ok_or_else(|| {
+        ImagesError::invalid_input("JPEG metadata", "the XMP packet is too large")
+    })?;
     let segment_length = payload_length.checked_add(2).ok_or_else(|| {
         ImagesError::invalid_input("JPEG metadata", "the XMP packet is too large")
     })?;
     let segment_length = u16::try_from(segment_length).map_err(|_| {
-        ImagesError::invalid_input("JPEG metadata", "the XMP packet exceeds the APP1 size limit")
+        ImagesError::invalid_input(
+            "JPEG metadata",
+            "the XMP packet exceeds the APP1 size limit",
+        )
     })?;
     let mut output = Vec::with_capacity(encoded.len() + payload_length + 4);
     output.extend_from_slice(&encoded[..2]);
@@ -146,7 +148,10 @@ fn jpeg_xmp(mut bytes: &[u8]) -> Option<&[u8]> {
 
 fn insert_webp_xmp(encoded: &[u8], packet: &[u8]) -> Result<Vec<u8>> {
     let chunks = riff_chunks(encoded).ok_or_else(|| {
-        ImagesError::invalid_input("WebP metadata", "the encoded image is not a complete WebP file")
+        ImagesError::invalid_input(
+            "WebP metadata",
+            "the encoded image is not a complete WebP file",
+        )
     })?;
     let mut flags = 0x04_u8;
     let mut dimensions = None;
@@ -161,10 +166,7 @@ fn insert_webp_xmp(encoded: &[u8], packet: &[u8]) -> Result<Vec<u8>> {
                     ));
                 }
                 flags |= payload[0];
-                dimensions = Some((
-                    1 + read_u24(&payload[4..7]),
-                    1 + read_u24(&payload[7..10]),
-                ));
+                dimensions = Some((1 + read_u24(&payload[4..7]), 1 + read_u24(&payload[7..10])));
             }
             b"XMP " => {}
             b"VP8L" if dimensions.is_none() => {

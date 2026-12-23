@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
-use meais_chat_engine::client::{ChatCompletionResponse, ChatRequestMessage, ChatRole, LocalChatClient};
-use meais_chat_engine::config::{
-    SamplingParams, SamplingPreset, DEFAULT_MODEL_ID,
+use meais_chat_engine::client::{
+    ChatCompletionResponse, ChatRequestMessage, ChatRole, LocalChatClient,
 };
+use meais_chat_engine::config::{SamplingParams, SamplingPreset, DEFAULT_MODEL_ID};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

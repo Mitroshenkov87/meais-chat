@@ -249,7 +249,9 @@ impl ExportCommandSpec {
 
 pub fn ffmpeg_export_command(plan: &AssemblyPlan) -> Result<ExportCommandSpec> {
     if plan.items.is_empty() {
-        return Err(BooksError::InvalidState("the assembly plan is empty".into()));
+        return Err(BooksError::InvalidState(
+            "the assembly plan is empty".into(),
+        ));
     }
     let spec = &plan.spec;
     let mut args = vec!["-y".into()];
@@ -289,10 +291,9 @@ pub fn ffmpeg_export_command(plan: &AssemblyPlan) -> Result<ExportCommandSpec> {
     let mut filters = Vec::new();
     for (index, item) in plan.items.iter().enumerate() {
         let duration_filter = match item {
-            AssemblyItem::Silence { duration_ms } => format!(
-                ",atrim=duration={}",
-                *duration_ms as f64 / 1_000.0
-            ),
+            AssemblyItem::Silence { duration_ms } => {
+                format!(",atrim=duration={}", *duration_ms as f64 / 1_000.0)
+            }
             AssemblyItem::Audio(_) => String::new(),
         };
         filters.push(format!(
@@ -401,13 +402,13 @@ pub fn write_provenance_sidecar(
 
 fn codec_arguments(format: ExportFormat) -> Vec<String> {
     match format {
-        ExportFormat::Mp3 => vec!["-c:a".into(), "libmp3lame".into(), "-q:a".into(), "2".into()],
-        ExportFormat::Opus => vec![
+        ExportFormat::Mp3 => vec![
             "-c:a".into(),
-            "libopus".into(),
-            "-b:a".into(),
-            "96k".into(),
+            "libmp3lame".into(),
+            "-q:a".into(),
+            "2".into(),
         ],
+        ExportFormat::Opus => vec!["-c:a".into(), "libopus".into(), "-b:a".into(), "96k".into()],
         ExportFormat::Flac => vec!["-c:a".into(), "flac".into()],
         ExportFormat::M4b => vec![
             "-c:a".into(),
@@ -425,11 +426,11 @@ fn ffmetadata(markers: &[ChapterMarker]) -> String {
     let mut output = String::from(";FFMETADATA1\n");
     for marker in markers {
         output.push_str("[CHAPTER]\nTIMEBASE=1/1000\n");
-        output.push_str(&format!("START={}\nEND={}\n", marker.start_ms, marker.end_ms));
         output.push_str(&format!(
-            "title={}\n",
-            escape_ffmetadata(&marker.title)
+            "START={}\nEND={}\n",
+            marker.start_ms, marker.end_ms
         ));
+        output.push_str(&format!("title={}\n", escape_ffmetadata(&marker.title)));
     }
     output
 }

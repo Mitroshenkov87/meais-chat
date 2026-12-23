@@ -86,9 +86,8 @@ pub fn parse_probe(data: &Value) -> Result<Probe> {
             _ => {}
         }
     }
-    let video = video.ok_or_else(|| {
-        ViewerError::invalid_input("ffprobe", "the file has no video stream")
-    })?;
+    let video = video
+        .ok_or_else(|| ViewerError::invalid_input("ffprobe", "the file has no video stream"))?;
     let side_data = video
         .get("side_data_list")
         .and_then(Value::as_array)
@@ -108,9 +107,9 @@ pub fn parse_probe(data: &Value) -> Result<Probe> {
     let hdr_metadata = side_data
         .iter()
         .any(|name| name.contains("Mastering display") || name.contains("Content light"));
-    let dolby_vision = side_data.iter().any(|name| {
-        name.to_ascii_uppercase().contains("DOVI") || name.contains("Dolby Vision")
-    });
+    let dolby_vision = side_data
+        .iter()
+        .any(|name| name.to_ascii_uppercase().contains("DOVI") || name.contains("Dolby Vision"));
     let fps = rational(video.get("avg_frame_rate"));
     Ok(Probe {
         codec: text(video.get("codec_name")),
@@ -136,11 +135,7 @@ pub fn parse_probe(data: &Value) -> Result<Probe> {
     })
 }
 
-fn frame_count(
-    video: &serde_json::Map<String, Value>,
-    data: &Value,
-    fps: Rational,
-) -> u64 {
+fn frame_count(video: &serde_json::Map<String, Value>, data: &Value, fps: Rational) -> u64 {
     for key in ["nb_frames", "nb_read_frames"] {
         if let Some(value) = video.get(key).and_then(Value::as_str) {
             if value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -232,7 +227,11 @@ fn text(value: Option<&Value>) -> String {
 fn integer(value: Option<&Value>) -> i64 {
     value
         .and_then(Value::as_i64)
-        .or_else(|| value.and_then(Value::as_str).and_then(|text| text.parse().ok()))
+        .or_else(|| {
+            value
+                .and_then(Value::as_str)
+                .and_then(|text| text.parse().ok())
+        })
         .unwrap_or(0)
 }
 
@@ -302,11 +301,12 @@ mod tests {
     #[test]
     fn refuses_hdr_dolby_vision_and_bad_sizes() {
         let hdr = parse_probe(&json!({"streams":[{"codec_type":"video", "width":10,
-            "height":10, "color_transfer":"smpte2084", "nb_frames":"1"}]})).expect("HDR probe");
+            "height":10, "color_transfer":"smpte2084", "nb_frames":"1"}]}))
+        .expect("HDR probe");
         assert!(require_sdr(&hdr).is_err());
         let dolby = parse_probe(&json!({"streams":[{"codec_type":"video", "width":10,
             "height":10, "side_data_list":[{"side_data_type":"DOVI configuration record"}]}]}))
-            .expect("Dolby probe");
+        .expect("Dolby probe");
         assert!(dolby.dolby_vision && dolby.hdr);
         assert!(require_sdr(&dolby).is_err());
     }

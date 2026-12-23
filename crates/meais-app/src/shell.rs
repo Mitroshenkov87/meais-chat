@@ -811,10 +811,8 @@ impl MeaisApp {
             }) => match task.poll() {
                 TaskPoll::Ready(result) => finished_start = Some((result, *stop_after_start)),
                 TaskPoll::Disconnected => {
-                    finished_start = Some((
-                        Err("The sidecar start task disconnected".into()),
-                        false,
-                    ))
+                    finished_start =
+                        Some((Err("The sidecar start task disconnected".into()), false))
                 }
                 TaskPoll::Pending => {}
             },

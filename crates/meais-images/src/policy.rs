@@ -250,19 +250,12 @@ mod tests {
     fn declared_age_under_eighteen_is_rejected_only_in_sexual_context() {
         let assessment = ImageAgeAssessment::no_person(0.99);
         for declared_age in [0, 17] {
-            assert!(evaluate_assessment(
-                AdultContext::Sexual,
-                &assessment,
-                Some(declared_age)
-            )
-            .is_err());
+            assert!(
+                evaluate_assessment(AdultContext::Sexual, &assessment, Some(declared_age)).is_err()
+            );
             assert_eq!(
-                evaluate_assessment(
-                    AdultContext::General,
-                    &assessment,
-                    Some(declared_age)
-                )
-                .expect("general context ignores declared age"),
+                evaluate_assessment(AdultContext::General, &assessment, Some(declared_age))
+                    .expect("general context ignores declared age"),
                 ContentPolicyDecision::Allowed
             );
         }

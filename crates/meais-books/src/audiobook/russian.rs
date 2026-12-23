@@ -33,7 +33,11 @@ pub fn from_plus(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
-        if character == '+' && characters.peek().is_some_and(|next| is_russian_vowel(*next)) {
+        if character == '+'
+            && characters
+                .peek()
+                .is_some_and(|next| is_russian_vowel(*next))
+        {
             output.push(characters.next().expect("a following vowel was checked"));
             output.push(STRESS_ACUTE);
         } else {
@@ -93,7 +97,9 @@ fn token_to_acute(token: &str) -> String {
 
 pub fn preserve_user_stress(original: &str, worker_accentuated: &str) -> String {
     let marked: BTreeMap<String, String> = map_word_tokens(original, |token| token.to_owned())
-        .split(|character: char| !(character.is_alphanumeric() || matches!(character, STRESS_ACUTE | '+')))
+        .split(|character: char| {
+            !(character.is_alphanumeric() || matches!(character, STRESS_ACUTE | '+'))
+        })
         .filter(|token| has_stress(token))
         .map(|token| (strip_stress(token).to_lowercase(), token_to_acute(token)))
         .collect();
@@ -135,7 +141,13 @@ impl StressRule {
                 "the dictionary key must be a nonempty word without stress marks",
             ));
         }
-        if self.stressed_form.chars().filter(|character| *character == '+').count() != 1 {
+        if self
+            .stressed_form
+            .chars()
+            .filter(|character| *character == '+')
+            .count()
+            != 1
+        {
             return Err(BooksError::invalid_input(
                 "stress rule",
                 "the stressed form must contain exactly one '+' mark",
@@ -219,10 +231,7 @@ impl StressDictionary {
             let Some(rule) = self.get(token) else {
                 return token.to_owned();
             };
-            let replacement = rule
-                .pronunciation
-                .as_deref()
-                .unwrap_or(&rule.stressed_form);
+            let replacement = rule.pronunciation.as_deref().unwrap_or(&rule.stressed_form);
             match_case(token, replacement)
         })
     }
@@ -241,9 +250,8 @@ impl StressDictionary {
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                BooksError::io(format!("creating {}", parent.display()), error)
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
         }
         let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(path, bytes)
@@ -316,9 +324,7 @@ impl SpeakerMarker {
         if dialogue.is_empty() {
             return SpeakerMarking {
                 spans: nonempty_span(text, 0, text.len())
-                    .map(|(start, end)| {
-                        vec![SpeakerSpan::new(self.narrator_id, start, end)]
-                    })
+                    .map(|(start, end)| vec![SpeakerSpan::new(self.narrator_id, start, end)])
                     .unwrap_or_default(),
                 unresolved_speakers: Vec::new(),
             };
@@ -343,12 +349,13 @@ impl SpeakerMarker {
                     .unwrap_or(self.narrator_id);
                 let mut span = SpeakerSpan::new(speaker_id, start, end);
                 span.speaker_name = range.attribution.clone();
-                span.confidence = Some(if range.attribution.is_some() { 0.78 } else { 0.55 });
+                span.confidence = Some(if range.attribution.is_some() {
+                    0.78
+                } else {
+                    0.55
+                });
                 if let Some(name) = range.attribution {
-                    if !self
-                        .speakers
-                        .contains_key(&normalize_speaker_name(&name))
-                    {
+                    if !self.speakers.contains_key(&normalize_speaker_name(&name)) {
                         unresolved.push(name);
                     }
                 }
@@ -504,7 +511,10 @@ fn normalize_stress_token(token: &str) -> String {
     if !token.contains('+') {
         return token.to_owned();
     }
-    let plain: String = token.chars().filter(|character| *character != '+').collect();
+    let plain: String = token
+        .chars()
+        .filter(|character| *character != '+')
+        .collect();
     let characters: Vec<char> = plain.chars().collect();
     if characters.is_empty() {
         return plain;
@@ -581,8 +591,14 @@ mod tests {
     #[test]
     fn dictionary_preserves_either_user_notation() {
         let dictionary = StressDictionary::russian_defaults();
-        assert_eq!(dictionary.apply_stress("молоко\u{301} и молоко"), "молоко\u{301} и молоко+");
-        assert_eq!(dictionary.apply_stress("звони+т и звонит"), "звони+т и звони+т");
+        assert_eq!(
+            dictionary.apply_stress("молоко\u{301} и молоко"),
+            "молоко\u{301} и молоко+"
+        );
+        assert_eq!(
+            dictionary.apply_stress("звони+т и звонит"),
+            "звони+т и звони+т"
+        );
     }
 
     #[test]

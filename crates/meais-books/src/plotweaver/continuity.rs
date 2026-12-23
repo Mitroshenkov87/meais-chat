@@ -154,8 +154,7 @@ impl ContinuityChecker {
         let content = response.content().ok_or_else(|| {
             BooksError::InvalidState("the continuity model returned no content".into())
         })?;
-        let parsed: LlmContinuityResponse =
-            serde_json::from_str(strip_code_fence(content.trim()))?;
+        let parsed: LlmContinuityResponse = serde_json::from_str(strip_code_fence(content.trim()))?;
         for issue in parsed.issues {
             if issue.message.trim().is_empty() {
                 continue;
@@ -208,7 +207,10 @@ fn check_timeline(project: &PlotProject, report: &mut ContinuityReport) {
                 ),
             );
             issue.entity_ids = vec![pair[0].id, pair[1].id];
-            issue.suggestion = Some("Assign unique ordering values or record an explicit simultaneous-events rule.".into());
+            issue.suggestion = Some(
+                "Assign unique ordering values or record an explicit simultaneous-events rule."
+                    .into(),
+            );
             report.issues.push(issue);
         }
         if let (Some(previous_day), Some(next_day)) = (pair[0].story_day, pair[1].story_day) {
@@ -216,9 +218,7 @@ fn check_timeline(project: &PlotProject, report: &mut ContinuityReport) {
                 let mut issue = ContinuityIssue::new(
                     ContinuitySeverity::Error,
                     ContinuityIssueKind::TimelineOrder,
-                    format!(
-                        "Timeline order moves from story day {previous_day} to {next_day}"
-                    ),
+                    format!("Timeline order moves from story day {previous_day} to {next_day}"),
                 );
                 issue.entity_ids = vec![pair[0].id, pair[1].id];
                 issue.evidence = format!("{} precedes {}", pair[0].title, pair[1].title);
@@ -268,7 +268,10 @@ fn check_timeline(project: &PlotProject, report: &mut ContinuityReport) {
             let mut issue = ContinuityIssue::new(
                 ContinuitySeverity::Error,
                 ContinuityIssueKind::MissingLocation,
-                format!("Timeline event `{}` references a missing location", event.title),
+                format!(
+                    "Timeline event `{}` references a missing location",
+                    event.title
+                ),
             );
             issue.entity_ids.push(event.id);
             if let Some(location_id) = event.location_id {
@@ -306,7 +309,10 @@ fn check_facts(project: &PlotProject, report: &mut ContinuityReport) {
                 format_bound(right.valid_from_order),
                 format_bound(right.valid_to_order)
             );
-            issue.suggestion = Some("Make validity ranges disjoint or mark the superseded fact as non-authoritative.".into());
+            issue.suggestion = Some(
+                "Make validity ranges disjoint or mark the superseded fact as non-authoritative."
+                    .into(),
+            );
             report.issues.push(issue);
         }
     }
@@ -321,7 +327,10 @@ fn check_scenes(project: &PlotProject, report: &mut ContinuityReport) {
             let mut issue = ContinuityIssue::new(
                 ContinuitySeverity::Error,
                 ContinuityIssueKind::MissingCharacter,
-                format!("Scene `{}` references a missing point-of-view character", scene.title),
+                format!(
+                    "Scene `{}` references a missing point-of-view character",
+                    scene.title
+                ),
             );
             issue.entity_ids.push(scene.id);
             if let Some(id) = scene.pov_character_id {
@@ -348,7 +357,10 @@ fn check_scenes(project: &PlotProject, report: &mut ContinuityReport) {
             let mut issue = ContinuityIssue::new(
                 ContinuitySeverity::Error,
                 ContinuityIssueKind::MissingTimelineEvent,
-                format!("Scene `{}` references a missing timeline event", scene.title),
+                format!(
+                    "Scene `{}` references a missing timeline event",
+                    scene.title
+                ),
             );
             issue.entity_ids.push(scene.id);
             report.issues.push(issue);
@@ -380,7 +392,9 @@ fn check_draft_order(project: &PlotProject, report: &mut ContinuityReport) {
 }
 
 fn same_fact_subject(left: &ContinuityFact, right: &ContinuityFact) -> bool {
-    left.subject.trim().eq_ignore_ascii_case(right.subject.trim())
+    left.subject
+        .trim()
+        .eq_ignore_ascii_case(right.subject.trim())
         && left
             .predicate
             .trim()

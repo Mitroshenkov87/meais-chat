@@ -97,10 +97,7 @@ fn is_terminator(character: char) -> bool {
 }
 
 fn is_closing(character: char) -> bool {
-    matches!(
-        character,
-        '"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}'
-    )
+    matches!(character, '"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}')
 }
 
 fn abbreviation_before(text: &str, end: usize) -> Option<String> {
@@ -221,10 +218,7 @@ pub fn split_sentences(text: &str) -> Vec<String> {
 }
 
 pub fn trailing_pause(text: &str) -> Pause {
-    let trimmed = text
-        .trim_end()
-        .trim_end_matches(is_closing)
-        .trim_end();
+    let trimmed = text.trim_end().trim_end_matches(is_closing).trim_end();
     let mut tail = trimmed.chars().rev();
     match (tail.next(), tail.next()) {
         (Some('…'), _) | (Some('.'), Some('.')) => Pause::Ellipsis,
@@ -347,8 +341,8 @@ pub fn chunk_text_with_limits(text: &str, limits: ChunkLimits) -> Vec<String> {
             continue;
         }
         let candidate = format!("{current} {sentence}");
-        let avoid_short_tail = sentence.chars().count() < SHORT_SENTENCE
-            && current.chars().count() >= LONG_CHUNK;
+        let avoid_short_tail =
+            sentence.chars().count() < SHORT_SENTENCE && current.chars().count() >= LONG_CHUNK;
         if limits.fits(&candidate) && !avoid_short_tail {
             current = candidate;
         } else {
@@ -430,18 +424,23 @@ mod tests {
                 "Дальше."
             ]
         );
-        assert_eq!(split_sentences("Mr. Jones arrived. Etc. Stays."), vec![
-            "Mr. Jones arrived.",
-            "Etc.",
-            "Stays."
-        ]);
+        assert_eq!(
+            split_sentences("Mr. Jones arrived. Etc. Stays."),
+            vec!["Mr. Jones arrived.", "Etc.", "Stays."]
+        );
     }
 
     #[test]
     fn ellipsis_and_closing_brackets_stay_attached() {
         assert_eq!(
             split_sentences("Он... ушёл. Она замолчала... Следующая. (Правда?) Да."),
-            vec!["Он... ушёл.", "Она замолчала...", "Следующая.", "(Правда?)", "Да."]
+            vec![
+                "Он... ушёл.",
+                "Она замолчала...",
+                "Следующая.",
+                "(Правда?)",
+                "Да."
+            ]
         );
         assert_eq!(trailing_pause("Подожди...»"), Pause::Ellipsis);
         assert_eq!(trailing_pause("Правда?)"), Pause::Sentence);
@@ -464,7 +463,10 @@ mod tests {
         let chunks = chunk_paragraphs("Раз. Два!\n\nТри... Четыре?", 12);
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].pause_after, Pause::Paragraph);
-        assert_eq!(chunks.last().map(|chunk| chunk.pause_after), Some(Pause::Paragraph));
+        assert_eq!(
+            chunks.last().map(|chunk| chunk.pause_after),
+            Some(Pause::Paragraph)
+        );
         assert_eq!(Pause::Ellipsis.ms(800, 1_200), 1_040);
     }
 

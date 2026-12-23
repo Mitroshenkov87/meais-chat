@@ -84,7 +84,11 @@ pub fn detect_text_language(text: &str) -> &'static str {
         .chars()
         .filter(|character| character.is_ascii_alphabetic())
         .count();
-    if cyrillic > latin { "ru" } else { "en" }
+    if cyrillic > latin {
+        "ru"
+    } else {
+        "en"
+    }
 }
 
 impl Default for BookMetadata {
@@ -264,7 +268,12 @@ pub struct AudioSegmentRef {
 }
 
 impl AudioSegmentRef {
-    pub fn new(path: impl Into<PathBuf>, duration_ms: u64, sample_rate: u32, channels: u16) -> Self {
+    pub fn new(
+        path: impl Into<PathBuf>,
+        duration_ms: u64,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             path: path.into(),

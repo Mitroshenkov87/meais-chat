@@ -9,7 +9,9 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
-use crate::audiobook::model::{detect_text_language, BookMetadata, BookProject, Chapter, Paragraph};
+use crate::audiobook::model::{
+    detect_text_language, BookMetadata, BookProject, Chapter, Paragraph,
+};
 use crate::{BooksError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,11 +109,7 @@ impl BookIngestor {
             .map(|chapter| {
                 Chapter::new(
                     chapter.title,
-                    chapter
-                        .paragraphs
-                        .into_iter()
-                        .map(Paragraph::new)
-                        .collect(),
+                    chapter.paragraphs.into_iter().map(Paragraph::new).collect(),
                 )
             })
             .collect();
@@ -149,7 +147,8 @@ pub fn normalize_unicode(input: &str) -> String {
         if character.is_control() && character != '\t' {
             continue;
         }
-        if character == ' ' || character == '\t' || (character.is_whitespace() && character != '\n') {
+        if character == ' ' || character == '\t' || (character.is_whitespace() && character != '\n')
+        {
             if at_line_start || previous_space {
                 continue;
             }
@@ -330,7 +329,10 @@ fn parse_epub(bytes: &[u8]) -> Result<RawBook> {
     let mut archive = ZipArchive::new(cursor)?;
     let container = read_zip_entry(&mut archive, "META-INF/container.xml")?;
     let container = String::from_utf8(container).map_err(|error| {
-        BooksError::parse("EPUB container", format!("container.xml is not UTF-8: {error}"))
+        BooksError::parse(
+            "EPUB container",
+            format!("container.xml is not UTF-8: {error}"),
+        )
     })?;
     let opf_path = epub_rootfile(&container)?;
     let opf_bytes = read_zip_entry(&mut archive, &opf_path)?;
@@ -443,10 +445,10 @@ fn parse_epub_package(xml: &str) -> Result<EpubPackage> {
                 }
                 _ => {}
             },
-            Event::Text(event) if text_field.is_some() => buffer.push_str(text_value(&event)?.as_ref()),
-            Event::CData(event) if text_field.is_some() => {
-                buffer.push_str(event.as_ref())
+            Event::Text(event) if text_field.is_some() => {
+                buffer.push_str(text_value(&event)?.as_ref())
             }
+            Event::CData(event) if text_field.is_some() => buffer.push_str(event.as_ref()),
             Event::End(event) => {
                 let name = local_name(event.name().as_ref());
                 if text_field.as_deref() == Some(name.as_str()) {
@@ -512,10 +514,10 @@ fn parse_xhtml_blocks(xml: &str) -> Result<Vec<TextBlock>> {
                     buffer.push('\n');
                 }
             }
-            Event::Text(event) if current_tag.is_some() => buffer.push_str(text_value(&event)?.as_ref()),
-            Event::CData(event) if current_tag.is_some() => {
-                buffer.push_str(event.as_ref())
+            Event::Text(event) if current_tag.is_some() => {
+                buffer.push_str(text_value(&event)?.as_ref())
             }
+            Event::CData(event) if current_tag.is_some() => buffer.push_str(event.as_ref()),
             Event::End(event) => {
                 let name = local_name(event.name().as_ref());
                 if current_tag.as_deref() == Some(name.as_str()) {
@@ -554,22 +556,20 @@ fn parse_docx(bytes: &[u8]) -> Result<RawBook> {
 
     loop {
         match reader.read_event()? {
-            Event::Start(event) => {
-                match local_name(event.name().as_ref()).as_str() {
-                    "p" => {
-                        in_paragraph = true;
-                        paragraph_style = None;
-                        buffer.clear();
-                    }
-                    "t" if in_paragraph => in_text = true,
-                    "tab" if in_paragraph => buffer.push(' '),
-                    "br" | "cr" if in_paragraph => buffer.push('\n'),
-                    "pStyle" if in_paragraph => {
-                        paragraph_style = attribute_value(&event, "val")?;
-                    }
-                    _ => {}
+            Event::Start(event) => match local_name(event.name().as_ref()).as_str() {
+                "p" => {
+                    in_paragraph = true;
+                    paragraph_style = None;
+                    buffer.clear();
                 }
-            }
+                "t" if in_paragraph => in_text = true,
+                "tab" if in_paragraph => buffer.push(' '),
+                "br" | "cr" if in_paragraph => buffer.push('\n'),
+                "pStyle" if in_paragraph => {
+                    paragraph_style = attribute_value(&event, "val")?;
+                }
+                _ => {}
+            },
             Event::Empty(event) if in_paragraph => {
                 match local_name(event.name().as_ref()).as_str() {
                     "tab" => buffer.push(' '),
@@ -579,9 +579,7 @@ fn parse_docx(bytes: &[u8]) -> Result<RawBook> {
                 }
             }
             Event::Text(event) if in_text => buffer.push_str(text_value(&event)?.as_ref()),
-            Event::CData(event) if in_text => {
-                buffer.push_str(event.as_ref())
-            }
+            Event::CData(event) if in_text => buffer.push_str(event.as_ref()),
             Event::End(event) => match local_name(event.name().as_ref()).as_str() {
                 "t" => in_text = false,
                 "p" if in_paragraph => {
@@ -740,7 +738,9 @@ fn local_name(name: &str) -> String {
     name.rsplit(':').next().unwrap_or(name).to_owned()
 }
 
-fn text_value<'a>(event: &'a quick_xml::events::BytesText<'_>) -> Result<std::borrow::Cow<'a, str>> {
+fn text_value<'a>(
+    event: &'a quick_xml::events::BytesText<'_>,
+) -> Result<std::borrow::Cow<'a, str>> {
     quick_xml::escape::unescape(event)
         .map_err(quick_xml::Error::from)
         .map_err(BooksError::from)
@@ -751,8 +751,8 @@ fn attribute_value(
     expected_name: &str,
 ) -> Result<Option<String>> {
     for attribute in event.attributes() {
-        let attribute = attribute
-            .map_err(|error| BooksError::parse("XML attribute", error.to_string()))?;
+        let attribute =
+            attribute.map_err(|error| BooksError::parse("XML attribute", error.to_string()))?;
         if local_name(attribute.key.as_ref()) == expected_name {
             return Ok(Some(
                 attribute
@@ -784,9 +784,9 @@ where
         BooksError::parse("ZIP container", format!("cannot open `{name}`: {error}"))
     })?;
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).map_err(|error| {
-        BooksError::io(format!("reading ZIP entry `{name}`"), error)
-    })?;
+    entry
+        .read_to_end(&mut bytes)
+        .map_err(|error| BooksError::io(format!("reading ZIP entry `{name}`"), error))?;
     Ok(bytes)
 }
 
@@ -824,7 +824,6 @@ fn resolve_zip_path(base: &Path, href: &str) -> Result<String> {
     Ok(normalized.to_string_lossy().replace('\\', "/"))
 }
 
-
 #[cfg(test)]
 mod language_tests {
     use super::{BookFormat, BookIngestor, BookMetadata, IngestOptions};
@@ -833,10 +832,16 @@ mod language_tests {
     fn undeclared_book_language_is_detected_from_text() {
         let ingestor = BookIngestor::default();
         let english = ingestor
-            .ingest_bytes(b"Chapter 1\n\nThis is an English audiobook.", BookFormat::Txt)
+            .ingest_bytes(
+                b"Chapter 1\n\nThis is an English audiobook.",
+                BookFormat::Txt,
+            )
             .expect("English book");
         let russian = ingestor
-            .ingest_bytes("Глава 1\n\nЭто русская аудиокнига.".as_bytes(), BookFormat::Txt)
+            .ingest_bytes(
+                "Глава 1\n\nЭто русская аудиокнига.".as_bytes(),
+                BookFormat::Txt,
+            )
             .expect("Russian book");
         assert_eq!(english.metadata.language, "en");
         assert_eq!(russian.metadata.language, "ru");
@@ -852,7 +857,10 @@ mod language_tests {
             format: None,
         });
         let book = ingestor
-            .ingest_bytes("Глава 1\n\nРусский текст с явно английской настройкой.".as_bytes(), BookFormat::Txt)
+            .ingest_bytes(
+                "Глава 1\n\nРусский текст с явно английской настройкой.".as_bytes(),
+                BookFormat::Txt,
+            )
             .expect("book");
         assert_eq!(book.metadata.language, "en");
     }

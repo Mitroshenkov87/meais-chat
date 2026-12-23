@@ -29,7 +29,11 @@ pub enum ImagesError {
     #[error("the image-stage age assessment blocked this 18+ operation (perceived age {perceived_age_years:.1})")]
     ContentBlocked { perceived_age_years: f32 },
     #[error("dataset contains {actual} photos; expected {min}..={max}")]
-    DatasetSize { min: usize, max: usize, actual: usize },
+    DatasetSize {
+        min: usize,
+        max: usize,
+        actual: usize,
+    },
     #[error("unsupported training base model: {0}")]
     UnsupportedBaseModel(String),
     #[error("invalid LoRA record: {0}")]
@@ -70,10 +74,7 @@ impl From<walkdir::Error> for ImagesError {
             .unwrap_or_else(|| "walking a dataset".into());
         match error.into_io_error() {
             Some(source) => Self::io(context, source),
-            None => Self::io(
-                context,
-                std::io::Error::other("directory traversal failed"),
-            ),
+            None => Self::io(context, std::io::Error::other("directory traversal failed")),
         }
     }
 }

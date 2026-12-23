@@ -482,11 +482,17 @@ impl ClarityWorkerBridge {
 
 fn emit_log(log: WorkerLog) {
     match log.level {
-        WorkerLogLevel::Trace => tracing::trace!(target: "meais_viewer::workers", "{}", log.message),
-        WorkerLogLevel::Debug => tracing::debug!(target: "meais_viewer::workers", "{}", log.message),
+        WorkerLogLevel::Trace => {
+            tracing::trace!(target: "meais_viewer::workers", "{}", log.message)
+        }
+        WorkerLogLevel::Debug => {
+            tracing::debug!(target: "meais_viewer::workers", "{}", log.message)
+        }
         WorkerLogLevel::Info => tracing::info!(target: "meais_viewer::workers", "{}", log.message),
         WorkerLogLevel::Warn => tracing::warn!(target: "meais_viewer::workers", "{}", log.message),
-        WorkerLogLevel::Error => tracing::error!(target: "meais_viewer::workers", "{}", log.message),
+        WorkerLogLevel::Error => {
+            tracing::error!(target: "meais_viewer::workers", "{}", log.message)
+        }
     }
 }
 
@@ -501,7 +507,10 @@ fn validate_model_id(model_id: &str) -> Result<()> {
 
 fn validate_path(kind: &str, path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
-        Err(ViewerError::invalid_input(kind, "the path must not be empty"))
+        Err(ViewerError::invalid_input(
+            kind,
+            "the path must not be empty",
+        ))
     } else {
         Ok(())
     }
@@ -532,10 +541,8 @@ mod tests {
 
     #[test]
     fn enlarge_uses_mdl_ids_and_json_lines_protocol_fields() {
-        let bridge = EnlargeWorkerBridge::new(
-            WorkerSpec::new("python"),
-            GpuLock::new("unused-gpu.lock"),
-        );
+        let bridge =
+            EnlargeWorkerBridge::new(WorkerSpec::new("python"), GpuLock::new("unused-gpu.lock"));
         let request = bridge
             .worker_request(&enlarge_request())
             .expect("Enlarge request");
@@ -584,10 +591,8 @@ mod tests {
 
     #[test]
     fn clarity_parameters_pin_restoration_boundaries() {
-        let bridge = ClarityWorkerBridge::new(
-            WorkerSpec::new("python"),
-            GpuLock::new("unused-gpu.lock"),
-        );
+        let bridge =
+            ClarityWorkerBridge::new(WorkerSpec::new("python"), GpuLock::new("unused-gpu.lock"));
         let request = bridge
             .worker_request(&ClarityRequest::new(
                 "viewcraft-clarity",
@@ -611,9 +616,7 @@ mod tests {
         );
         let cancellation = CancellationToken::new();
         cancellation.cancel();
-        let result = bridge
-            .enlarge(enlarge_request(), None, cancellation)
-            .await;
+        let result = bridge.enlarge(enlarge_request(), None, cancellation).await;
         assert!(matches!(result, Err(crate::ViewerError::Cancelled)));
         assert!(!directory.path().join("gpu.lock").exists());
     }

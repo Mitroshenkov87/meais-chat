@@ -96,9 +96,7 @@ impl SamplerConfig {
                 "guidance scale must be a finite nonnegative number",
             ));
         }
-        if !self.denoise_strength.is_finite()
-            || !(0.0..=1.0).contains(&self.denoise_strength)
-        {
+        if !self.denoise_strength.is_finite() || !(0.0..=1.0).contains(&self.denoise_strength) {
             return Err(ImagesError::invalid_input(
                 "sampler",
                 "denoise strength must be between zero and one",
@@ -180,13 +178,7 @@ pub struct RegionRefineSpec {
 }
 
 impl RegionRefineSpec {
-    pub fn new(
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        original_image_seed: u64,
-    ) -> Self {
+    pub fn new(x: u32, y: u32, width: u32, height: u32, original_image_seed: u64) -> Self {
         Self {
             x,
             y,
@@ -370,10 +362,7 @@ impl CanvasJobSpec {
         }
         if self.mode == GenerationMode::Restyle {
             let strength = self.restyle_strength_percent.ok_or_else(|| {
-                ImagesError::invalid_input(
-                    "Canvas restyle",
-                    "restyle strength is required",
-                )
+                ImagesError::invalid_input("Canvas restyle", "restyle strength is required")
             })?;
             if !(1..=100).contains(&strength) {
                 return Err(ImagesError::invalid_input(
@@ -384,10 +373,7 @@ impl CanvasJobSpec {
         }
         if self.mode == GenerationMode::Outpaint {
             let target = self.outpaint_target_size.ok_or_else(|| {
-                ImagesError::invalid_input(
-                    "Canvas outpaint",
-                    "an outpaint target size is required",
-                )
+                ImagesError::invalid_input("Canvas outpaint", "an outpaint target size is required")
             })?;
             if target.width == 0
                 || target.height == 0

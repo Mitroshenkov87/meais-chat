@@ -206,7 +206,8 @@ impl DubbingTranslator {
                 });
             }
         }
-        translated.sort_by_key(|segment| (segment.start_ms, segment.end_ms, segment.source_segment_id));
+        translated
+            .sort_by_key(|segment| (segment.start_ms, segment.end_ms, segment.source_segment_id));
         Ok(translated)
     }
 
@@ -231,7 +232,10 @@ impl DubbingTranslator {
                     character_budget,
                     syllable_budget,
                     context_before: index.checked_sub(1).and_then(|previous| {
-                        transcript.segments.get(previous).map(|item| item.text.as_str())
+                        transcript
+                            .segments
+                            .get(previous)
+                            .map(|item| item.text.as_str())
                     }),
                     context_after: transcript
                         .segments
@@ -256,8 +260,8 @@ impl DubbingTranslator {
             .options
             .context_tokens
             .saturating_sub(self.options.max_output_tokens);
-        let fixed_cost = estimate_message_tokens(&self.system_prompt(target_language))
-            .saturating_add(160);
+        let fixed_cost =
+            estimate_message_tokens(&self.system_prompt(target_language)).saturating_add(160);
         if fixed_cost >= prompt_budget {
             return Err(DubbingError::Translation(
                 "the translation instructions exceed the available context window".into(),
@@ -296,7 +300,9 @@ pub fn spoken_duration_budgets(
     syllables_per_second: f32,
 ) -> (usize, usize) {
     let seconds = duration_ms as f64 / 1_000.0;
-    let characters = (seconds * f64::from(characters_per_second)).round().max(1.0) as usize;
+    let characters = (seconds * f64::from(characters_per_second))
+        .round()
+        .max(1.0) as usize;
     let syllables = (seconds * f64::from(syllables_per_second)).round().max(1.0) as usize;
     (characters, syllables)
 }
@@ -378,11 +384,19 @@ fn parse_json_items(
         if item.index == 0 || item.index > expectations.len() || !seen.insert(item.index) {
             return Err(DubbingError::parse(
                 "translation response",
-                format!("item index {} is missing, duplicate, or out of range", item.index),
+                format!(
+                    "item index {} is missing, duplicate, or out of range",
+                    item.index
+                ),
             ));
         }
         let expected = &expectations[item.index - 1];
-        validate_translation(item.index, &expected.speaker, item.speaker.as_deref(), &item.translation)?;
+        validate_translation(
+            item.index,
+            &expected.speaker,
+            item.speaker.as_deref(),
+            &item.translation,
+        )?;
         output[item.index - 1] = item.translation.trim().to_owned();
     }
     Ok(output)
@@ -528,8 +542,8 @@ mod tests {
             {"index":2,"speaker":"speaker-b","translation":"Second"},
             {"index":1,"speaker":"speaker-a","translation":"First"}
         ]"#;
-        let (items, fallback) = parse_translation_response(response, &expectations())
-            .expect("JSON translations");
+        let (items, fallback) =
+            parse_translation_response(response, &expectations()).expect("JSON translations");
         assert_eq!(items, ["First", "Second"]);
         assert!(!fallback);
         let changed_speaker = r#"[{"index":1,"speaker":"other","translation":"First"},{"index":2,"speaker":"speaker-b","translation":"Second"}]"#;
@@ -539,8 +553,8 @@ mod tests {
     #[test]
     fn numbered_lines_are_a_deterministic_fallback() {
         let response = "1. [speaker-a] First line\n2. [speaker-b] Second line";
-        let (items, fallback) = parse_translation_response(response, &expectations())
-            .expect("numbered translations");
+        let (items, fallback) =
+            parse_translation_response(response, &expectations()).expect("numbered translations");
         assert_eq!(items, ["First line", "Second line"]);
         assert!(fallback);
         assert!(parse_translation_response("1. Only one", &expectations()).is_err());
@@ -561,12 +575,16 @@ mod tests {
             meais_core::worker::WorkerSpec::new("worker-that-must-not-start"),
             meais_core::gpu_lock::GpuLock::new(directory.path().join("gpu.lock")),
         );
-        assert!(DubbingTranslator::local_or_worker("http://127.0.0.1:1", worker.clone(), false)
-            .worker
-            .is_some());
-        assert!(DubbingTranslator::local_or_worker("http://127.0.0.1:1", worker, true)
-            .worker
-            .is_none());
+        assert!(
+            DubbingTranslator::local_or_worker("http://127.0.0.1:1", worker.clone(), false)
+                .worker
+                .is_some()
+        );
+        assert!(
+            DubbingTranslator::local_or_worker("http://127.0.0.1:1", worker, true)
+                .worker
+                .is_none()
+        );
     }
 
     #[test]

@@ -60,20 +60,21 @@ impl MediaProbeResult {
                         format!("audio stream {index} does not exist"),
                     )
                 }),
-            AudioTrackSelector::Language(language) => self
-                .audio_streams
-                .iter()
-                .find(|stream| {
-                    stream.language.as_deref().is_some_and(|candidate| {
-                        candidate.eq_ignore_ascii_case(language.as_str())
+            AudioTrackSelector::Language(language) => {
+                self.audio_streams
+                    .iter()
+                    .find(|stream| {
+                        stream.language.as_deref().is_some_and(|candidate| {
+                            candidate.eq_ignore_ascii_case(language.as_str())
+                        })
                     })
-                })
-                .ok_or_else(|| {
-                    DubbingError::invalid_input(
-                        "audio track selector",
-                        format!("no audio stream uses language `{language}`"),
-                    )
-                }),
+                    .ok_or_else(|| {
+                        DubbingError::invalid_input(
+                            "audio track selector",
+                            format!("no audio stream uses language `{language}`"),
+                        )
+                    })
+            }
         }
     }
 }
@@ -418,14 +419,17 @@ pub fn find_embedded_subtitle_stream<'a>(
         .iter()
         .filter(|stream| is_text_subtitle_codec(&stream.codec_name))
         .filter(|stream| {
-            stream
-                .language
-                .as_deref()
-                .is_some_and(|candidate| normalized_language(candidate) == normalized_language(language))
+            stream.language.as_deref().is_some_and(|candidate| {
+                normalized_language(candidate) == normalized_language(language)
+            })
         })
         .min_by_key(|stream| {
             let title = stream.title.as_deref().unwrap_or_default().to_lowercase();
-            (title.contains("forced"), title.contains("sdh"), stream.index)
+            (
+                title.contains("forced"),
+                title.contains("sdh"),
+                stream.index,
+            )
         })
 }
 
@@ -500,10 +504,9 @@ pub fn pick_original_audio_track(probe: &MediaProbeResult, target_language: &str
                 .iter()
                 .any(|word| title.contains(word));
             let target = !target_language.is_empty()
-                && stream
-                    .language
-                    .as_deref()
-                    .is_some_and(|language| normalized_language(language) == normalized_language(target_language));
+                && stream.language.as_deref().is_some_and(|language| {
+                    normalized_language(language) == normalized_language(target_language)
+                });
             let original = title.contains("original") || title.contains("оригинал");
             (undesirable, target, !original, stream.index)
         })
@@ -616,7 +619,10 @@ pub fn mux_dub_command(
 ) -> Result<CommandSpec> {
     probe.validate_for_dubbing()?;
     if title.trim().is_empty() {
-        return Err(DubbingError::invalid_input("muxing", "the audio title must not be empty"));
+        return Err(DubbingError::invalid_input(
+            "muxing",
+            "the audio title must not be empty",
+        ));
     }
     let dub_index = probe.audio_streams.len();
     let mut command = CommandSpec::new(program);
@@ -646,7 +652,10 @@ pub fn mux_dub_command(
         output.as_ref().as_os_str().into(),
     ];
     for index in 0..dub_index {
-        command.argv.insert(command.argv.len() - 1, format!("-disposition:a:{index}").into());
+        command.argv.insert(
+            command.argv.len() - 1,
+            format!("-disposition:a:{index}").into(),
+        );
         command.argv.insert(command.argv.len() - 1, "0".into());
     }
     Ok(command)
@@ -702,7 +711,11 @@ pub fn poster_frame_command(
     at_sec: f64,
     output: impl AsRef<Path>,
 ) -> CommandSpec {
-    let at_sec = if at_sec.is_finite() { at_sec.max(0.0) } else { 0.0 };
+    let at_sec = if at_sec.is_finite() {
+        at_sec.max(0.0)
+    } else {
+        0.0
+    };
     let mut command = CommandSpec::new(program);
     command.argv = vec![
         "-nostdin".into(),
@@ -737,12 +750,14 @@ pub async fn run_command(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| DubbingError::io(format!("spawning {display}"), error))?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        DubbingError::Media("media command standard output was not piped".into())
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        DubbingError::Media("media command standard error was not piped".into())
-    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DubbingError::Media("media command standard output was not piped".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| DubbingError::Media("media command standard error was not piped".into()))?;
     let stdout_task = tokio::spawn(read_all(stdout));
     let stderr_task = tokio::spawn(read_all(stderr));
 
@@ -865,8 +880,8 @@ mod tests {
 
     #[test]
     fn extraction_selects_the_original_stream_and_pcm_format() {
-        let command = audio_extraction_command("ffmpeg", "film.mkv", 4, "source.wav", 2)
-            .expect("command");
+        let command =
+            audio_extraction_command("ffmpeg", "film.mkv", 4, "source.wav", 2).expect("command");
         let args: Vec<_> = command
             .argv
             .iter()
@@ -955,7 +970,11 @@ mod tests {
         assert_eq!(selected.index, 3);
         let command = extract_subtitle_command("ffmpeg", "film.mkv", selected, "captions.srt")
             .expect("command");
-        let args: Vec<_> = command.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        let args: Vec<_> = command
+            .argv
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
         assert!(args.windows(2).any(|pair| pair == ["-map", "0:3"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:s", "srt"]));
         let picture = SubtitleStreamInfo {
@@ -1012,7 +1031,11 @@ mod tests {
             9.0,
         )
         .expect("command");
-        let args: Vec<_> = command.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        let args: Vec<_> = command
+            .argv
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
         let filter = args
             .windows(2)
             .find(|pair| pair[0] == "-filter_complex")
@@ -1042,17 +1065,30 @@ mod tests {
         let args: Vec<_> = mux.argv.iter().map(|arg| arg.to_string_lossy()).collect();
         assert!(args.windows(2).any(|pair| pair == ["-c", "copy"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:a:2", "flac"]));
-        assert!(args.windows(2).any(|pair| pair == ["-disposition:a:2", "default"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:a:2", "default"]));
 
-        let preview = preview_clip_command("ffmpeg", "source.mkv", 1.0, 10.0, "dub.wav", "preview.mp4")
-            .expect("preview");
-        let args: Vec<_> = preview.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        let preview =
+            preview_clip_command("ffmpeg", "source.mkv", 1.0, 10.0, "dub.wav", "preview.mp4")
+                .expect("preview");
+        let args: Vec<_> = preview
+            .argv
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
         assert!(args.windows(2).any(|pair| pair == ["-ss", "1.000"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:v", "mpeg4"]));
-        assert!(preview_clip_command("ffmpeg", "source.mkv", 0.0, 0.0, "dub.wav", "bad.mp4").is_err());
+        assert!(
+            preview_clip_command("ffmpeg", "source.mkv", 0.0, 0.0, "dub.wav", "bad.mp4").is_err()
+        );
 
         let poster = poster_frame_command("ffmpeg", "source.mkv", -2.0, "poster.jpg");
-        let args: Vec<_> = poster.argv.iter().map(|arg| arg.to_string_lossy()).collect();
+        let args: Vec<_> = poster
+            .argv
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
         assert!(args.windows(2).any(|pair| pair == ["-ss", "0.000"]));
         assert!(args.windows(2).any(|pair| pair == ["-frames:v", "1"]));
     }

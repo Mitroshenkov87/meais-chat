@@ -113,7 +113,10 @@ impl PlaybackState {
     }
 
     pub fn pause(&mut self) {
-        if matches!(self.status, PlaybackStatus::Playing | PlaybackStatus::Buffering) {
+        if matches!(
+            self.status,
+            PlaybackStatus::Playing | PlaybackStatus::Buffering
+        ) {
             self.status = PlaybackStatus::Paused;
         }
     }
@@ -173,11 +176,7 @@ impl PlaybackState {
         Ok(())
     }
 
-    pub fn jump_to_paragraph(
-        &mut self,
-        chapter_id: Uuid,
-        paragraph_id: Uuid,
-    ) -> Result<()> {
+    pub fn jump_to_paragraph(&mut self, chapter_id: Uuid, paragraph_id: Uuid) -> Result<()> {
         let chapter = self
             .chapters
             .iter()
@@ -223,8 +222,7 @@ impl PlaybackState {
             created_at: Utc::now(),
         };
         self.bookmarks.push(bookmark.clone());
-        self.bookmarks
-            .sort_by_key(|bookmark| bookmark.created_at);
+        self.bookmarks.sort_by_key(|bookmark| bookmark.created_at);
         bookmark
     }
 

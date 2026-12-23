@@ -207,8 +207,9 @@ pub struct FormatDetection {
 }
 
 pub fn detect_magic(bytes: &[u8]) -> Option<MediaFormat> {
-    if bytes.starts_with(&[0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a])
-        || bytes.starts_with(&[0xff, 0x0a])
+    if bytes.starts_with(&[
+        0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a,
+    ]) || bytes.starts_with(&[0xff, 0x0a])
     {
         return Some(MediaFormat::Jxl);
     }
@@ -481,13 +482,28 @@ pub fn choices() -> Vec<FormatChoice> {
 
 pub fn choices_with_heic(heic_available: bool) -> Vec<FormatChoice> {
     let mut rows = vec![
-        FormatChoice { label: "AVIF", id: "avif" },
-        FormatChoice { label: "JPEG XL", id: "jxl" },
-        FormatChoice { label: "WebP", id: "webp" },
-        FormatChoice { label: "JPEG (legacy)", id: "jpeg" },
+        FormatChoice {
+            label: "AVIF",
+            id: "avif",
+        },
+        FormatChoice {
+            label: "JPEG XL",
+            id: "jxl",
+        },
+        FormatChoice {
+            label: "WebP",
+            id: "webp",
+        },
+        FormatChoice {
+            label: "JPEG (legacy)",
+            id: "jpeg",
+        },
     ];
     if heic_available {
-        rows.push(FormatChoice { label: "HEIC (legacy)", id: "heic" });
+        rows.push(FormatChoice {
+            label: "HEIC (legacy)",
+            id: "heic",
+        });
     }
     rows
 }
@@ -601,7 +617,8 @@ mod tests {
     use super::{
         choices_with_heic, conversion_output_path, detect_format, detect_magic, encode_image,
         jxl_distance, normalize_format_with_heic, output_extension, require_enlarge_output_format,
-        require_output_format_with_heic, EncodeOptions, EncoderPlan, FormatDetectionSource, MediaFormat,
+        require_output_format_with_heic, EncodeOptions, EncoderPlan, FormatDetectionSource,
+        MediaFormat,
     };
 
     fn sample_image() -> DynamicImage {
@@ -610,7 +627,10 @@ mod tests {
 
     #[test]
     fn detects_modern_and_legacy_signatures() {
-        assert_eq!(detect_magic(b"\x89PNG\r\n\x1a\nrest"), Some(MediaFormat::Png));
+        assert_eq!(
+            detect_magic(b"\x89PNG\r\n\x1a\nrest"),
+            Some(MediaFormat::Png)
+        );
         assert_eq!(detect_magic(&[0xff, 0x0a, 0x01]), Some(MediaFormat::Jxl));
         assert_eq!(
             detect_magic(&[0, 0, 0, 0x18, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f']),
@@ -620,7 +640,10 @@ mod tests {
             detect_magic(b"RIFF\x04\0\0\0WEBPVP8 "),
             Some(MediaFormat::Webp)
         );
-        assert_eq!(detect_magic(b"  <?xml version=\"1.0\"?><svg></svg>"), Some(MediaFormat::Svg));
+        assert_eq!(
+            detect_magic(b"  <?xml version=\"1.0\"?><svg></svg>"),
+            Some(MediaFormat::Svg)
+        );
     }
 
     #[test]
@@ -629,7 +652,9 @@ mod tests {
         assert_eq!(detection.format, MediaFormat::Gif);
         assert_eq!(detection.source, FormatDetectionSource::MagicBytes);
         assert_eq!(
-            detect_format("photo.jxl", b"unrecognized").expect("extension").format,
+            detect_format("photo.jxl", b"unrecognized")
+                .expect("extension")
+                .format,
             MediaFormat::Jxl
         );
     }
@@ -642,7 +667,8 @@ mod tests {
             (MediaFormat::Webp, &b"RIFF"[..]),
             (MediaFormat::Bmp, &b"BM"[..]),
         ] {
-            let bytes = encode_image(&sample_image(), &EncodeOptions::new(format)).expect("encoded");
+            let bytes =
+                encode_image(&sample_image(), &EncodeOptions::new(format)).expect("encoded");
             assert!(bytes.starts_with(prefix), "unexpected {format:?} signature");
         }
         let tiff = encode_image(&sample_image(), &EncodeOptions::new(MediaFormat::Tiff))
@@ -672,7 +698,10 @@ mod tests {
         assert_eq!(jxl_distance(60), 2.0);
         assert!(require_output_format_with_heic("png", false, false).is_err());
         assert!(require_output_format_with_heic("avif", true, false).is_err());
-        assert_eq!(require_output_format_with_heic("jxl", true, false).expect("JXL"), "jxl");
+        assert_eq!(
+            require_output_format_with_heic("jxl", true, false).expect("JXL"),
+            "jxl"
+        );
         assert_eq!(output_extension("jpg").expect("extension"), ".jpg");
         assert_eq!(
             require_enlarge_output_format("png", MediaFormat::Png, true, false).expect("PNG copy"),

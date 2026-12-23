@@ -112,14 +112,12 @@ pub fn encode(image: &DynamicImage, destination: impl AsRef<Path>, quality: u8) 
     })?;
     let destination = destination.as_ref();
     if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| ViewerError::io("creating HEIC output directory", error))?;
+        fs::create_dir_all(parent)
+            .map_err(|error| ViewerError::io("creating HEIC output directory", error))?;
     }
     let temporary = TempDirectory::new("meais-heic-encode")?;
     let source = temporary.path.join("frame.png");
-    image
-        .to_rgb8()
-        .save(&source)
-        .map_err(ViewerError::from)?;
+    image.to_rgb8().save(&source).map_err(ViewerError::from)?;
     let status = Command::new(executable)
         .arg("-q")
         .arg(quality.to_string())
@@ -155,7 +153,11 @@ fn executable_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let extensions: Vec<OsString> = if cfg!(windows) {
         std::env::var_os("PATHEXT")
-            .map(|value| std::env::split_paths(&value).map(|path| path.into_os_string()).collect())
+            .map(|value| {
+                std::env::split_paths(&value)
+                    .map(|path| path.into_os_string())
+                    .collect()
+            })
             .unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into()])
     } else {
         vec![OsString::new()]
@@ -184,7 +186,8 @@ impl TempDirectory {
             .unwrap_or_default()
             .as_nanos();
         let path = std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path).map_err(|error| ViewerError::io("creating a HEIC temporary directory", error))?;
+        fs::create_dir(&path)
+            .map_err(|error| ViewerError::io("creating a HEIC temporary directory", error))?;
         Ok(Self { path })
     }
 }
@@ -215,7 +218,12 @@ mod tests {
         assert!(is_heic(&container(b"avif", b"mif1")));
         assert!(!is_heic(&container(b"avif", b"avis")));
         assert!(!is_heic(b"not a container"));
-        assert_eq!(heic_brands(&container(b"heic", b"heic")).expect("brands").len(), 1);
+        assert_eq!(
+            heic_brands(&container(b"heic", b"heic"))
+                .expect("brands")
+                .len(),
+            1
+        );
     }
 
     #[test]

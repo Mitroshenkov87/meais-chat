@@ -81,7 +81,8 @@ impl Default for SegmenterConfig {
 pub fn clean_timed_words(words: &[TimedWord], language: Option<&str>) -> Vec<TimedWord> {
     static JUNK: OnceLock<Regex> = OnceLock::new();
     static MIXED: OnceLock<Regex> = OnceLock::new();
-    let junk = JUNK.get_or_init(|| Regex::new(r"[=#<>\[\]{}|\\^~_*@\u{fffd}]+").expect("junk regex"));
+    let junk =
+        JUNK.get_or_init(|| Regex::new(r"[=#<>\[\]{}|\\^~_*@\u{fffd}]+").expect("junk regex"));
     let mixed = MIXED.get_or_init(|| {
         Regex::new(r"[^\W\d_]{2,}\d+[^\W\d_]+|\d+[^\W\d_]{3,}\d").expect("mixed token regex")
     });
@@ -128,8 +129,8 @@ fn strip_foreign_script(text: &str, language: Option<&str>) -> String {
             }
             let code = *character as u32;
             match language {
-                "en" | "de" | "fr" | "es" | "it" | "pt" | "nl" | "pl" | "cs" | "sv"
-                | "da" | "no" | "fi" | "tr" | "ro" | "hu" => {
+                "en" | "de" | "fr" | "es" | "it" | "pt" | "nl" | "pl" | "cs" | "sv" | "da"
+                | "no" | "fi" | "tr" | "ro" | "hu" => {
                     code < 0x250 || (0x1e00..=0x1eff).contains(&code)
                 }
                 "ru" | "uk" | "be" | "bg" | "sr" | "kk" => {
@@ -189,15 +190,14 @@ pub fn is_sentence_end(word: &str, next_word: Option<&str>) -> bool {
             .trim_end_matches(['"', '\'', '»', '”', ')'])
             .to_lowercase();
         const ABBREVIATIONS: &[&str] = &[
-            "mr.", "mrs.", "ms.", "dr.", "st.", "vs.", "etc.", "jr.", "sr.", "prof.",
-            "e.g.", "i.e.", "u.s.", "a.m.", "p.m.", "т.е.", "т.д.", "т.п.", "г.",
+            "mr.", "mrs.", "ms.", "dr.", "st.", "vs.", "etc.", "jr.", "sr.", "prof.", "e.g.",
+            "i.e.", "u.s.", "a.m.", "p.m.", "т.е.", "т.д.", "т.п.", "г.",
         ];
         if ABBREVIATIONS.contains(&lowercase.as_str()) {
             return false;
         }
-        let acronym = ACRONYM.get_or_init(|| {
-            Regex::new(r"^(?:[a-zа-я]\.){2,}$").expect("acronym regex")
-        });
+        let acronym =
+            ACRONYM.get_or_init(|| Regex::new(r"^(?:[a-zа-я]\.){2,}$").expect("acronym regex"));
         if acronym.is_match(lowercase.trim_end_matches(','))
             && next_word
                 .and_then(|word| word.trim_start().chars().next())
@@ -239,7 +239,9 @@ pub fn segment_words_with_turns(
     let max_duration = if punctuated {
         config.max_duration_sec
     } else {
-        config.max_duration_sec.min(config.max_unpunctuated_duration_sec)
+        config
+            .max_duration_sec
+            .min(config.max_unpunctuated_duration_sec)
     };
     let mut pieces: Vec<Vec<TimedWord>> = vec![vec![words[0].clone()]];
     for index in 1..words.len() {
@@ -261,7 +263,12 @@ pub fn segment_words_with_turns(
         .all(|word| !word.text.chars().any(char::is_uppercase));
     let mut output = Vec::new();
     for (piece_index, piece) in pieces.iter().enumerate() {
-        for part in split_long_piece(piece, max_duration, config.max_words.max(1), config.max_chars.max(8)) {
+        for part in split_long_piece(
+            piece,
+            max_duration,
+            config.max_words.max(1),
+            config.max_chars.max(8),
+        ) {
             let mut text = part
                 .iter()
                 .map(|word| word.text.trim())
@@ -271,7 +278,9 @@ pub fn segment_words_with_turns(
                 text = capitalize_english_i(&text);
             }
             text = tidy_punctuation(&text);
-            if text.is_empty() || impossible_rate(part[0].start_sec, part[part.len() - 1].end_sec, &text) {
+            if text.is_empty()
+                || impossible_rate(part[0].start_sec, part[part.len() - 1].end_sec, &text)
+            {
                 continue;
             }
             uppercase_first(&mut text);
@@ -336,8 +345,13 @@ fn split_long_piece(
     max_chars: usize,
 ) -> Vec<Vec<TimedWord>> {
     let duration = piece[piece.len() - 1].end_sec - piece[0].start_sec;
-    let chars = piece.iter().map(|word| word.text.trim().len() + 1).sum::<usize>();
-    if (duration <= max_duration && piece.len() <= max_words && chars <= max_chars) || piece.len() < 4 {
+    let chars = piece
+        .iter()
+        .map(|word| word.text.trim().len() + 1)
+        .sum::<usize>();
+    if (duration <= max_duration && piece.len() <= max_words && chars <= max_chars)
+        || piece.len() < 4
+    {
         return vec![piece.to_vec()];
     }
     let mut best_index = None;
@@ -360,9 +374,33 @@ fn split_long_piece(
             score += 1.0;
         }
         const CONJUNCTIONS: &[&str] = &[
-            "and", "but", "so", "because", "or", "then", "which", "that", "when", "if",
-            "while", "until", "although", "и", "но", "а", "потому", "или", "что", "когда",
-            "если", "und", "aber", "weil", "oder", "dass", "wenn",
+            "and",
+            "but",
+            "so",
+            "because",
+            "or",
+            "then",
+            "which",
+            "that",
+            "when",
+            "if",
+            "while",
+            "until",
+            "although",
+            "и",
+            "но",
+            "а",
+            "потому",
+            "или",
+            "что",
+            "когда",
+            "если",
+            "und",
+            "aber",
+            "weil",
+            "oder",
+            "dass",
+            "wenn",
         ];
         if CONJUNCTIONS.contains(&next.as_str()) {
             score += 0.4;
@@ -373,14 +411,24 @@ fn split_long_piece(
             best_index = Some(index);
         }
     }
-    let index = best_index.unwrap_or(piece.len() / 2).clamp(1, piece.len() - 1);
+    let index = best_index
+        .unwrap_or(piece.len() / 2)
+        .clamp(1, piece.len() - 1);
     let mut left = split_long_piece(&piece[..index], max_duration, max_words, max_chars);
-    left.extend(split_long_piece(&piece[index..], max_duration, max_words, max_chars));
+    left.extend(split_long_piece(
+        &piece[index..],
+        max_duration,
+        max_words,
+        max_chars,
+    ));
     left
 }
 
 fn impossible_rate(start: f64, end: f64, text: &str) -> bool {
-    let letters = text.chars().filter(|character| character.is_alphanumeric()).count();
+    let letters = text
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .count();
     letters >= 6 && letters as f64 / (end - start).max(0.01) > 40.0
 }
 
@@ -420,12 +468,18 @@ fn capitalize_english_i(text: &str) -> String {
         .replace_all(text, "I");
     CONTRACTION
         .get_or_init(|| Regex::new(r"\bi'(m|ve|ll|d)\b").expect("contraction regex"))
-        .replace_all(&text, |captures: &regex::Captures<'_>| format!("I'{}", &captures[1]))
+        .replace_all(&text, |captures: &regex::Captures<'_>| {
+            format!("I'{}", &captures[1])
+        })
         .into_owned()
 }
 
 fn uppercase_first(text: &mut String) {
-    if let Some(first) = text.chars().next().filter(|character| character.is_lowercase()) {
+    if let Some(first) = text
+        .chars()
+        .next()
+        .filter(|character| character.is_lowercase())
+    {
         let uppercase: String = first.to_uppercase().collect();
         text.replace_range(..first.len_utf8(), &uppercase);
     }
@@ -465,7 +519,10 @@ mod tests {
         let mut paused = words(&["one", "two"], 0.4);
         paused[1].start_sec = 2.0;
         paused[1].end_sec = 2.3;
-        assert_eq!(segment_words_into_lines(&paused, &SegmenterConfig::default()).len(), 2);
+        assert_eq!(
+            segment_words_into_lines(&paused, &SegmenterConfig::default()).len(),
+            2
+        );
     }
 
     #[test]
@@ -474,7 +531,10 @@ mod tests {
             TimedWord::new(0.0, 0.4, " Hello").with_speaker("a"),
             TimedWord::new(0.4, 0.8, " there").with_speaker("b"),
         ];
-        assert_eq!(segment_words_into_lines(&input, &SegmenterConfig::default()).len(), 2);
+        assert_eq!(
+            segment_words_into_lines(&input, &SegmenterConfig::default()).len(),
+            2
+        );
         let input = words(&["Hello", "there"], 0.4);
         let turns = [
             SpeakerTurn::new(0.0, 0.4, "a"),
@@ -497,12 +557,17 @@ mod tests {
             },
         );
         assert!(lines.len() >= 3);
-        assert!(lines.iter().all(|line| line.end_sec - line.start_sec <= 8.0));
+        assert!(lines
+            .iter()
+            .all(|line| line.end_sec - line.start_sec <= 8.0));
     }
 
     #[test]
     fn character_limit_splits_even_short_word_lists() {
-        let input = words(&["extraordinary", "remarkable", "exceptional", "outstanding"], 0.5);
+        let input = words(
+            &["extraordinary", "remarkable", "exceptional", "outstanding"],
+            0.5,
+        );
         let lines = segment_words_into_lines(
             &input,
             &SegmenterConfig {
@@ -542,6 +607,9 @@ mod tests {
         let input = words(&["hello", "world"], 0.01);
         assert!(segment_words_into_lines(&input, &SegmenterConfig::default()).is_empty());
         let input = words(&["i'm", "here"], 0.4);
-        assert_eq!(segment_words_into_lines(&input, &SegmenterConfig::default())[0].text, "I'm here");
+        assert_eq!(
+            segment_words_into_lines(&input, &SegmenterConfig::default())[0].text,
+            "I'm here"
+        );
     }
 }

@@ -539,22 +539,19 @@ impl WarmWorker {
         if let Some(directory) = &spec.current_dir {
             command.current_dir(directory);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|error| MeaisError::io(format!("spawning {}", spec.program.display()), error))?;
+        let mut child = command.spawn().map_err(|error| {
+            MeaisError::io(format!("spawning {}", spec.program.display()), error)
+        })?;
         let pid = child.id().unwrap_or(0);
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| MeaisError::WorkerProtocol("worker standard input was not piped".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| MeaisError::WorkerProtocol("worker standard output was not piped".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| MeaisError::WorkerProtocol("worker standard error was not piped".into()))?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            MeaisError::WorkerProtocol("worker standard input was not piped".into())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            MeaisError::WorkerProtocol("worker standard output was not piped".into())
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            MeaisError::WorkerProtocol("worker standard error was not piped".into())
+        })?;
         let stderr_lines = Arc::new(StdMutex::new(VecDeque::new()));
         let stderr_buffer = Arc::clone(&stderr_lines);
         let stderr_task = tokio::spawn(async move {
@@ -709,10 +706,7 @@ impl PersistentWorkerPool {
         envelope.validate()?;
         let spec = resolve_worker_python(spec).await?;
         let _gpu_guard = if spec.requires_gpu {
-            let lock = self
-                .gpu_lock
-                .as_ref()
-                .ok_or(MeaisError::MissingGpuLock)?;
+            let lock = self.gpu_lock.as_ref().ok_or(MeaisError::MissingGpuLock)?;
             let model_id = spec.model_id.clone().ok_or_else(|| {
                 MeaisError::InvalidWorkerRequest("a GPU worker requires a model identifier".into())
             })?;

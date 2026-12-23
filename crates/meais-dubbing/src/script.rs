@@ -185,7 +185,11 @@ pub fn build_script_from_cues(cues: &[SubtitleCue], target: bool) -> Vec<ScriptL
         let mut line = ScriptLine::new(cue.start_sec, cue.end_sec, "");
         line.source = ScriptSource::Subtitles;
         line.keep_original = music;
-        line.kind = if music { ScriptLineKind::Music } else { ScriptLineKind::Speech };
+        line.kind = if music {
+            ScriptLineKind::Music
+        } else {
+            ScriptLineKind::Speech
+        };
         line.tag = sdh_speaker(&cue.text);
         if target {
             line.translation = text;
@@ -285,21 +289,18 @@ pub fn assign_speakers(lines: &mut [ScriptLine], turns: &[SpeakerTurn]) {
     for line in lines {
         let mut scores: BTreeMap<&str, f64> = BTreeMap::new();
         for turn in turns {
-            let overlap = overlap(
-                line.start_sec,
-                line.end_sec,
-                turn.start_sec,
-                turn.end_sec,
-            );
+            let overlap = overlap(line.start_sec, line.end_sec, turn.start_sec, turn.end_sec);
             if overlap > 0.0 {
                 *scores.entry(&turn.speaker).or_default() += overlap;
             }
         }
-        if let Some((speaker, _)) = scores
-            .into_iter()
-            .max_by(|(left_name, left), (right_name, right)| {
-                left.total_cmp(right).then_with(|| right_name.cmp(left_name))
-            })
+        if let Some((speaker, _)) =
+            scores
+                .into_iter()
+                .max_by(|(left_name, left), (right_name, right)| {
+                    left.total_cmp(right)
+                        .then_with(|| right_name.cmp(left_name))
+                })
         {
             line.speaker = Some(speaker.to_owned());
         }
@@ -334,7 +335,11 @@ pub fn speakers_from_tags(lines: &[ScriptLine], min_coverage: f64) -> BTreeMap<u
         }
         output.insert(
             line.id,
-            if last.is_empty() { first.clone() } else { last.clone() },
+            if last.is_empty() {
+                first.clone()
+            } else {
+                last.clone()
+            },
         );
     }
     output
@@ -345,7 +350,10 @@ fn title_case(text: &str) -> String {
         .map(|word| {
             let mut chars = word.chars();
             chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()
+                first
+                    .to_uppercase()
+                    .chain(chars.flat_map(char::to_lowercase))
+                    .collect()
             })
         })
         .collect::<Vec<_>>()
@@ -372,7 +380,12 @@ pub fn cluster_speakers(features: &[Vec<f32>], threshold: f32, max_speakers: usi
         }
     }
     for row in &mut centered {
-        let norm = row.iter().map(|value| value * value).sum::<f32>().sqrt().max(1e-9);
+        let norm = row
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt()
+            .max(1e-9);
         for value in row {
             *value /= norm;
         }
@@ -454,7 +467,10 @@ pub fn estimate_spoken_duration(text: &str, language: &str) -> f64 {
         "de" => 5.2,
         _ => 5.2,
     };
-    let short_pauses = text.chars().filter(|character| matches!(character, ',' | ';' | ':')).count();
+    let short_pauses = text
+        .chars()
+        .filter(|character| matches!(character, ',' | ';' | ':'))
+        .count();
     let trimmed = text.trim_end_matches(['.', '!', '?', '…', ' ']);
     let sentence_pauses = trimmed
         .chars()
@@ -480,19 +496,24 @@ pub fn fit_text_to_slot(text: &str, language: &str, slot_sec: f64) -> String {
 }
 
 pub fn kept_share(variant: &str, text: &str) -> f64 {
-    let letters = text.chars().filter(|character| character.is_alphanumeric()).count();
+    let letters = text
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .count();
     if letters == 0 {
         1.0
     } else {
-        (variant.chars().filter(|character| character.is_alphanumeric()).count() as f64
+        (variant
+            .chars()
+            .filter(|character| character.is_alphanumeric())
+            .count() as f64
             / letters as f64)
             .min(1.0)
     }
 }
 
 pub fn acceptable_variant(variant: &str, text: &str, min_keep: f64) -> bool {
-    kept_share(variant, text) >= min_keep
-        && (word_count(variant) >= 2 || word_count(text) < 2)
+    kept_share(variant, text) >= min_keep && (word_count(variant) >= 2 || word_count(text) < 2)
 }
 
 fn word_count(text: &str) -> usize {
@@ -536,9 +557,35 @@ pub fn shorten_text(text: &str, language: &str, min_keep: f64) -> Vec<String> {
         .into_owned();
     add(without_parenthetical.clone(), &mut output);
     let fillers: &[&str] = match language {
-        "ru" => &["вообще-то", "так сказать", "послушай", "в общем", "знаете", "знаешь", "просто", "слушай", "как бы", "ладно", "ведь", "ну", "вот", "же"],
-        "en" => &["you know", "actually", "i mean", "really", "just", "well", "okay", "like", "so", "oh"],
-        "de" => &["eigentlich", "na ja", "halt", "eben", "doch", "also", "mal", "ja"],
+        "ru" => &[
+            "вообще-то",
+            "так сказать",
+            "послушай",
+            "в общем",
+            "знаете",
+            "знаешь",
+            "просто",
+            "слушай",
+            "как бы",
+            "ладно",
+            "ведь",
+            "ну",
+            "вот",
+            "же",
+        ],
+        "en" => &[
+            "you know", "actually", "i mean", "really", "just", "well", "okay", "like", "so", "oh",
+        ],
+        "de" => &[
+            "eigentlich",
+            "na ja",
+            "halt",
+            "eben",
+            "doch",
+            "also",
+            "mal",
+            "ja",
+        ],
         _ => &[],
     };
     let mut shortened = without_parenthetical;
@@ -573,7 +620,10 @@ pub fn shorten_text(text: &str, language: &str, min_keep: f64) -> Vec<String> {
         }
     }
     if !clauses.is_empty() && start < shortened.len() {
-        let candidate = format!("{}.", clauses.join(" ").trim_end_matches([',', ';', ':', ' ']));
+        let candidate = format!(
+            "{}.",
+            clauses.join(" ").trim_end_matches([',', ';', ':', ' '])
+        );
         add(candidate, &mut output);
     }
     output
@@ -660,7 +710,10 @@ mod tests {
         };
         let lines = build_script_from_asr(&[segment], Some("en"), &[], &SegmenterConfig::default());
         assert!(lines.len() >= 2);
-        assert_eq!(lines.iter().map(|line| line.id).collect::<Vec<_>>(), (1..=lines.len()).collect::<Vec<_>>());
+        assert_eq!(
+            lines.iter().map(|line| line.id).collect::<Vec<_>>(),
+            (1..=lines.len()).collect::<Vec<_>>()
+        );
         assert!(lines.iter().all(|line| line.duration_sec() <= 6.0));
     }
 
@@ -709,18 +762,30 @@ mod tests {
     fn estimates_syllables_and_spoken_duration() {
         assert_eq!(estimate_syllables("Hello world", "en"), 3);
         assert_eq!(estimate_syllables("Привет", "ru"), 2);
-        assert!(estimate_spoken_duration("Привет, как дела?", "ru") < estimate_spoken_duration("Здравствуйте, как поживаете в этот прекрасный вечер?", "ru"));
-        assert!(estimate_spoken_duration("Wait, stop.", "en") > estimate_spoken_duration("Wait stop", "en"));
+        assert!(
+            estimate_spoken_duration("Привет, как дела?", "ru")
+                < estimate_spoken_duration(
+                    "Здравствуйте, как поживаете в этот прекрасный вечер?",
+                    "ru"
+                )
+        );
+        assert!(
+            estimate_spoken_duration("Wait, stop.", "en")
+                > estimate_spoken_duration("Wait stop", "en")
+        );
     }
 
     #[test]
     fn shortening_preserves_meaning_and_fits_slots() {
-        let text = "Ну, знаешь, я просто хотел сказать (тихо), что это было очень, очень важно, понимаешь";
+        let text =
+            "Ну, знаешь, я просто хотел сказать (тихо), что это было очень, очень важно, понимаешь";
         let variants = shorten_text(text, "ru", 0.7);
         assert!(!variants.is_empty());
         assert!(variants.iter().all(|variant| variant.len() < text.len()));
         assert!(!variants[0].contains("(тихо)"));
-        assert!(variants.iter().all(|variant| acceptable_variant(variant, text, 0.7)));
+        assert!(variants
+            .iter()
+            .all(|variant| acceptable_variant(variant, text, 0.7)));
         assert!(fit_text_to_slot(text, "ru", 1.0).len() < text.len());
         assert_eq!(fit_text_to_slot("Да.", "ru", 2.0), "Да.");
     }

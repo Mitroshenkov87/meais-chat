@@ -70,7 +70,11 @@ pub fn plan_chunks(frame_count: u64, cuts: &[u64], max_frames: u64) -> Result<Ve
         ));
     }
     let mut bounds = vec![0];
-    bounds.extend(cuts.iter().copied().filter(|cut| *cut > 0 && *cut < frame_count));
+    bounds.extend(
+        cuts.iter()
+            .copied()
+            .filter(|cut| *cut > 0 && *cut < frame_count),
+    );
     bounds.push(frame_count);
     bounds.sort_unstable();
     bounds.dedup();
@@ -92,7 +96,10 @@ mod tests {
 
     #[test]
     fn chunks_reset_at_cuts_and_split_long_scenes() {
-        assert_eq!(plan_chunks(10, &[4], 100).expect("chunks"), [(0, 4), (4, 10)]);
+        assert_eq!(
+            plan_chunks(10, &[4], 100).expect("chunks"),
+            [(0, 4), (4, 10)]
+        );
         assert_eq!(
             plan_chunks(2500, &[], 1000).expect("chunks"),
             [(0, 1000), (1000, 2000), (2000, 2500)]
@@ -104,7 +111,8 @@ mod tests {
 
     #[test]
     fn metadata_print_pts_time_is_paired_with_its_score() {
-        let text = "[Parsed_metadata_1] frame:0 pts_time:2.5\n[Parsed_metadata_1] lavfi.scene_score=0.8\n";
+        let text =
+            "[Parsed_metadata_1] frame:0 pts_time:2.5\n[Parsed_metadata_1] lavfi.scene_score=0.8\n";
         assert_eq!(parse_scene_cuts(text, 10.0), [25]);
     }
 }

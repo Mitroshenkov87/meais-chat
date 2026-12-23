@@ -20,11 +20,11 @@ use crate::{
         audio_extraction_command, inspect_media, mkv_mux_command, run_command, stem_mix_command,
         CommandSpec, MediaProbeResult,
     },
+    script::ScriptLine,
     segments::{
         ass_from_aligned, srt_from_aligned, AlignedSegment, DiarizedTranscript, ReferenceClip,
         ReferenceClipSelector, SpeakerId,
     },
-    script::ScriptLine,
     state::{DubbingJobState, DubbingProgressEvent, PipelineStage, StageArtifacts, StageStatus},
     timefit::{plan_timefit, time_stretch_command},
     translate::DubbingTranslator,
@@ -180,8 +180,8 @@ impl DubbingPipeline {
 
             match self.run_stage(stage, &state, cancellation.clone()).await {
                 Ok(artifacts) => {
-                    let audio_passthrough = stage == PipelineStage::StemSeparation
-                        && artifacts.audio_passthrough;
+                    let audio_passthrough =
+                        stage == PipelineStage::StemSeparation && artifacts.audio_passthrough;
                     state.complete_stage(stage, artifacts)?;
                     state.save(&checkpoint)?;
                     let mut event = state.progress_event();
@@ -189,7 +189,8 @@ impl DubbingPipeline {
                         event.stage = stage;
                         event.status = StageStatus::Completed;
                         event.message = audio_passthrough.then(|| {
-                            "Original audio passthrough; no source-separation model is selected".into()
+                            "Original audio passthrough; no source-separation model is selected"
+                                .into()
                         });
                     }
                     emit(progress.as_ref(), event);
@@ -225,11 +226,9 @@ impl DubbingPipeline {
             PipelineStage::TimeStretchAlign => self.time_stretch(state, cancellation).await,
             PipelineStage::MixAudio => self.mix_audio(state, cancellation).await,
             PipelineStage::MuxMkv => self.mux(state, cancellation).await,
-            PipelineStage::Completed | PipelineStage::Failed | PipelineStage::Cancelled => {
-                Err(DubbingError::InvalidState(format!(
-                    "terminal stage {stage:?} cannot be executed"
-                )))
-            }
+            PipelineStage::Completed | PipelineStage::Failed | PipelineStage::Cancelled => Err(
+                DubbingError::InvalidState(format!("terminal stage {stage:?} cannot be executed")),
+            ),
         }
     }
 
@@ -238,12 +237,8 @@ impl DubbingPipeline {
         state: &DubbingJobState,
         cancellation: CancellationToken,
     ) -> Result<StageArtifacts> {
-        let probe = inspect_media(
-            self.ffprobe.clone(),
-            &state.config.input_path,
-            cancellation,
-        )
-        .await?;
+        let probe =
+            inspect_media(self.ffprobe.clone(), &state.config.input_path, cancellation).await?;
         probe.validate_for_dubbing()?;
         probe.selected_audio(&state.config.audio_track)?;
         Ok(StageArtifacts {
@@ -364,7 +359,8 @@ impl DubbingPipeline {
         cancellation: CancellationToken,
     ) -> Result<StageArtifacts> {
         let transcript = required_transcript(state)?;
-        let translated = &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
+        let translated =
+            &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
         if translated.is_empty() {
             return Err(missing_artifact("translated segments"));
         }
@@ -410,9 +406,10 @@ impl DubbingPipeline {
         state: &DubbingJobState,
         cancellation: CancellationToken,
     ) -> Result<StageArtifacts> {
-        let translated = &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
-        let synthesized = &required_artifacts(state, PipelineStage::VoiceClonedTts)?
-            .synthesized_segments;
+        let translated =
+            &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
+        let synthesized =
+            &required_artifacts(state, PipelineStage::VoiceClonedTts)?.synthesized_segments;
         let output_dir = state.config.work_dir.join("aligned");
         create_directory(&output_dir)?;
         let mut aligned_segments = Vec::with_capacity(translated.len());
@@ -454,9 +451,10 @@ impl DubbingPipeline {
         state: &DubbingJobState,
         cancellation: CancellationToken,
     ) -> Result<StageArtifacts> {
-        let translated = &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
-        let synthesized = &required_artifacts(state, PipelineStage::VoiceClonedTts)?
-            .synthesized_segments;
+        let translated =
+            &required_artifacts(state, PipelineStage::Translation)?.translated_segments;
+        let synthesized =
+            &required_artifacts(state, PipelineStage::VoiceClonedTts)?.synthesized_segments;
         let output_dir = state.config.work_dir.join("aligned");
         create_directory(&output_dir)?;
         let script: Vec<_> = translated
@@ -487,7 +485,9 @@ impl DubbingPipeline {
                 })?;
             durations.insert(index + 1, audio.natural_duration_ms as f64 / 1_000.0);
         }
-        let total_sec = required_probe(state).ok().map(|probe| probe.duration_ms as f64 / 1_000.0);
+        let total_sec = required_probe(state)
+            .ok()
+            .map(|probe| probe.duration_ms as f64 / 1_000.0);
         let plan = plan_timefit(&script, &durations, &state.config.time_fit, total_sec)?;
         let mut aligned_segments = Vec::with_capacity(translated.len());
         for (index, translated) in translated.iter().enumerate() {
@@ -502,10 +502,16 @@ impl DubbingPipeline {
             if (placed.stretch_rate - 1.0).abs() < 0.001 {
                 tokio::fs::copy(&synthesized.audio_path, &output)
                     .await
-                    .map_err(|error| DubbingError::io(
-                        format!("copying {} to {}", synthesized.audio_path.display(), output.display()),
-                        error,
-                    ))?;
+                    .map_err(|error| {
+                        DubbingError::io(
+                            format!(
+                                "copying {} to {}",
+                                synthesized.audio_path.display(),
+                                output.display()
+                            ),
+                            error,
+                        )
+                    })?;
             } else {
                 let command = time_stretch_command(
                     self.ffmpeg.clone(),
@@ -516,7 +522,9 @@ impl DubbingPipeline {
                 run_command(command, cancellation.clone()).await?;
             }
             let start_ms = (placed.start_sec * 1_000.0).round().max(0.0) as u64;
-            let end_ms = (placed.end_sec * 1_000.0).round().max(start_ms as f64 + 1.0) as u64;
+            let end_ms = (placed.end_sec * 1_000.0)
+                .round()
+                .max(start_ms as f64 + 1.0) as u64;
             let segment = AlignedSegment {
                 source_segment_id: translated.source_segment_id,
                 speaker: translated.speaker.clone(),
@@ -573,10 +581,16 @@ impl DubbingPipeline {
             }
             tokio::fs::copy(&dubbed_dialogue, &mixed_audio)
                 .await
-                .map_err(|error| DubbingError::io(
-                    format!("copying {} to {}", dubbed_dialogue.display(), mixed_audio.display()),
-                    error,
-                ))?;
+                .map_err(|error| {
+                    DubbingError::io(
+                        format!(
+                            "copying {} to {}",
+                            dubbed_dialogue.display(),
+                            mixed_audio.display()
+                        ),
+                        error,
+                    )
+                })?;
         }
         Ok(StageArtifacts {
             dubbed_dialogue: Some(dubbed_dialogue),
@@ -604,9 +618,8 @@ impl DubbingPipeline {
             SubtitleFormat::Srt => srt_from_aligned(aligned)?,
             SubtitleFormat::Ass => ass_from_aligned(aligned)?,
         };
-        fs::write(&subtitles, subtitle_text).map_err(|error| {
-            DubbingError::io(format!("writing {}", subtitles.display()), error)
-        })?;
+        fs::write(&subtitles, subtitle_text)
+            .map_err(|error| DubbingError::io(format!("writing {}", subtitles.display()), error))?;
         let command = mkv_mux_command(
             self.ffmpeg.clone(),
             &state.config.input_path,
@@ -638,10 +651,7 @@ impl DubbingPipeline {
         let prompt_material = serde_json::to_vec(aligned)?;
         let prompt_hash = hex::encode(Sha256::digest(&prompt_material));
         let mut parameters = BTreeMap::new();
-        parameters.insert(
-            "models".into(),
-            serde_json::to_value(&state.config.models)?,
-        );
+        parameters.insert("models".into(), serde_json::to_value(&state.config.models)?);
         parameters.insert("mix".into(), serde_json::to_value(state.config.mix)?);
         parameters.insert(
             "time_fit".into(),
@@ -694,10 +704,7 @@ fn emit(progress: Option<&ProgressCallback>, event: DubbingProgressEvent) {
     }
 }
 
-fn required_artifacts(
-    state: &DubbingJobState,
-    stage: PipelineStage,
-) -> Result<&StageArtifacts> {
+fn required_artifacts(state: &DubbingJobState, stage: PipelineStage) -> Result<&StageArtifacts> {
     let record = state.record(stage).ok_or_else(|| {
         DubbingError::InvalidState(format!("stage {stage:?} has no state record"))
     })?;
@@ -788,9 +795,7 @@ fn dialogue_timeline_command(
     command.argv.extend(["-nostdin".into(), "-y".into()]);
     for segment in segments {
         command.argv.push("-i".into());
-        command
-            .argv
-            .push(segment.audio_path.as_os_str().into());
+        command.argv.push(segment.audio_path.as_os_str().into());
     }
     let mut filter = String::new();
     for (index, segment) in segments.iter().enumerate() {
@@ -923,10 +928,7 @@ mod tests {
             WorkerSpec::new("worker-that-must-not-start"),
             GpuLock::new(directory.path().join("gpu.lock")),
         );
-        let pipeline = DubbingPipeline::new(
-            DubbingTranslator::local("http://127.0.0.1:1"),
-            worker,
-        );
+        let pipeline = DubbingPipeline::new(DubbingTranslator::local("http://127.0.0.1:1"), worker);
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         let result = pipeline.run(config, cancellation).await;

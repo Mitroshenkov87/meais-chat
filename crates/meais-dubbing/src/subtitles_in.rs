@@ -35,9 +35,16 @@ pub fn parse_srt(text: &str) -> Vec<SubtitleCue> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let blocks = BLOCKS.get_or_init(|| Regex::new(r"\n\s*\n").expect("subtitle block regex"));
     blocks
-        .split(normalized.trim_matches(|character: char| character == '\u{feff}' || character.is_whitespace()))
+        .split(
+            normalized.trim_matches(|character: char| {
+                character == '\u{feff}' || character.is_whitespace()
+            }),
+        )
         .filter_map(|block| {
-            let lines: Vec<_> = block.lines().filter(|line| !line.trim().is_empty()).collect();
+            let lines: Vec<_> = block
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
             let timing = lines.iter().position(|line| line.contains("-->"))?;
             let (start, end) = lines[timing].split_once("-->")?;
             let start_sec = parse_timestamp(start).ok()?;
@@ -59,7 +66,9 @@ pub fn parse_vtt(text: &str) -> Vec<SubtitleCue> {
     body.split("\n\n")
         .filter(|block| {
             let uppercase = block.trim_start().to_ascii_uppercase();
-            !uppercase.starts_with("NOTE") && !uppercase.starts_with("STYLE") && !uppercase.starts_with("REGION")
+            !uppercase.starts_with("NOTE")
+                && !uppercase.starts_with("STYLE")
+                && !uppercase.starts_with("REGION")
         })
         .flat_map(parse_srt)
         .collect()
@@ -71,7 +80,10 @@ pub fn parse_ass(text: &str) -> Vec<SubtitleCue> {
     for line in text.replace('\r', "").lines() {
         let line = line.trim_start_matches('\u{feff}');
         if let Some(value) = line.strip_prefix("Format:") {
-            let candidate: Vec<_> = value.split(',').map(|part| part.trim().to_ascii_lowercase()).collect();
+            let candidate: Vec<_> = value
+                .split(',')
+                .map(|part| part.trim().to_ascii_lowercase())
+                .collect();
             if candidate.iter().any(|part| part == "start")
                 && candidate.iter().any(|part| part == "end")
                 && candidate.iter().any(|part| part == "text")
@@ -92,10 +104,13 @@ pub fn parse_ass(text: &str) -> Vec<SubtitleCue> {
                     .position(|candidate| candidate == name)
                     .map(|index| parts[index].trim())
             };
-            let (Some(start), Some(end), Some(body)) = (field("start"), field("end"), field("text")) else {
+            let (Some(start), Some(end), Some(body)) =
+                (field("start"), field("end"), field("text"))
+            else {
                 continue;
             };
-            let (Ok(start_sec), Ok(end_sec)) = (parse_timestamp(start), parse_timestamp(end)) else {
+            let (Ok(start_sec), Ok(end_sec)) = (parse_timestamp(start), parse_timestamp(end))
+            else {
                 continue;
             };
             let body = strip_ass_overrides(body)
@@ -122,7 +137,9 @@ pub fn parse_subtitles(text: &str, name: &str) -> Vec<SubtitleCue> {
         || prefix.contains("[Events]")
     {
         parse_ass(text)
-    } else if lowercase.ends_with(".vtt") || text.trim_start_matches('\u{feff}').starts_with("WEBVTT") {
+    } else if lowercase.ends_with(".vtt")
+        || text.trim_start_matches('\u{feff}').starts_with("WEBVTT")
+    {
         parse_vtt(text)
     } else {
         parse_srt(text)
@@ -177,7 +194,9 @@ fn decode_cp1251(data: &[u8]) -> Option<String> {
 
 fn cp1251_char(byte: u8) -> Option<char> {
     let code = match byte {
-        0x00..=0x7f | 0xc0..=0xff => return char::from_u32(u32::from(byte) + if byte >= 0xc0 { 0x350 } else { 0 }),
+        0x00..=0x7f | 0xc0..=0xff => {
+            return char::from_u32(u32::from(byte) + if byte >= 0xc0 { 0x350 } else { 0 })
+        }
         0x80 => 0x0402,
         0x81 => 0x0403,
         0x82 => 0x201a,
@@ -252,7 +271,10 @@ fn parse_timestamp(value: &str) -> Result<f64> {
         Regex::new(r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})").expect("timestamp regex")
     });
     let captures = regex.captures(value.trim()).ok_or_else(|| {
-        DubbingError::parse("subtitle timestamp", format!("invalid timestamp `{}`", value.trim()))
+        DubbingError::parse(
+            "subtitle timestamp",
+            format!("invalid timestamp `{}`", value.trim()),
+        )
     })?;
     let number = |index| {
         captures
@@ -272,15 +294,17 @@ fn parse_timestamp(value: &str) -> Result<f64> {
         ));
     }
     let fraction = captures.get(4).map_or("", |value| value.as_str());
-    let milliseconds = format!("{fraction:0<3}").parse::<f64>().map_err(|error| {
-        DubbingError::parse("subtitle timestamp", error.to_string())
-    })?;
+    let milliseconds = format!("{fraction:0<3}")
+        .parse::<f64>()
+        .map_err(|error| DubbingError::parse("subtitle timestamp", error.to_string()))?;
     Ok(hours * 3_600.0 + minutes * 60.0 + seconds + milliseconds / 1_000.0)
 }
 
 fn tags_regex() -> &'static Regex {
     static TAGS: OnceLock<Regex> = OnceLock::new();
-    TAGS.get_or_init(|| Regex::new(r"(?s)</?[a-zA-Z][^>]*>|\{\\[^}]*\}|\{[^}]*\}").expect("tag regex"))
+    TAGS.get_or_init(|| {
+        Regex::new(r"(?s)</?[a-zA-Z][^>]*>|\{\\[^}]*\}|\{[^}]*\}").expect("tag regex")
+    })
 }
 
 fn strip_ass_overrides(text: &str) -> String {
@@ -327,7 +351,10 @@ pub fn clean_text(text: &str) -> String {
             lines.push(line.to_owned());
         }
     }
-    whitespace_regex().replace_all(&lines.join(" "), " ").trim().to_owned()
+    whitespace_regex()
+        .replace_all(&lines.join(" "), " ")
+        .trim()
+        .to_owned()
 }
 
 fn whitespace_regex() -> &'static Regex {
@@ -412,14 +439,23 @@ pub fn find_sidecar_subtitles(video: impl AsRef<Path>, language: &str) -> Vec<Pa
         let Ok(entries) = fs::read_dir(folder) else {
             continue;
         };
-        files.extend(entries.filter_map(std::result::Result::ok).filter_map(|entry| {
-            let path = entry.path();
-            let subtitle = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "srt" | "vtt" | "ass" | "ssa"));
-            (subtitle && path.is_file()).then_some(path)
-        }));
+        files.extend(
+            entries
+                .filter_map(std::result::Result::ok)
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let subtitle = path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| {
+                            matches!(
+                                extension.to_ascii_lowercase().as_str(),
+                                "srt" | "vtt" | "ass" | "ssa"
+                            )
+                        });
+                    (subtitle && path.is_file()).then_some(path)
+                }),
+        );
     }
     let stem = video
         .file_stem()
@@ -442,7 +478,10 @@ pub fn find_sidecar_subtitles(video: impl AsRef<Path>, language: &str) -> Vec<Pa
             (
                 !language_matches(candidate, language),
                 !candidate.to_lowercase().starts_with(&stem),
-                path.file_name().unwrap_or_default().to_string_lossy().to_lowercase(),
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
             )
         };
         rank(left).cmp(&rank(right))
@@ -460,7 +499,11 @@ pub fn language_matches(name: &str, language: &str) -> bool {
     };
     name.to_lowercase()
         .split([' ', '.', '_', '-', '[', ']', '(', ')'])
-        .any(|token| aliases.iter().any(|alias| token.eq_ignore_ascii_case(alias)))
+        .any(|token| {
+            aliases
+                .iter()
+                .any(|alias| token.eq_ignore_ascii_case(alias))
+        })
 }
 
 #[cfg(test)]
@@ -500,7 +543,14 @@ mod tests {
     #[test]
     fn detects_format_from_name_or_contents() {
         assert_eq!(parse_subtitles(SRT, "captions.vtt").len(), 2);
-        assert_eq!(parse_subtitles("[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:01.00,Hi\n", "").len(), 1);
+        assert_eq!(
+            parse_subtitles(
+                "[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:01.00,Hi\n",
+                ""
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
@@ -514,13 +564,19 @@ mod tests {
         let mut be = vec![0xfe, 0xff];
         be.extend(utf16);
         assert_eq!(decode_subtitle_bytes(&be), "Hi");
-        assert_eq!(decode_subtitle_bytes(&[0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]), "Привет");
+        assert_eq!(
+            decode_subtitle_bytes(&[0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]),
+            "Привет"
+        );
         assert_eq!(decode_subtitle_bytes(&[0x98, 0xe9]), "\u{98}é");
     }
 
     #[test]
     fn cleans_sdh_and_extracts_bracketed_or_uppercase_speakers() {
-        assert_eq!(clean_text("JOHN: [door slams] <i>Hello!</i>\n- Bye."), "Hello! Bye.");
+        assert_eq!(
+            clean_text("JOHN: [door slams] <i>Hello!</i>\n- Bye."),
+            "Hello! Bye."
+        );
         assert_eq!(clean_text("[John]: Hello"), "Hello");
         assert_eq!(sdh_speaker("MARY: hi").as_deref(), Some("MARY"));
         assert_eq!(sdh_speaker("{\\i1}[John]: hi").as_deref(), Some("John"));
@@ -557,7 +613,8 @@ mod tests {
         fs::write(&english, SRT).expect("English subtitles");
         fs::write(&russian, SRT).expect("Russian subtitles");
         fs::create_dir(directory.path().join("Subs")).expect("subtitle directory");
-        fs::write(directory.path().join("Subs/other.ru.ass"), "[Events]\n").expect("other subtitles");
+        fs::write(directory.path().join("Subs/other.ru.ass"), "[Events]\n")
+            .expect("other subtitles");
         let found = find_sidecar_subtitles(&video, "ru");
         assert_eq!(found[0], russian);
         assert_eq!(load_subtitles_file(&english).expect("subtitles").len(), 2);

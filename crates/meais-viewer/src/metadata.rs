@@ -229,7 +229,9 @@ impl<'de> Deserialize<'de> for Histogram {
         {
             let actual = values.len();
             values.try_into().map_err(|_| {
-                E::custom(format!("a histogram channel must contain {N} bins, got {actual}"))
+                E::custom(format!(
+                    "a histogram channel must contain {N} bins, got {actual}"
+                ))
             })
         }
         let data = HistogramData::deserialize(deserializer)?;
@@ -417,9 +419,7 @@ fn inspect_jpeg(bytes: &[u8], metadata: &mut ImageMetadata) {
                         .into(),
                     );
                 }
-                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
-                    if payload.len() >= 5 =>
-                {
+                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf if payload.len() >= 5 => {
                     metadata.dimensions = Some(ImageDimensions {
                         height: u16::from_be_bytes([payload[1], payload[2]]) as u32,
                         width: u16::from_be_bytes([payload[3], payload[4]]) as u32,
@@ -563,11 +563,7 @@ fn svg_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn parse_svg_length(value: &str) -> Option<u32> {
-    let number = value
-        .trim()
-        .trim_end_matches("px")
-        .parse::<f32>()
-        .ok()?;
+    let number = value.trim().trim_end_matches("px").parse::<f32>().ok()?;
     (number.is_finite() && number > 0.0).then(|| number.round().min(u32::MAX as f32) as u32)
 }
 
@@ -688,7 +684,14 @@ fn parse_ifd(
         };
         if kind == IfdKind::Base && tag == 0x8769 {
             if let Some(pointer) = endian.u32(bytes, entry + 8) {
-                parse_ifd(bytes, pointer as usize, endian, IfdKind::Exif, summary, depth + 1);
+                parse_ifd(
+                    bytes,
+                    pointer as usize,
+                    endian,
+                    IfdKind::Exif,
+                    summary,
+                    depth + 1,
+                );
             }
             continue;
         }
@@ -760,7 +763,9 @@ fn tiff_value(
 }
 
 fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+    Some(u32::from_be_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 #[cfg(test)]

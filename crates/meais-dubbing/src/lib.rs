@@ -26,8 +26,8 @@ pub use actor_voice::{
 };
 pub use audio::{DialogueMixWindow, DubbedLineAudio, VadConfig, WavAudio, WavSampleFormat};
 pub use config::{
-    AudioTrackSelector, DubbingJobConfig, DubbingModelIds, LanguageCode, MixConfig,
-    SubtitleFormat, TimeFitConfig, TimeStretchMode,
+    AudioTrackSelector, DubbingJobConfig, DubbingModelIds, LanguageCode, MixConfig, SubtitleFormat,
+    TimeFitConfig, TimeStretchMode,
 };
 pub use error::{DubbingError, Result};
 pub use media::{
@@ -35,9 +35,7 @@ pub use media::{
     VideoStreamInfo,
 };
 pub use pipeline::{DubbingPipeline, DEFAULT_CHECKPOINT_FILE};
-pub use profanity::{
-    apply_profanity_policy, contains_profanity, soften_profanity, ProfanityMode,
-};
+pub use profanity::{apply_profanity_policy, contains_profanity, soften_profanity, ProfanityMode};
 pub use queue::{DubJobQueue, DubQueueItem, DubQueueStatus, QueueSummary};
 pub use review::{
     apply_overrides, estimate_watch_readiness, LineOverride, LineReviewState, ReviewBadge,

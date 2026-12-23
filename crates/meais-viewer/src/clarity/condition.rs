@@ -87,8 +87,16 @@ mod tests {
 
     #[test]
     fn condition_channel_matches_each_batch_row() {
-        let output = condition_nchw(&vec![0.0; 2 * 8 * 8 * 3], 2, 8, 8, Condition::Deblock, 40.0, 15.0)
-            .expect("conditioned");
+        let output = condition_nchw(
+            &vec![0.0; 2 * 8 * 8 * 3],
+            2,
+            8,
+            8,
+            Condition::Deblock,
+            40.0,
+            15.0,
+        )
+        .expect("conditioned");
         assert_eq!(output.len(), 2 * 4 * 8 * 8);
         assert_eq!(output[3 * 64], output[7 * 64]);
         assert!((output[3 * 64] - 0.6).abs() < 1e-6);

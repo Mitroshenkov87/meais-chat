@@ -165,9 +165,7 @@ impl DubbingWorkerBridge {
         cancellation: CancellationToken,
     ) -> Result<TranslateResponse> {
         validate_model_id(&request.model_id)?;
-        if request.texts.is_empty()
-            || request.texts.iter().any(|text| text.trim().is_empty())
-        {
+        if request.texts.is_empty() || request.texts.iter().any(|text| text.trim().is_empty()) {
             return Err(DubbingError::invalid_input(
                 "translation",
                 "at least one nonempty source text is required",
@@ -205,13 +203,7 @@ impl DubbingWorkerBridge {
             Value::String(request.diarization_model_id.clone()),
         );
         let mut response: AsrDiarizeResponse = self
-            .execute_with_parameters(
-                "asr_diarize",
-                &model_id,
-                &request,
-                parameters,
-                cancellation,
-            )
+            .execute_with_parameters("asr_diarize", &model_id, &request, parameters, cancellation)
             .await?;
         response.transcript.validate()?;
         response.transcript.rebuild_speakers();
@@ -352,14 +344,8 @@ impl DubbingWorkerBridge {
         Request: Serialize,
         Response: DeserializeOwned,
     {
-        self.execute_with_parameters(
-            operation,
-            model_id,
-            request,
-            BTreeMap::new(),
-            cancellation,
-        )
-        .await
+        self.execute_with_parameters(operation, model_id, request, BTreeMap::new(), cancellation)
+            .await
     }
 
     async fn execute_with_parameters<Request, Response>(
@@ -442,14 +428,16 @@ impl DubbingWorkerBridge {
                 },
                 Some(WorkerEvent::Exited(exit_code)) => {
                     if !exit_code.is_success() {
-                        return Err(if exit_code == meais_core::worker::WorkerExitCode::Cancelled {
-                            DubbingError::Cancelled
-                        } else {
-                            DubbingError::Worker(format!(
+                        return Err(
+                            if exit_code == meais_core::worker::WorkerExitCode::Cancelled {
+                                DubbingError::Cancelled
+                            } else {
+                                DubbingError::Worker(format!(
                                 "the worker exited with code {:?} before completing the request",
                                 exit_code
                             ))
-                        });
+                            },
+                        );
                     }
                     return result.ok_or_else(|| {
                         DubbingError::Worker("the worker exited without a result".into())
@@ -467,7 +455,10 @@ impl DubbingWorkerBridge {
 
 fn validate_model_id(model_id: &str) -> Result<()> {
     meais_core::mdl::types::validate_model_id(model_id).map_err(|_| {
-        DubbingError::invalid_input("worker model identifier", format!("`{model_id}` is invalid"))
+        DubbingError::invalid_input(
+            "worker model identifier",
+            format!("`{model_id}` is invalid"),
+        )
     })
 }
 

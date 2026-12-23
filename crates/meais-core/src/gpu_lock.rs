@@ -351,10 +351,7 @@ fn write_new_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn write_temp_and_link(temp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file: File = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(temp)?;
+    let mut file: File = OpenOptions::new().create_new(true).write(true).open(temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -426,8 +423,7 @@ mod tests {
             let holders = holders.clone();
             let max_holders = max_holders.clone();
             tasks.push(tokio::spawn(async move {
-                let lock = GpuLock::new(&lock_path)
-                    .with_poll_interval(Duration::from_millis(5));
+                let lock = GpuLock::new(&lock_path).with_poll_interval(Duration::from_millis(5));
                 for _ in 0..5 {
                     let mut guard = lock
                         .acquire(
@@ -513,10 +509,10 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let mut guard = rt
-            .block_on(GpuLock::new(&lock_path).acquire(
-                metadata_for("reader-writer"),
-                Duration::from_secs(2),
-            ))
+            .block_on(
+                GpuLock::new(&lock_path)
+                    .acquire(metadata_for("reader-writer"), Duration::from_secs(2)),
+            )
             .expect("acquire over partial stale file");
 
         let stop = Arc::new(AtomicUsize::new(0));
@@ -525,7 +521,9 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let lock = GpuLock::new(&reader_path);
             while reader_stop.load(Ordering::Relaxed) == 0 {
-                let state = lock.state().expect("lock file must never be partially readable");
+                let state = lock
+                    .state()
+                    .expect("lock file must never be partially readable");
                 assert!(state.is_some());
             }
         });

@@ -68,10 +68,7 @@ pub fn wsola(
     }
     let padded = [&vec![0.0; search], samples, &vec![0.0; window + search * 2]].concat();
     let window_shape: Vec<f32> = (0..window)
-        .map(|index| {
-            0.5 - 0.5
-                * (2.0 * std::f32::consts::PI * index as f32 / window as f32).cos()
-        })
+        .map(|index| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * index as f32 / window as f32).cos())
         .collect();
     let frame_count = if wanted > window {
         (wanted - window).div_ceil(hop) + 1
@@ -181,7 +178,9 @@ mod tests {
     fn wsola_scales_duration_without_resampling_pitch() {
         let rate = 16_000;
         let samples: Vec<f32> = (0..rate)
-            .map(|index| (index as f32 * 2.0 * std::f32::consts::PI * 220.0 / rate as f32).sin() * 0.4)
+            .map(|index| {
+                (index as f32 * 2.0 * std::f32::consts::PI * 220.0 / rate as f32).sin() * 0.4
+            })
             .collect();
         for speed in [0.5, 1.25, 2.0] {
             let adjusted = adjust_speed(&samples, rate, speed).unwrap();
@@ -195,10 +194,12 @@ mod tests {
     #[test]
     fn multichannel_buffers_keep_interleaving() {
         let audio = AudioBuffer::new(
-            (0..8_000).flat_map(|index| {
-                let value = (index as f32 * 0.1).sin() * 0.2;
-                [value, value]
-            }).collect(),
+            (0..8_000)
+                .flat_map(|index| {
+                    let value = (index as f32 * 0.1).sin() * 0.2;
+                    [value, value]
+                })
+                .collect(),
             16_000,
             2,
         )

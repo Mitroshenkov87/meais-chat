@@ -12,9 +12,7 @@ use uuid::Uuid;
 use crate::{
     config::DubbingJobConfig,
     media::MediaProbeResult,
-    segments::{
-        AlignedSegment, DiarizedTranscript, SynthesizedSegment, TranslatedSegment,
-    },
+    segments::{AlignedSegment, DiarizedTranscript, SynthesizedSegment, TranslatedSegment},
     DubbingError, Result,
 };
 
@@ -189,7 +187,10 @@ impl DubbingJobState {
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         self.validate()?;
         let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent).map_err(|error| {
                 DubbingError::io(format!("creating {}", parent.display()), error)
             })?;
@@ -204,10 +205,7 @@ impl DubbingJobState {
                 .write(true)
                 .open(&temporary_path)
                 .map_err(|error| {
-                    DubbingError::io(
-                        format!("creating {}", temporary_path.display()),
-                        error,
-                    )
+                    DubbingError::io(format!("creating {}", temporary_path.display()), error)
                 })?;
             serde_json::to_writer_pretty(&mut file, self)?;
             file.write_all(b"\n").map_err(|error| {
@@ -261,13 +259,17 @@ impl DubbingJobState {
             .iter()
             .filter(|record| record.status == StageStatus::Completed)
             .count();
-        if (self.current_stage == PipelineStage::Completed) != (completed == PIPELINE_STAGES.len()) {
+        if (self.current_stage == PipelineStage::Completed) != (completed == PIPELINE_STAGES.len())
+        {
             return Err(DubbingError::InvalidState(
                 "the completed state must have exactly nine completed stages".into(),
             ));
         }
         if self.current_stage == PipelineStage::Failed
-            && !self.stages.iter().any(|record| record.status == StageStatus::Failed)
+            && !self
+                .stages
+                .iter()
+                .any(|record| record.status == StageStatus::Failed)
         {
             return Err(DubbingError::InvalidState(
                 "the failed state has no failed stage record".into(),
@@ -331,7 +333,8 @@ impl DubbingJobState {
         fraction: f32,
         message: Option<String>,
     ) -> Result<()> {
-        if self.current_stage != stage || !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+        if self.current_stage != stage || !fraction.is_finite() || !(0.0..=1.0).contains(&fraction)
+        {
             return Err(DubbingError::InvalidState(format!(
                 "cannot update progress for stage {stage:?}"
             )));
@@ -348,7 +351,11 @@ impl DubbingJobState {
         Ok(())
     }
 
-    pub fn complete_stage(&mut self, stage: PipelineStage, artifacts: StageArtifacts) -> Result<()> {
+    pub fn complete_stage(
+        &mut self,
+        stage: PipelineStage,
+        artifacts: StageArtifacts,
+    ) -> Result<()> {
         if self.current_stage != stage {
             return Err(DubbingError::InvalidState(format!(
                 "stage {stage:?} is not the current stage"
@@ -429,7 +436,9 @@ impl DubbingJobState {
                     .iter()
                     .find(|record| record.status == StageStatus::Failed);
                 (
-                    record.map(|record| record.stage).unwrap_or(PipelineStage::Failed),
+                    record
+                        .map(|record| record.stage)
+                        .unwrap_or(PipelineStage::Failed),
                     StageStatus::Failed,
                     record.and_then(|record| record.message.clone()),
                 )
@@ -451,7 +460,9 @@ impl DubbingJobState {
                 let record = self.record(stage);
                 (
                     stage,
-                    record.map(|record| record.status).unwrap_or(StageStatus::Pending),
+                    record
+                        .map(|record| record.status)
+                        .unwrap_or(StageStatus::Pending),
                     record.and_then(|record| record.message.clone()),
                 )
             }
@@ -508,7 +519,10 @@ mod tests {
 
     #[test]
     fn stage_order_and_terminal_states_are_stable() {
-        assert_eq!(PipelineStage::Probe.next(), Some(PipelineStage::ExtractAudio));
+        assert_eq!(
+            PipelineStage::Probe.next(),
+            Some(PipelineStage::ExtractAudio)
+        );
         assert_eq!(PipelineStage::MuxMkv.next(), None);
         assert!(PipelineStage::Failed.is_terminal());
         assert!(!PipelineStage::Translation.is_terminal());
@@ -523,10 +537,16 @@ mod tests {
                 .complete_stage(stage, StageArtifacts::default())
                 .expect("complete");
         }
-        assert_eq!(state.next_pending_stage(), Some(PipelineStage::StemSeparation));
+        assert_eq!(
+            state.next_pending_stage(),
+            Some(PipelineStage::StemSeparation)
+        );
         assert!(state.begin_stage(PipelineStage::Translation).is_err());
-        state.begin_stage(PipelineStage::StemSeparation).expect("resume");
-        state.update_progress(PipelineStage::StemSeparation, 0.5, None)
+        state
+            .begin_stage(PipelineStage::StemSeparation)
+            .expect("resume");
+        state
+            .update_progress(PipelineStage::StemSeparation, 0.5, None)
             .expect("progress");
         assert!((state.progress_percentage() - 27.777779).abs() < 0.001);
     }
@@ -543,7 +563,13 @@ mod tests {
         let mut cancelled = state();
         cancelled.cancel().expect("cancel");
         assert_eq!(cancelled.current_stage, PipelineStage::Cancelled);
-        assert_eq!(cancelled.record(PipelineStage::Probe).expect("record").status, StageStatus::Cancelled);
+        assert_eq!(
+            cancelled
+                .record(PipelineStage::Probe)
+                .expect("record")
+                .status,
+            StageStatus::Cancelled
+        );
         cancelled.begin_stage(PipelineStage::Probe).expect("retry");
     }
 
@@ -557,7 +583,9 @@ mod tests {
             source_audio: Some(PathBuf::from("source.wav")),
             ..StageArtifacts::default()
         };
-        state.complete_stage(PipelineStage::Probe, artifacts).expect("complete");
+        state
+            .complete_stage(PipelineStage::Probe, artifacts)
+            .expect("complete");
         state.save(&path).expect("first save");
         state.save(&path).expect("replacement");
         let loaded = DubbingJobState::load(&path).expect("load");

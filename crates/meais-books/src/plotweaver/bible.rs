@@ -7,9 +7,7 @@ use meais_core::MeaisPaths;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::plotweaver::workflow::{
-    ChapterDraft, OutlineNode, RevisionEntry, SceneCard,
-};
+use crate::plotweaver::workflow::{ChapterDraft, OutlineNode, RevisionEntry, SceneCard};
 use crate::{BooksError, Result};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -167,11 +165,7 @@ pub struct TimelineEvent {
 }
 
 impl TimelineEvent {
-    pub fn new(
-        title: impl Into<String>,
-        description: impl Into<String>,
-        order: i64,
-    ) -> Self {
+    pub fn new(title: impl Into<String>, description: impl Into<String>, order: i64) -> Self {
         Self {
             id: Uuid::new_v4(),
             title: title.into(),
@@ -299,9 +293,8 @@ impl PlotProject {
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                BooksError::io(format!("creating {}", parent.display()), error)
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
         }
         let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(path, bytes)

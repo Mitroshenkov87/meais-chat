@@ -340,9 +340,7 @@ impl AppState {
         let id = model_id.to_owned();
         self.wizard.pending_model_downloads.push((
             model_id.to_owned(),
-            BackgroundTask::spawn(move || {
-                catalog_model_download_plan(&paths, &id, "Explicit")
-            }),
+            BackgroundTask::spawn(move || catalog_model_download_plan(&paths, &id, "Explicit")),
         ));
         Ok(Vec::new())
     }
@@ -499,7 +497,9 @@ fn validate_uncached_model_request(model_id: &str) -> Result<(), String> {
     }
     let catalog = SuiteCatalog::bundled().map_err(|error| error.to_string())?;
     if catalog.model(model_id).is_none() {
-        return Err(format!("Model is not in the bundled suite catalog: {model_id}"));
+        return Err(format!(
+            "Model is not in the bundled suite catalog: {model_id}"
+        ));
     }
     Ok(())
 }
@@ -510,10 +510,7 @@ fn queue_model_plan(model: SetupModelPlan, jobs: &mut JobsState) -> Result<Vec<U
     }
     if !model.download_available {
         return Err(model.download_error.unwrap_or_else(|| {
-            format!(
-                "No verified download source is available for {}",
-                model.id
-            )
+            format!("No verified download source is available for {}", model.id)
         }));
     }
     let mut ids = Vec::new();
@@ -744,8 +741,8 @@ mod tests {
     #[test]
     fn setup_and_automatic_vram_tiers_and_parameters_stay_aligned() {
         use meais_core::automode::{
-            classify_hardware, generation_preset, BF16_RAM_MIN_GIB, BF16_RAM_MIN_MB, TURBO_16GB_MODEL,
-            TURBO_BF16_MODEL,
+            classify_hardware, generation_preset, BF16_RAM_MIN_GIB, BF16_RAM_MIN_MB,
+            TURBO_16GB_MODEL, TURBO_BF16_MODEL,
         };
         use meais_core::setup::{recommend_for_vram, VramTier};
 
@@ -782,8 +779,10 @@ mod tests {
                 assert!(!recommendation.cpu_offload);
             }
         }
-        assert!(recommend_for_vram(24 * 1024, BF16_RAM_MIN_GIB * 1024 - 1).notes[0]
-            .contains(&format!("{BF16_RAM_MIN_GIB} GiB")));
+        assert!(
+            recommend_for_vram(24 * 1024, BF16_RAM_MIN_GIB * 1024 - 1).notes[0]
+                .contains(&format!("{BF16_RAM_MIN_GIB} GiB"))
+        );
 
         let (_directory, paths) = paths();
         let hardware = HardwareSnapshot {
@@ -793,13 +792,25 @@ mod tests {
         let mut state = AppState::new(paths.clone());
         state.wizard = SetupWizardState::new(&paths, &hardware);
         state.wizard.recommendation = recommend_for_vram(12 * 1024, 64 * 1024);
-        state.open_wizard_example(WizardExample::Canvas).expect("canvas example");
+        state
+            .open_wizard_example(WizardExample::Canvas)
+            .expect("canvas example");
         assert_eq!(
-            state.images.job.parameters.get("precision").and_then(|v| v.as_str()),
+            state
+                .images
+                .job
+                .parameters
+                .get("precision")
+                .and_then(|v| v.as_str()),
             Some(state.wizard.recommendation.image_precision.as_str())
         );
         assert_eq!(
-            state.images.job.parameters.get("cpu_offload").and_then(|v| v.as_bool()),
+            state
+                .images
+                .job
+                .parameters
+                .get("cpu_offload")
+                .and_then(|v| v.as_bool()),
             Some(true)
         );
     }

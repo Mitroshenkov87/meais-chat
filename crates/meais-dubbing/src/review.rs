@@ -83,11 +83,7 @@ impl ReviewState {
         self.overrides.remove(&line_id).is_some()
     }
 
-    pub fn set_badges(
-        &mut self,
-        line_id: usize,
-        badges: impl IntoIterator<Item = ReviewBadge>,
-    ) {
+    pub fn set_badges(&mut self, line_id: usize, badges: impl IntoIterator<Item = ReviewBadge>) {
         self.badges.insert(line_id, badges.into_iter().collect());
     }
 
@@ -183,8 +179,7 @@ impl WatchReadiness {
 
     pub fn ready(&self) -> bool {
         self.finished
-            || self.dubbed_until_sec
-                >= WATCH_READY_AHEAD_SEC.min((self.total_sec - 0.5).max(0.0))
+            || self.dubbed_until_sec >= WATCH_READY_AHEAD_SEC.min((self.total_sec - 0.5).max(0.0))
     }
 
     pub fn buffered_seconds(&self, position_sec: f64) -> f64 {
@@ -226,9 +221,7 @@ impl WatchReadiness {
             }
             return WatchPlaybackAction::None;
         }
-        if !self.finished
-            && position_sec >= self.dubbed_until_sec - WATCH_LOW_WATER_SEC
-        {
+        if !self.finished && position_sec >= self.dubbed_until_sec - WATCH_LOW_WATER_SEC {
             self.buffering = true;
             return WatchPlaybackAction::Pause;
         }
@@ -361,7 +354,10 @@ mod tests {
     fn watch_pauses_at_low_water_and_resumes_with_resume_buffer() {
         let mut watch = estimate_watch_readiness(1_000.0, 300.0, false, None);
         assert!(watch.start());
-        assert_eq!(watch.update(299.0, 300.0, false), WatchPlaybackAction::Pause);
+        assert_eq!(
+            watch.update(299.0, 300.0, false),
+            WatchPlaybackAction::Pause
+        );
         assert!(watch.buffering);
         assert_eq!(watch.update(299.0, 330.0, false), WatchPlaybackAction::None);
         assert_eq!(watch.update(299.0, 344.0, false), WatchPlaybackAction::Play);
@@ -374,7 +370,10 @@ mod tests {
     fn watch_eta_uses_rate_and_exponential_average() {
         let ready = estimate_watch_readiness(100.0, 40.0, false, Some(2.0));
         assert_eq!(ready.eta_seconds, Some(30.0));
-        assert_eq!(estimate_watch_readiness(100.0, 40.0, false, Some(0.0)).eta_seconds, None);
+        assert_eq!(
+            estimate_watch_readiness(100.0, 40.0, false, Some(0.0)).eta_seconds,
+            None
+        );
         let mut eta = WatchEta::default();
         assert_eq!(eta.update(0.0, 0.0, 100.0), -1.0);
         assert_eq!(eta.update(10.0, 20.0, 100.0), 40.0);

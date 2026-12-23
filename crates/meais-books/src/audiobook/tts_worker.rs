@@ -13,9 +13,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::audiobook::model::{
-    AudioSegmentRef, Chapter, NarrationStatus, Paragraph,
-};
+use crate::audiobook::model::{AudioSegmentRef, Chapter, NarrationStatus, Paragraph};
 use crate::{BooksError, Result};
 
 pub const TTS_OPERATION: &str = "qwen3_tts.synthesize";

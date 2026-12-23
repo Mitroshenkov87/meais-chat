@@ -13,9 +13,9 @@ impl LanguageCode {
         let value = value.into().trim().to_ascii_lowercase();
         let valid = !value.is_empty()
             && value.len() <= 35
-            && value
-                .split('-')
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+            && value.split('-').all(|part| {
+                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
         if !valid {
             return Err(DubbingError::invalid_input(
                 "language code",
@@ -345,7 +345,10 @@ mod tests {
         let models = DubbingModelIds::default();
         assert!(models.separation.is_empty());
         assert_eq!(models.asr, "mirror-qwen3-asr-0.6b");
-        assert_eq!(models.diarization, "pyannote-speaker-diarization-community-1");
+        assert_eq!(
+            models.diarization,
+            "pyannote-speaker-diarization-community-1"
+        );
         assert_eq!(models.tts, "mirror-qwen3-tts-12hz-1.7b-base");
         assert_eq!(models.translation, "mirror-opus-mt-en-ru");
         assert_eq!(SubtitleFormat::default().extension(), "srt");

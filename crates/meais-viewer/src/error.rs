@@ -64,10 +64,7 @@ impl From<walkdir::Error> for ViewerError {
             .unwrap_or_else(|| "walking a media folder".into());
         match error.into_io_error() {
             Some(source) => Self::io(context, source),
-            None => Self::io(
-                context,
-                std::io::Error::other("directory traversal failed"),
-            ),
+            None => Self::io(context, std::io::Error::other("directory traversal failed")),
         }
     }
 }

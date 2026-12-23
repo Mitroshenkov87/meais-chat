@@ -48,7 +48,10 @@ impl ResizeOptions {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.width == Some(0) || self.height == Some(0) || (self.width.is_none() && self.height.is_none()) {
+        if self.width == Some(0)
+            || self.height == Some(0)
+            || (self.width.is_none() && self.height.is_none())
+        {
             return Err(ViewerError::invalid_input(
                 "resize options",
                 "at least one non-zero dimension is required",
@@ -68,9 +71,12 @@ impl ResizeOptions {
         ImageDimensions::new(source.width, source.height)?;
         let (width, height) = match (self.width, self.height) {
             (Some(width), Some(height)) if self.mode == ResizeMode::Fit => {
-                let scale = (width as f32 / source.width as f32)
-                    .min(height as f32 / source.height as f32);
-                (scale_dimension(source.width, scale), scale_dimension(source.height, scale))
+                let scale =
+                    (width as f32 / source.width as f32).min(height as f32 / source.height as f32);
+                (
+                    scale_dimension(source.width, scale),
+                    scale_dimension(source.height, scale),
+                )
             }
             (Some(width), Some(height)) => (width, height),
             (Some(width), None) => (
@@ -165,14 +171,20 @@ impl Default for BatchConvertConfig {
 #[serde(rename_all = "snake_case", tag = "state", content = "details")]
 pub enum BatchItemStatus {
     Pending,
-    Planned { output_path: PathBuf },
-    Skipped { reason: String },
+    Planned {
+        output_path: PathBuf,
+    },
+    Skipped {
+        reason: String,
+    },
     Running,
     Completed {
         output_path: PathBuf,
         provenance_path: Option<PathBuf>,
     },
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
     Cancelled,
 }
 
@@ -227,7 +239,9 @@ impl BatchConvertReport {
             BatchItemStatus::Skipped { .. } => self.skipped += 1,
             BatchItemStatus::Failed { .. } => self.failed += 1,
             BatchItemStatus::Cancelled => self.cancelled += 1,
-            BatchItemStatus::Pending | BatchItemStatus::Planned { .. } | BatchItemStatus::Running => {}
+            BatchItemStatus::Pending
+            | BatchItemStatus::Planned { .. }
+            | BatchItemStatus::Running => {}
         }
         self.items.push(status);
     }
@@ -257,10 +271,7 @@ impl BatchConverter {
             if let Some(output) = &item.output_path {
                 if let Some(previous) = claimed.get(output) {
                     item.status = BatchItemStatus::Failed {
-                        error: format!(
-                            "output path is also produced by {}",
-                            previous.display()
-                        ),
+                        error: format!("output path is also produced by {}", previous.display()),
                     };
                 } else {
                     claimed.insert(output.clone(), input.clone());
@@ -345,7 +356,10 @@ impl BatchConverter {
         item.source_format = Some(format);
         if !format.supports_native_decode() {
             item.status = BatchItemStatus::Failed {
-                error: format!("native {} decoding is unavailable", format.canonical_extension()),
+                error: format!(
+                    "native {} decoding is unavailable",
+                    format.canonical_extension()
+                ),
             };
             return Ok(item);
         }
@@ -399,15 +413,31 @@ impl BatchConverter {
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("image");
-        let source_extension = input.extension().and_then(|value| value.to_str()).unwrap_or_default();
+        let source_extension = input
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
         let mut output_name = self.config.naming_template.clone();
         for (placeholder, value) in [
             ("{name}", name.to_string()),
             ("{index}", index.to_string()),
             ("{ext}", source_extension.into()),
-            ("{format}", self.config.encoder.format.canonical_extension().into()),
-            ("{width}", dimensions.map(|value| value.width.to_string()).unwrap_or_default()),
-            ("{height}", dimensions.map(|value| value.height.to_string()).unwrap_or_default()),
+            (
+                "{format}",
+                self.config.encoder.format.canonical_extension().into(),
+            ),
+            (
+                "{width}",
+                dimensions
+                    .map(|value| value.width.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "{height}",
+                dimensions
+                    .map(|value| value.height.to_string())
+                    .unwrap_or_default(),
+            ),
         ] {
             output_name = output_name.replace(placeholder, &value);
         }
@@ -442,7 +472,10 @@ impl BatchConverter {
         }
         let provenance = if self.config.preserve_provenance {
             let sidecar = ProvenanceRecord::sidecar_path(&item.input_path);
-            sidecar.exists().then(|| ProvenanceRecord::read_sidecar(&item.input_path)).transpose()?
+            sidecar
+                .exists()
+                .then(|| ProvenanceRecord::read_sidecar(&item.input_path))
+                .transpose()?
         } else {
             None
         };
@@ -475,7 +508,11 @@ impl BatchConverter {
                 OverwritePolicy::Replace | OverwritePolicy::Rename => {}
             }
         }
-        write_atomic(output, &bytes, self.config.overwrite == OverwritePolicy::Replace)?;
+        write_atomic(
+            output,
+            &bytes,
+            self.config.overwrite == OverwritePolicy::Replace,
+        )?;
         let provenance_path = provenance
             .as_ref()
             .map(|record| record.write_sidecar(output))
@@ -490,13 +527,16 @@ fn scale_dimension(value: u32, scale: f32) -> u32 {
 
 fn validate_relative_output(output: &Path, root: &Path) -> Result<()> {
     let relative = output.strip_prefix(root).map_err(|_| {
-        ViewerError::invalid_input("output path", "the path must stay inside the output directory")
+        ViewerError::invalid_input(
+            "output path",
+            "the path must stay inside the output directory",
+        )
     })?;
     if relative.as_os_str().is_empty()
         || relative.is_absolute()
-        || relative.components().any(|component| {
-            !matches!(component, Component::Normal(_) | Component::CurDir)
-        })
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
     {
         return Err(ViewerError::invalid_input(
             "output path",
@@ -515,7 +555,10 @@ fn available_renamed_path(original: PathBuf) -> PathBuf {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("image");
-    let extension = original.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+    let extension = original
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
     for index in 1..100_000 {
         let candidate = parent.join(format!("{stem}_{index}.{extension}"));
         if !candidate.exists() {
@@ -559,15 +602,17 @@ mod tests {
     use image::{DynamicImage, Rgba, RgbaImage};
     use meais_chat_engine::CancellationToken;
 
-    use super::{
-        BatchConverter, BatchItemStatus, OverwritePolicy, ResizeMode, ResizeOptions,
-    };
+    use super::{BatchConverter, BatchItemStatus, OverwritePolicy, ResizeMode, ResizeOptions};
     use crate::formats::{EncodeOptions, ImageDimensions, MediaFormat};
 
     fn save_input(path: &std::path::Path, width: u32, height: u32) {
-        DynamicImage::ImageRgba8(RgbaImage::from_pixel(width, height, Rgba([20, 40, 60, 255])))
-            .save(path)
-            .expect("input image");
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            width,
+            height,
+            Rgba([20, 40, 60, 255]),
+        ))
+        .save(path)
+        .expect("input image");
     }
 
     #[test]
@@ -575,7 +620,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let input = directory.path().join("photo.png");
         save_input(&input, 8, 4);
-        let mut config = super::BatchConvertConfig::new(directory.path().join("out"), MediaFormat::Webp);
+        let mut config =
+            super::BatchConvertConfig::new(directory.path().join("out"), MediaFormat::Webp);
         config.naming_template = "{name}-{index}-{width}x{height}".into();
         config.dry_run = true;
         let converter = BatchConverter::new(config).expect("converter");
@@ -604,7 +650,9 @@ mod tests {
         config.resize = Some(ResizeOptions::fit(Some(4), Some(4)));
         let converter = BatchConverter::new(config).expect("converter");
         let plan = converter.plan(&[input]).expect("plan");
-        let report = converter.run(&plan, CancellationToken::new()).expect("report");
+        let report = converter
+            .run(&plan, CancellationToken::new())
+            .expect("report");
         assert_eq!(report.completed, 1);
         assert!(output.join("photo.jpg").is_file());
         let metadata = fs::metadata(output.join("photo.jpg")).expect("output metadata");
@@ -623,7 +671,10 @@ mod tests {
         config.overwrite = OverwritePolicy::Skip;
         let converter = BatchConverter::new(config).expect("converter");
         let plan = converter.plan(&[input]).expect("plan");
-        assert!(matches!(plan.items[0].status, BatchItemStatus::Skipped { .. }));
+        assert!(matches!(
+            plan.items[0].status,
+            BatchItemStatus::Skipped { .. }
+        ));
         assert_eq!(plan.skipped_count(), 1);
     }
 
@@ -649,9 +700,15 @@ mod tests {
     fn resize_rules_preserve_fit_and_reject_invalid_modes() {
         let fit = ResizeOptions::fit(Some(100), Some(100));
         assert_eq!(
-            fit.output_dimensions(ImageDimensions { width: 200, height: 100 })
-                .expect("fit dimensions"),
-            ImageDimensions { width: 100, height: 50 }
+            fit.output_dimensions(ImageDimensions {
+                width: 200,
+                height: 100
+            })
+            .expect("fit dimensions"),
+            ImageDimensions {
+                width: 100,
+                height: 50
+            }
         );
         let fill = ResizeOptions {
             mode: ResizeMode::Fill,

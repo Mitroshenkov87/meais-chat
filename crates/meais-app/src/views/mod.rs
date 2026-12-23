@@ -19,8 +19,7 @@ use egui::{RichText, Ui};
 use crate::i18n::{message, t, Language};
 use crate::theme::{ERROR, HONEY, SPACE_2, TEXT_SECONDARY};
 
-pub const PLAN_PREVIEW_BANNER_TEXT: &str =
-    "Plan preview — live worker execution is not wired yet";
+pub const PLAN_PREVIEW_BANNER_TEXT: &str = "Plan preview — live worker execution is not wired yet";
 
 pub fn plan_preview_banner(ui: &mut Ui, language: Language) {
     ui.colored_label(

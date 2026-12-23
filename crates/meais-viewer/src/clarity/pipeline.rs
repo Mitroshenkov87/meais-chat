@@ -92,10 +92,16 @@ impl Settings {
 
     pub fn validate(&self) -> Result<()> {
         if !matches!(self.mode.as_str(), "clean" | "strong") {
-            return Err(ViewerError::invalid_input("Clarity mode", "mode must be clean or strong"));
+            return Err(ViewerError::invalid_input(
+                "Clarity mode",
+                "mode must be clean or strong",
+            ));
         }
         if self.max_frames == 0 {
-            return Err(ViewerError::invalid_input("Clarity chunks", "max_frames must be positive"));
+            return Err(ViewerError::invalid_input(
+                "Clarity chunks",
+                "max_frames must be positive",
+            ));
         }
         Ok(())
     }
@@ -192,15 +198,28 @@ pub struct TemporalWindow {
     pub frame_count: u64,
 }
 
-pub fn temporal_windows(frame_count: u64, length: u32, overlap: u32) -> Result<Vec<TemporalWindow>> {
+pub fn temporal_windows(
+    frame_count: u64,
+    length: u32,
+    overlap: u32,
+) -> Result<Vec<TemporalWindow>> {
     if frame_count == 0 {
-        return Err(ViewerError::invalid_input("frame_count", "frame_count must be positive"));
+        return Err(ViewerError::invalid_input(
+            "frame_count",
+            "frame_count must be positive",
+        ));
     }
     if length == 0 {
-        return Err(ViewerError::invalid_input("length", "length must be positive"));
+        return Err(ViewerError::invalid_input(
+            "length",
+            "length must be positive",
+        ));
     }
     if overlap >= length {
-        return Err(ViewerError::invalid_input("overlap", "overlap must be >= 0 and < length"));
+        return Err(ViewerError::invalid_input(
+            "overlap",
+            "overlap must be >= 0 and < length",
+        ));
     }
     let step = (length - overlap) as u64;
     let mut windows = Vec::new();
@@ -213,7 +232,10 @@ pub fn temporal_windows(frame_count: u64, length: u32, overlap: u32) -> Result<V
         let keep_start = overlap;
         let keep_stop = keep_start + (stop - emit) as u32;
         if keep_stop > length - pad_right {
-            return Err(ViewerError::invalid_input("window", "window keep range ran into padding"));
+            return Err(ViewerError::invalid_input(
+                "window",
+                "window keep range ran into padding",
+            ));
         }
         windows.push(TemporalWindow {
             index: windows.len(),
@@ -256,7 +278,8 @@ pub fn downscale_half(frames: &RgbFrames) -> Result<RgbFrames> {
         for y in 0..height {
             for x in 0..width {
                 for channel in 0..3 {
-                    let top = base + (y * 2) as usize * source_stride + (x * 2) as usize * 3 + channel;
+                    let top =
+                        base + (y * 2) as usize * source_stride + (x * 2) as usize * 3 + channel;
                     let bottom = top + source_stride;
                     let mean = (frames.pixels[top] as u16
                         + frames.pixels[top + 3] as u16
@@ -338,16 +361,29 @@ pub fn thermal_decide(
         if median_c.is_some_and(|temperature| temperature <= THERMAL_RESUME_C)
             && throttling_s <= 0.0
         {
-            ThermalDecision { action: ThermalAction::Resume, reason: "cool" }
+            ThermalDecision {
+                action: ThermalAction::Resume,
+                reason: "cool",
+            }
         } else {
-            ThermalDecision { action: ThermalAction::Pause, reason: "hot" }
+            ThermalDecision {
+                action: ThermalAction::Pause,
+                reason: "hot",
+            }
         }
     } else if elapsed_s >= THERMAL_FULL_SPEED_SECONDS
-        && (median_c.is_some_and(|temperature| temperature >= THERMAL_PAUSE_C) || throttling_s > 0.0)
+        && (median_c.is_some_and(|temperature| temperature >= THERMAL_PAUSE_C)
+            || throttling_s > 0.0)
     {
-        ThermalDecision { action: ThermalAction::Pause, reason: "thermal limit" }
+        ThermalDecision {
+            action: ThermalAction::Pause,
+            reason: "thermal limit",
+        }
     } else {
-        ThermalDecision { action: ThermalAction::Run, reason: "ok" }
+        ThermalDecision {
+            action: ThermalAction::Run,
+            reason: "ok",
+        }
     }
 }
 
@@ -398,7 +434,10 @@ pub fn work_dir_for(spec: &JobSpec) -> PathBuf {
     spec.work.clone().unwrap_or_else(|| {
         spec.destination.with_file_name(format!(
             "{}.work",
-            spec.destination.file_name().unwrap_or_default().to_string_lossy()
+            spec.destination
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
         ))
     })
 }
@@ -453,7 +492,10 @@ pub fn build_restore_plan(
     let list_path = work.join("concat.txt");
     let partial_out = spec.destination.with_file_name(format!(
         "{}.partial",
-        spec.destination.file_name().unwrap_or_default().to_string_lossy()
+        spec.destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
     ));
     Ok(RestorePlan {
         source: spec.source.clone(),
@@ -564,8 +606,17 @@ pub fn run_chunk_loop<E: ChunkExecutor>(
         if chunk.done {
             continue;
         }
-        paused = wait_for_thermal(executor, paused, started.elapsed().as_secs_f64(), cancellation)?;
-        let mut tile = if spec.settings.tile > 0 { spec.settings.tile } else { 512 };
+        paused = wait_for_thermal(
+            executor,
+            paused,
+            started.elapsed().as_secs_f64(),
+            cancellation,
+        )?;
+        let mut tile = if spec.settings.tile > 0 {
+            spec.settings.tile
+        } else {
+            512
+        };
         let usage = executor.shared_usage();
         if sysmem_spill(usage, baseline) {
             batch = (batch / 2).max(1);
@@ -616,7 +667,9 @@ pub fn run_chunk_loop<E: ChunkExecutor>(
             || restored.width != plan.output_width
             || restored.height != plan.output_height
         {
-            return Err(ViewerError::Worker("the worker returned unexpected restored frame dimensions".into()));
+            return Err(ViewerError::Worker(
+                "the worker returned unexpected restored frame dimensions".into(),
+            ));
         }
         cancellation.check()?;
         let stats = post::uint8_colour_stats(&restored);
@@ -666,9 +719,11 @@ pub fn run_chunk_loop<E: ChunkExecutor>(
     }
     fs::write(&plan.concat_list, concat_list(&paths))?;
     executor.concat(plan)?;
-    let partial = PathBuf::from(plan.concat.last().ok_or_else(|| {
-        ViewerError::Worker("the concat command has no destination".into())
-    })?);
+    let partial = PathBuf::from(
+        plan.concat
+            .last()
+            .ok_or_else(|| ViewerError::Worker("the concat command has no destination".into()))?,
+    );
     if let Some(parent) = plan.destination.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -695,14 +750,16 @@ fn wait_for_thermal<E: ChunkExecutor>(
             }
         }
     }
-    Err(ViewerError::Worker("the GPU stayed above the thermal limit".into()))
+    Err(ViewerError::Worker(
+        "the GPU stayed above the thermal limit".into(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        gather_window_indices, host_batch_count, parse_shared_usage, sysmem_spill, temporal_windows,
-        thermal_decide, ThermalAction, SPILL_BYTES,
+        gather_window_indices, host_batch_count, parse_shared_usage, sysmem_spill,
+        temporal_windows, thermal_decide, ThermalAction, SPILL_BYTES,
     };
 
     #[test]
@@ -731,15 +788,30 @@ mod tests {
         assert!(!sysmem_spill(None, Some(0)));
         assert!(!sysmem_spill(Some(SPILL_BYTES), Some(0)));
         assert!(sysmem_spill(Some(SPILL_BYTES + 1), Some(0)));
-        assert_eq!(parse_shared_usage("\"stamp\",\"10\"\n\"date\",\"4096\"\n"), Some(4096));
+        assert_eq!(
+            parse_shared_usage("\"stamp\",\"10\"\n\"date\",\"4096\"\n"),
+            Some(4096)
+        );
     }
 
     #[test]
     fn thermal_rule_has_hysteresis() {
-        assert_eq!(thermal_decide(0.0, Some(90.0), 0.0, false).action, ThermalAction::Run);
-        assert_eq!(thermal_decide(9000.0, Some(83.0), 0.0, false).action, ThermalAction::Pause);
-        assert_eq!(thermal_decide(9000.0, Some(80.0), 0.0, true).action, ThermalAction::Pause);
-        assert_eq!(thermal_decide(9000.0, Some(75.0), 0.0, true).action, ThermalAction::Resume);
+        assert_eq!(
+            thermal_decide(0.0, Some(90.0), 0.0, false).action,
+            ThermalAction::Run
+        );
+        assert_eq!(
+            thermal_decide(9000.0, Some(83.0), 0.0, false).action,
+            ThermalAction::Pause
+        );
+        assert_eq!(
+            thermal_decide(9000.0, Some(80.0), 0.0, true).action,
+            ThermalAction::Pause
+        );
+        assert_eq!(
+            thermal_decide(9000.0, Some(75.0), 0.0, true).action,
+            ThermalAction::Resume
+        );
     }
 
     #[test]
@@ -751,7 +823,7 @@ mod tests {
         use crate::clarity::probe::{Probe, Rational};
 
         use super::{
-            build_restore_plan, run_chunk_loop, ChunkExecutor, ChunkPlan, Cancellation, JobSpec,
+            build_restore_plan, run_chunk_loop, Cancellation, ChunkExecutor, ChunkPlan, JobSpec,
             RestoreBatchRequest, RestorePlan, Settings,
         };
 

@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use crate::audiobook::audio::{inspect_audio, read_wav};
 use crate::audiobook::tempo::{
     auto_tag, measure_speaking_rate, read_tags, speech_seconds, ClipTempoReport, TempoReport,
 };
 use crate::{BooksError, Result};
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BASE_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-base";
 
@@ -109,12 +109,7 @@ pub fn read_metadata(path: impl AsRef<Path>) -> Result<BTreeMap<String, String>>
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => {
-            return Err(BooksError::io(
-                format!("reading {}", path.display()),
-                error,
-            ))
-        }
+        Err(error) => return Err(BooksError::io(format!("reading {}", path.display()), error)),
     };
     let mut metadata = BTreeMap::new();
     for line in text.lines() {
@@ -149,7 +144,10 @@ pub fn scan_dataset(directory: impl AsRef<Path>) -> Result<Vec<TrainingClip>> {
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
         })
         .collect::<Vec<_>>();
-    wavs.sort_by_key(|path| path.file_name().map(|name| name.to_string_lossy().to_lowercase()));
+    wavs.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+    });
     if wavs.is_empty() {
         return Err(BooksError::invalid_input(
             "voice training dataset",
@@ -170,7 +168,10 @@ pub fn scan_dataset(directory: impl AsRef<Path>) -> Result<Vec<TrainingClip>> {
         } else {
             let name = wav.file_name().unwrap_or_default().to_string_lossy();
             let stem = wav.file_stem().unwrap_or_default().to_string_lossy();
-            match metadata.get(name.as_ref()).or_else(|| metadata.get(stem.as_ref())) {
+            match metadata
+                .get(name.as_ref())
+                .or_else(|| metadata.get(stem.as_ref()))
+            {
                 Some(text) => (text.clone(), "metadata_csv"),
                 None => {
                     missing.push(name.into_owned());
@@ -179,7 +180,12 @@ pub fn scan_dataset(directory: impl AsRef<Path>) -> Result<Vec<TrainingClip>> {
             }
         };
         if transcript.trim().is_empty() {
-            missing.push(wav.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            missing.push(
+                wav.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             continue;
         }
         clips.push(TrainingClip {
@@ -192,7 +198,10 @@ pub fn scan_dataset(directory: impl AsRef<Path>) -> Result<Vec<TrainingClip>> {
     if !missing.is_empty() {
         return Err(BooksError::invalid_input(
             "voice training dataset",
-            format!("clips without a nonempty transcript: {}", missing.join(", ")),
+            format!(
+                "clips without a nonempty transcript: {}",
+                missing.join(", ")
+            ),
         ));
     }
     Ok(clips)
@@ -203,7 +212,9 @@ pub fn total_audio_minutes(clips: &[TrainingClip]) -> f64 {
 }
 
 pub fn estimate_vram_gb(config: &VoiceTrainingConfig) -> f32 {
-    let estimate = 3.4 + 1.2 + 0.25 * (config.batch_size * config.grad_accum) as f32
+    let estimate = 3.4
+        + 1.2
+        + 0.25 * (config.batch_size * config.grad_accum) as f32
         + 0.012 * config.rank as f32;
     (estimate * 10.0).round() / 10.0
 }
@@ -212,7 +223,10 @@ pub fn dry_run(config: &VoiceTrainingConfig) -> Result<VoiceTrainingPlan> {
     config.validate()?;
     let clips = scan_dataset(&config.dataset_dir)?;
     let sources = TranscriptSources {
-        txt: clips.iter().filter(|clip| clip.transcript_source == "txt").count(),
+        txt: clips
+            .iter()
+            .filter(|clip| clip.transcript_source == "txt")
+            .count(),
         metadata_csv: clips
             .iter()
             .filter(|clip| clip.transcript_source == "metadata_csv")
@@ -254,13 +268,19 @@ pub fn dry_run(config: &VoiceTrainingConfig) -> Result<VoiceTrainingPlan> {
                 audio: clip.audio.clone(),
                 speech_seconds: seconds,
                 rate,
-                tempo: script_tag.unwrap_or_else(|| auto_tag(Some(rate.chars_per_second), reference)),
-                tempo_source: if script_tag.is_some() { "script" } else { "auto" }.into(),
+                tempo: script_tag
+                    .unwrap_or_else(|| auto_tag(Some(rate.chars_per_second), reference)),
+                tempo_source: if script_tag.is_some() {
+                    "script"
+                } else {
+                    "auto"
+                }
+                .into(),
             }
         })
         .collect::<Vec<_>>();
-    let per_epoch = (clips.len() as u64)
-        .div_ceil(u64::from(config.batch_size) * u64::from(config.grad_accum));
+    let per_epoch =
+        (clips.len() as u64).div_ceil(u64::from(config.batch_size) * u64::from(config.grad_accum));
     let total_minutes = (total_audio_minutes(&clips) * 100.0).round() / 100.0;
     Ok(VoiceTrainingPlan {
         schema: "meais-voice-training-plan-v1".into(),
@@ -287,9 +307,8 @@ pub fn write_dry_run_manifest(
     let plan = dry_run(config)?;
     let output = output.as_ref();
     if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            BooksError::io(format!("creating {}", parent.display()), error)
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
     }
     fs::write(output, serde_json::to_vec_pretty(&plan)?)
         .map_err(|error| BooksError::io(format!("writing {}", output.display()), error))?;
@@ -301,7 +320,13 @@ pub fn voice_id(name: &str) -> String {
         .trim()
         .to_lowercase()
         .chars()
-        .map(|character| if character.is_alphanumeric() { character } else { '-' })
+        .map(|character| {
+            if character.is_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
         .collect::<String>();
     slug.trim_matches('-').to_owned()
 }
@@ -309,15 +334,20 @@ pub fn voice_id(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
     use crate::audiobook::audio::{write_wav, AudioBuffer};
+    use uuid::Uuid;
 
     #[test]
     fn dry_run_manifest_is_deterministic_and_complete() {
         let directory = std::env::temp_dir().join(format!("meais-training-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
-        for (name, text, frames) in [("b", "Second clip text.", 8_000), ("a", "First clip text.", 4_000)] {
-            let samples = (0..frames).map(|index| (index as f32 * 0.1).sin() * 0.2).collect();
+        for (name, text, frames) in [
+            ("b", "Second clip text.", 8_000),
+            ("a", "First clip text.", 4_000),
+        ] {
+            let samples = (0..frames)
+                .map(|index| (index as f32 * 0.1).sin() * 0.2)
+                .collect();
             write_wav(
                 directory.join(format!("{name}.wav")),
                 &AudioBuffer::new(samples, 8_000, 1).unwrap(),
@@ -347,7 +377,8 @@ mod tests {
 
     #[test]
     fn missing_transcripts_are_rejected() {
-        let directory = std::env::temp_dir().join(format!("meais-training-missing-{}", Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("meais-training-missing-{}", Uuid::new_v4()));
         write_wav(
             directory.join("clip.wav"),
             &AudioBuffer::silence(100, 8_000, 1),

@@ -37,9 +37,7 @@ impl CanvasOutputOptions {
     pub fn for_job(job: &CanvasJobSpec) -> Self {
         Self {
             format: job.output_format,
-            metadata: job
-                .metadata
-                .then(|| CanvasPictureMetadata::from_job(job)),
+            metadata: job.metadata.then(|| CanvasPictureMetadata::from_job(job)),
             ..Self::default()
         }
     }
@@ -120,15 +118,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .write(true)
             .open(&temporary)
-            .map_err(|error| {
-                ImagesError::io(format!("creating {}", temporary.display()), error)
-            })?;
-        file.write_all(bytes).map_err(|error| {
-            ImagesError::io(format!("writing {}", temporary.display()), error)
-        })?;
-        file.sync_all().map_err(|error| {
-            ImagesError::io(format!("syncing {}", temporary.display()), error)
-        })?;
+            .map_err(|error| ImagesError::io(format!("creating {}", temporary.display()), error))?;
+        file.write_all(bytes)
+            .map_err(|error| ImagesError::io(format!("writing {}", temporary.display()), error))?;
+        file.sync_all()
+            .map_err(|error| ImagesError::io(format!("syncing {}", temporary.display()), error))?;
         drop(file);
         fs::rename(&temporary, path).map_err(|error| {
             ImagesError::io(
@@ -269,13 +263,13 @@ mod tests {
 
     #[test]
     fn encodes_webp_and_jpeg() {
-        let webp = encode_canvas_image(&sample_image(), OutputFormat::Webp, 90)
-            .expect("WebP encoding");
+        let webp =
+            encode_canvas_image(&sample_image(), OutputFormat::Webp, 90).expect("WebP encoding");
         assert_eq!(&webp[..4], b"RIFF");
         assert_eq!(&webp[8..12], b"WEBP");
 
-        let jpeg = encode_canvas_image(&sample_image(), OutputFormat::Jpeg, 90)
-            .expect("JPEG encoding");
+        let jpeg =
+            encode_canvas_image(&sample_image(), OutputFormat::Jpeg, 90).expect("JPEG encoding");
         assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
     }
 
@@ -334,14 +328,22 @@ mod tests {
     fn adult_routing_stays_under_the_local_downloads_directory() {
         let router = AdultOutputRouter::from_downloads_dir("/local/Downloads");
         let adult = router
-            .route_for_context(AdultContext::Sexual, std::path::Path::new("/output"), "a.webp")
+            .route_for_context(
+                AdultContext::Sexual,
+                std::path::Path::new("/output"),
+                "a.webp",
+            )
             .expect("adult route");
         assert_eq!(
             adult,
             std::path::Path::new("/local/Downloads/MEAIS/ForgeCraft-18+/a.webp")
         );
         let general = router
-            .route_for_context(AdultContext::General, std::path::Path::new("/output"), "a.webp")
+            .route_for_context(
+                AdultContext::General,
+                std::path::Path::new("/output"),
+                "a.webp",
+            )
             .expect("general route");
         assert_eq!(general, std::path::Path::new("/output/a.webp"));
         assert!(router.route("../a.webp").is_err());

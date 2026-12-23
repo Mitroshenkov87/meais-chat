@@ -114,12 +114,14 @@ where
         grown = grown.saturating_mul(native);
     }
     if grown != factor {
-        let width = image.width.checked_mul(factor).ok_or_else(|| {
-            ViewerError::invalid_input("output size", "the output is too large")
-        })?;
-        let height = image.height.checked_mul(factor).ok_or_else(|| {
-            ViewerError::invalid_input("output size", "the output is too large")
-        })?;
+        let width = image
+            .width
+            .checked_mul(factor)
+            .ok_or_else(|| ViewerError::invalid_input("output size", "the output is too large"))?;
+        let height = image
+            .height
+            .checked_mul(factor)
+            .ok_or_else(|| ViewerError::invalid_input("output size", "the output is too large"))?;
         produced = lanczos_land(&produced, width, height)?;
     }
     Ok(produced)

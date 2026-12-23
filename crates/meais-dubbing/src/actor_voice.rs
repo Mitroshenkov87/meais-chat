@@ -116,8 +116,9 @@ impl ActorVoiceRecord {
 
     pub fn save(&self, directory: impl AsRef<Path>) -> Result<()> {
         let directory = directory.as_ref();
-        fs::create_dir_all(directory)
-            .map_err(|error| DubbingError::io(format!("creating {}", directory.display()), error))?;
+        fs::create_dir_all(directory).map_err(|error| {
+            DubbingError::io(format!("creating {}", directory.display()), error)
+        })?;
         let destination = directory.join(ACTOR_VOICE_RECORD_FILE);
         let temporary = directory.join(format!(
             ".{ACTOR_VOICE_RECORD_FILE}.{}.tmp",
@@ -186,8 +187,7 @@ pub fn compute_centroid(embeddings: &[SpeakerEmbedding]) -> Option<SpeakerEmbedd
     let first = embeddings.first()?;
     if first.is_empty()
         || embeddings.iter().any(|embedding| {
-            embedding.len() != first.len()
-                || embedding.iter().any(|value| !value.is_finite())
+            embedding.len() != first.len() || embedding.iter().any(|value| !value.is_finite())
         })
     {
         return None;
@@ -240,7 +240,9 @@ pub fn pick_closest_actor_voice(
     gender: VoiceGender,
 ) -> Option<ActorVoiceCandidate> {
     if let Some(actor) = actor {
-        return score_actor_candidates(actor, candidates, gender).into_iter().next();
+        return score_actor_candidates(actor, candidates, gender)
+            .into_iter()
+            .next();
     }
     let filtered: Vec<_> = candidates
         .iter()
@@ -258,11 +260,7 @@ pub fn pick_closest_actor_voice(
     selected.cloned()
 }
 
-pub fn blend_embeddings(
-    actor: &[f32],
-    library: Option<&[f32]>,
-    weight: f32,
-) -> SpeakerEmbedding {
+pub fn blend_embeddings(actor: &[f32], library: Option<&[f32]>, weight: f32) -> SpeakerEmbedding {
     let Some(library) = library.filter(|library| library.len() == actor.len()) else {
         return actor.to_vec();
     };
@@ -359,8 +357,7 @@ mod tests {
 
     #[test]
     fn centroid_is_the_mean_and_checks_dimensions() {
-        let centroid = compute_centroid(&[vec![1.0, 0.0], vec![0.0, 2.0]])
-            .expect("centroid");
+        let centroid = compute_centroid(&[vec![1.0, 0.0], vec![0.0, 2.0]]).expect("centroid");
         assert_eq!(centroid, vec![0.5, 1.0]);
         assert!(compute_centroid(&[]).is_none());
         assert!(compute_centroid(&[vec![1.0], vec![1.0, 2.0]]).is_none());
@@ -368,18 +365,14 @@ mod tests {
 
     #[test]
     fn candidate_scoring_filters_gender_and_sorts_by_similarity() {
-        let mut low = ActorVoiceCandidate::new("low", VoiceGender::Female)
-            .with_centroid(vec![0.0, 1.0]);
+        let mut low =
+            ActorVoiceCandidate::new("low", VoiceGender::Female).with_centroid(vec![0.0, 1.0]);
         low.adapter_scale = 0.8;
-        let high = ActorVoiceCandidate::new("high", VoiceGender::Female)
-            .with_centroid(vec![1.0, 0.1]);
-        let other = ActorVoiceCandidate::new("other", VoiceGender::Male)
-            .with_centroid(vec![1.0, 0.0]);
-        let scored = score_actor_candidates(
-            &[1.0, 0.0],
-            &[low, high, other],
-            VoiceGender::Female,
-        );
+        let high =
+            ActorVoiceCandidate::new("high", VoiceGender::Female).with_centroid(vec![1.0, 0.1]);
+        let other =
+            ActorVoiceCandidate::new("other", VoiceGender::Male).with_centroid(vec![1.0, 0.0]);
+        let scored = score_actor_candidates(&[1.0, 0.0], &[low, high, other], VoiceGender::Female);
         assert_eq!(scored.len(), 2);
         assert_eq!(scored[0].id, "high");
         assert!(scored[0].score > scored[1].score);
@@ -387,8 +380,8 @@ mod tests {
 
     #[test]
     fn candidate_gender_filter_falls_back_when_no_match_exists() {
-        let candidate = ActorVoiceCandidate::new("only", VoiceGender::Male)
-            .with_centroid(vec![1.0]);
+        let candidate =
+            ActorVoiceCandidate::new("only", VoiceGender::Male).with_centroid(vec![1.0]);
         let scored = score_actor_candidates(&[1.0], &[candidate], VoiceGender::Female);
         assert_eq!(scored.len(), 1);
         assert_eq!(scored[0].id, "only");
@@ -409,13 +402,7 @@ mod tests {
     fn adapter_scale_and_fallback_match_blend_policy() {
         assert_eq!(compute_adapter_scale(0.8, 0.25), 0.6);
         assert_eq!(compute_adapter_scale(1.0, 1.5), 0.0);
-        let blend = ActorVoiceBlend::new(
-            &[1.0, 0.0],
-            Some(&[0.0, 1.0]),
-            0.5,
-            0.8,
-            false,
-        );
+        let blend = ActorVoiceBlend::new(&[1.0, 0.0], Some(&[0.0, 1.0]), 0.5, 0.8, false);
         assert!(blend.used_fallback);
         assert_eq!(blend.weight, 0.0);
         assert_eq!(blend.adapter_scale, 0.8);
@@ -428,14 +415,19 @@ mod tests {
         record.actor_embedding = Some(vec![1.0, 2.0]);
         record.reference_text = "A reference".into();
         record.save(directory.path()).expect("save record");
-        assert_eq!(ActorVoiceRecord::load(directory.path()).expect("load"), record);
+        assert_eq!(
+            ActorVoiceRecord::load(directory.path()).expect("load"),
+            record
+        );
         assert!(ActorVoiceRecord::from_json(&record.to_json().expect("JSON")).is_ok());
         assert!(ActorVoiceRecord::from_json("{\"schema\":2}").is_err());
     }
 
     #[test]
     fn reference_quality_requires_duration_and_dynamic_range() {
-        let samples = [vec![0.0001_f32; 100], vec![1.0_f32; 100]].concat().repeat(50);
+        let samples = [vec![0.0001_f32; 100], vec![1.0_f32; 100]]
+            .concat()
+            .repeat(50);
         let (_, snr, usable) = reference_quality(&samples, 1_000);
         assert!(snr > MIN_ACTOR_REFERENCE_SNR_DB);
         assert!(usable);

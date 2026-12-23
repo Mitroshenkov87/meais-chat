@@ -153,12 +153,7 @@ pub struct TranscriptSegment {
 }
 
 impl TranscriptSegment {
-    pub fn new(
-        speaker: SpeakerId,
-        start_ms: u64,
-        end_ms: u64,
-        text: impl Into<String>,
-    ) -> Self {
+    pub fn new(speaker: SpeakerId, start_ms: u64, end_ms: u64, text: impl Into<String>) -> Self {
         Self {
             id: Uuid::new_v4(),
             speaker,
@@ -179,7 +174,10 @@ impl TranscriptSegment {
         if self.start_ms >= self.end_ms || self.text.trim().is_empty() {
             return Err(DubbingError::invalid_input(
                 "transcript segment",
-                format!("segment {} must have positive duration and nonempty text", self.id),
+                format!(
+                    "segment {} must have positive duration and nonempty text",
+                    self.id
+                ),
             ));
         }
         if !self.confidence.is_finite() || !(0.0..=1.0).contains(&self.confidence) {
@@ -229,7 +227,9 @@ impl DiarizedTranscript {
         let existing = std::mem::take(&mut self.speakers);
         let mut speakers: Vec<SpeakerProfile> = Vec::new();
         for segment in &self.segments {
-            let position = speakers.iter().position(|profile| profile.id == segment.speaker);
+            let position = speakers
+                .iter()
+                .position(|profile| profile.id == segment.speaker);
             let index = position.unwrap_or_else(|| {
                 speakers.push(
                     existing
@@ -334,7 +334,10 @@ impl AlignedSegment {
         {
             return Err(DubbingError::invalid_input(
                 "aligned segment",
-                format!("segment {} has invalid timing, audio, text, or rate", self.source_segment_id),
+                format!(
+                    "segment {} has invalid timing, audio, text, or rate",
+                    self.source_segment_id
+                ),
             ));
         }
         Ok(())

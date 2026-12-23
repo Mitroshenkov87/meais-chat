@@ -49,7 +49,10 @@ pub fn assert_encoder_allowed(name: &str) -> Result<()> {
 }
 
 pub fn select_encoder(codec: VideoCodec, available: &BTreeSet<String>) -> Result<&'static str> {
-    let have: BTreeSet<String> = available.iter().map(|item| item.to_ascii_lowercase()).collect();
+    let have: BTreeSet<String> = available
+        .iter()
+        .map(|item| item.to_ascii_lowercase())
+        .collect();
     match codec {
         VideoCodec::Av1 if have.contains("av1_nvenc") => Ok("av1_nvenc"),
         VideoCodec::Av1 if have.contains("libsvtav1") => Ok("libsvtav1"),
@@ -64,10 +67,7 @@ pub fn select_encoder(codec: VideoCodec, available: &BTreeSet<String>) -> Result
     }
 }
 
-pub fn planned_encoder(
-    codec: VideoCodec,
-    available: &BTreeSet<String>,
-) -> (&'static str, bool) {
+pub fn planned_encoder(codec: VideoCodec, available: &BTreeSet<String>) -> (&'static str, bool) {
     let preferred = match codec {
         VideoCodec::Av1 => "av1_nvenc",
         VideoCodec::Hevc => "hevc_nvenc",
@@ -80,7 +80,9 @@ pub fn planned_encoder(
 
 pub fn encoder_pix_fmt(source_pix_fmt: &str) -> &'static str {
     let folded = source_pix_fmt.to_ascii_lowercase();
-    let deep = ["p010", "p016", "10le", "10be", "12le", "12be", "16le", "16be"];
+    let deep = [
+        "p010", "p016", "10le", "10be", "12le", "12be", "16le", "16be",
+    ];
     if deep.iter().any(|token| folded.contains(token)) {
         "p010le"
     } else {
@@ -109,13 +111,25 @@ pub fn audio_args(copy: bool) -> Vec<String> {
     if copy {
         vec!["-c:a".into(), "copy".into()]
     } else {
-        vec!["-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]
+        vec![
+            "-c:a".into(),
+            "libopus".into(),
+            "-b:a".into(),
+            "128k".into(),
+        ]
     }
 }
 
 pub fn decode_command(ffmpeg: &str, source: &str, deinterlace: bool) -> Vec<String> {
     let mut command = strings(&[
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-hwaccel", "cuda", "-i", source,
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-hwaccel",
+        "cuda",
+        "-i",
+        source,
     ]);
     if deinterlace {
         command.extend(strings(&["-vf", "bwdif"]));
@@ -137,13 +151,40 @@ pub fn encode_command(
     fps: f64,
     pix_fmt: &str,
 ) -> Result<Vec<String>> {
-    let suffix = if container == Container::Mkv { "matroska" } else { "mp4" };
+    let suffix = if container == Container::Mkv {
+        "matroska"
+    } else {
+        "mp4"
+    };
     let rate = frame_rate(fps);
     let mut command = strings(&[
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt",
-        "rgb24", "-s", &format!("{width}x{height}"), "-r", &rate, "-i", "pipe:0", "-i",
-        source_for_audio, "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map_chapters",
-        "1", "-map_metadata", "1",
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &format!("{width}x{height}"),
+        "-r",
+        &rate,
+        "-i",
+        "pipe:0",
+        "-i",
+        source_for_audio,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a?",
+        "-map",
+        "1:s?",
+        "-map_chapters",
+        "1",
+        "-map_metadata",
+        "1",
     ]);
     command.extend(video_args(encoder, 20)?);
     command.extend(strings(&["-pix_fmt", pix_fmt]));
@@ -221,7 +262,14 @@ pub fn encode_chunk_command(
         "pipe:0",
     ]);
     command.extend(video_args(encoder, 20)?);
-    command.extend(strings(&["-pix_fmt", pix_fmt, "-an", "-f", "matroska", destination]));
+    command.extend(strings(&[
+        "-pix_fmt",
+        pix_fmt,
+        "-an",
+        "-f",
+        "matroska",
+        destination,
+    ]));
     Ok(command)
 }
 
@@ -243,7 +291,11 @@ pub fn concat_command(
     destination: &str,
     copy_audio: bool,
 ) -> Vec<String> {
-    let suffix = if container == Container::Mkv { "matroska" } else { "mp4" };
+    let suffix = if container == Container::Mkv {
+        "matroska"
+    } else {
+        "mp4"
+    };
     let mut command = strings(&[
         ffmpeg,
         "-hide_banner",
@@ -287,8 +339,16 @@ pub fn parse_encoder_list(text: &str) -> BTreeSet<String> {
         if !matches!(first, 'V' | 'A' | 'S') {
             continue;
         }
-        let flags: String = chars.by_ref().take(5).map(|(_, character)| character).collect();
-        if flags.len() != 5 || !flags.chars().all(|character| character.is_ascii_alphabetic() || character == '.') {
+        let flags: String = chars
+            .by_ref()
+            .take(5)
+            .map(|(_, character)| character)
+            .collect();
+        if flags.len() != 5
+            || !flags
+                .chars()
+                .all(|character| character.is_ascii_alphabetic() || character == '.')
+        {
             continue;
         }
         let offset = 1 + flags.len();
@@ -297,7 +357,11 @@ pub fn parse_encoder_list(text: &str) -> BTreeSet<String> {
         };
         let name: String = rest
             .chars()
-            .take_while(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || matches!(character, '_' | '-'))
+            .take_while(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || matches!(character, '_' | '-')
+            })
             .collect();
         if !name.is_empty() {
             names.insert(name);
@@ -323,8 +387,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        assert_encoder_allowed, concat_list, decode_command, decode_range_command, encode_chunk_command,
-        encode_command, encoder_pix_fmt, parse_encoder_list, select_encoder, Container, VideoCodec,
+        assert_encoder_allowed, concat_list, decode_command, decode_range_command,
+        encode_chunk_command, encode_command, encoder_pix_fmt, parse_encoder_list, select_encoder,
+        Container, VideoCodec,
     };
 
     fn encoders(names: &[&str]) -> BTreeSet<String> {
@@ -336,28 +401,65 @@ mod tests {
         assert!(assert_encoder_allowed(&format!("libx{}4", "26")).is_err());
         assert!(assert_encoder_allowed(&format!("h{}4_nvenc", "26")).is_err());
         assert!(assert_encoder_allowed(&format!("libx{}5", "26")).is_err());
-        assert_eq!(select_encoder(VideoCodec::Av1, &encoders(&["av1_nvenc"])).expect("encoder"), "av1_nvenc");
-        assert_eq!(select_encoder(VideoCodec::Av1, &encoders(&["libsvtav1"])).expect("fallback"), "libsvtav1");
+        assert_eq!(
+            select_encoder(VideoCodec::Av1, &encoders(&["av1_nvenc"])).expect("encoder"),
+            "av1_nvenc"
+        );
+        assert_eq!(
+            select_encoder(VideoCodec::Av1, &encoders(&["libsvtav1"])).expect("fallback"),
+            "libsvtav1"
+        );
         assert!(select_encoder(VideoCodec::Av1, &BTreeSet::new()).is_err());
-        assert_eq!(select_encoder(VideoCodec::Hevc, &encoders(&["hevc_nvenc"])).expect("encoder"), "hevc_nvenc");
+        assert_eq!(
+            select_encoder(VideoCodec::Hevc, &encoders(&["hevc_nvenc"])).expect("encoder"),
+            "hevc_nvenc"
+        );
     }
 
     #[test]
     fn command_builders_pin_pixel_formats_and_ranges() {
-        let command = encode_command("ffmpeg", "in.mkv", Container::Mkv, "av1_nvenc", "out.mkv", true, 1920, 1080, 24.0, "p010le").expect("encode");
-        let video = command.iter().position(|part| part == "-c:v").expect("video");
-        let pixel = command.iter().skip(video).position(|part| part == "-pix_fmt").expect("pixel") + video;
+        let command = encode_command(
+            "ffmpeg",
+            "in.mkv",
+            Container::Mkv,
+            "av1_nvenc",
+            "out.mkv",
+            true,
+            1920,
+            1080,
+            24.0,
+            "p010le",
+        )
+        .expect("encode");
+        let video = command
+            .iter()
+            .position(|part| part == "-c:v")
+            .expect("video");
+        let pixel = command
+            .iter()
+            .skip(video)
+            .position(|part| part == "-pix_fmt")
+            .expect("pixel")
+            + video;
         assert_eq!(command[pixel + 1], "p010le");
         assert_eq!(encoder_pix_fmt("yuv420p10le"), "p010le");
         assert_eq!(encoder_pix_fmt("yuv420p"), "yuv420p");
         assert!(decode_command("ffmpeg", "in.mkv", true).contains(&"bwdif".into()));
-        assert!(decode_range_command("ffmpeg", "in.mkv", 2, 5, false).expect("range").join(" ").contains("between(n,2,4)"));
-        assert!(encode_chunk_command("ffmpeg", "av1_nvenc", "chunk.mkv", 16, 16, 24.0, "yuv420p").expect("chunk").contains(&"-an".into()));
+        assert!(decode_range_command("ffmpeg", "in.mkv", 2, 5, false)
+            .expect("range")
+            .join(" ")
+            .contains("between(n,2,4)"));
+        assert!(
+            encode_chunk_command("ffmpeg", "av1_nvenc", "chunk.mkv", 16, 16, 24.0, "yuv420p")
+                .expect("chunk")
+                .contains(&"-an".into())
+        );
     }
 
     #[test]
     fn parses_encoder_columns_and_escapes_concat_paths() {
-        let listed = parse_encoder_list(" V....D av1_nvenc NVIDIA\n A....D libopus Opus\n V..... = Video\n");
+        let listed =
+            parse_encoder_list(" V....D av1_nvenc NVIDIA\n A....D libopus Opus\n V..... = Video\n");
         assert!(listed.contains("av1_nvenc") && listed.contains("libopus"));
         assert_eq!(concat_list(&["a'b.mkv".into()]), "file 'a'\\''b.mkv'\n");
     }

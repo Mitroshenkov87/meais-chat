@@ -113,11 +113,9 @@ pub fn user_count(model_id: &str, path: impl AsRef<Path>) -> usize {
 
 pub fn blocks_delete(model_ids: &[&str], path: impl AsRef<Path>) -> bool {
     let document = load_users(path);
-    model_ids.iter().any(|model_id| {
-        document
-            .get(*model_id)
-            .is_some_and(entry_blocks)
-    })
+    model_ids
+        .iter()
+        .any(|model_id| document.get(*model_id).is_some_and(entry_blocks))
 }
 
 pub fn entry_blocks(value: &Value) -> bool {

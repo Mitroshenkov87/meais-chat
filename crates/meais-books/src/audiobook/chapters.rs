@@ -56,9 +56,8 @@ pub fn read_hints_file(path: impl AsRef<Path>) -> Result<Vec<ChapterHint>> {
 pub fn write_hints_file(path: impl AsRef<Path>, hints: &[ChapterHint]) -> Result<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            BooksError::io(format!("creating {}", parent.display()), error)
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
     }
     fs::write(path, serde_json::to_vec_pretty(hints)?)
         .map_err(|error| BooksError::io(format!("writing {}", path.display()), error))
@@ -293,7 +292,9 @@ mod tests {
         assert!(parts.iter().all(|(_, body)| body.chars().count() <= 22));
         let words = split_by_word_size(text, 4);
         assert!(words.len() >= 3);
-        assert!(words.iter().all(|(_, body)| body.split_whitespace().count() <= 4));
+        assert!(words
+            .iter()
+            .all(|(_, body)| body.split_whitespace().count() <= 4));
     }
 
     #[test]

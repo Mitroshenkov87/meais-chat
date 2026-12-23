@@ -69,7 +69,10 @@ pub fn spoken_chars(text: &str) -> usize {
     let words: Vec<usize> = text
         .split_whitespace()
         .filter_map(|word| {
-            let count = word.chars().filter(|character| character.is_alphanumeric()).count();
+            let count = word
+                .chars()
+                .filter(|character| character.is_alphanumeric())
+                .count();
             (count > 0).then_some(count)
         })
         .collect();
@@ -81,7 +84,10 @@ pub fn syllable_count(text: &str) -> usize {
         .filter(|word| word.chars().any(|character| character.is_alphanumeric()))
         .map(|word| {
             let lower = word.to_lowercase();
-            if lower.chars().any(|character| "аеёиоуыэюя".contains(character)) {
+            if lower
+                .chars()
+                .any(|character| "аеёиоуыэюя".contains(character))
+            {
                 return lower
                     .chars()
                     .filter(|character| "аеёиоуыэюя".contains(*character))
@@ -136,11 +142,10 @@ pub fn speech_seconds(audio: &AudioBuffer) -> Result<f32> {
         .chunks(channels * hop)
         .filter(|frame| !frame.is_empty())
         .map(|frame| {
-            20.0
-                * (frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32)
-                    .sqrt()
-                    .max(1e-9)
-                    .log10()
+            20.0 * (frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32)
+                .sqrt()
+                .max(1e-9)
+                .log10()
         })
         .collect();
     let Some(maximum) = frames.iter().copied().reduce(f32::max) else {
@@ -252,7 +257,9 @@ pub fn summarize_tempo(clips: &[ClipTempoReport]) -> TempoReport {
     let fast = report.tags["fast"].median_chars_per_second;
     if let (Some(normal), Some(slow)) = (normal, slow) {
         let step = 100.0 * (1.0 - slow / normal);
-        report.steps_pct.insert("unhurried".into(), step.round() as i32);
+        report
+            .steps_pct
+            .insert("unhurried".into(), step.round() as i32);
         if step < 8.0 {
             report.reread.push("unhurried".into());
         }
@@ -272,12 +279,7 @@ pub fn read_tags(dataset: impl AsRef<Path>) -> Result<BTreeMap<String, TempoTag>
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => {
-            return Err(BooksError::io(
-                format!("reading {}", path.display()),
-                error,
-            ))
-        }
+        Err(error) => return Err(BooksError::io(format!("reading {}", path.display()), error)),
     };
     let mut tags = BTreeMap::new();
     for line in text.lines() {
@@ -287,7 +289,14 @@ pub fn read_tags(dataset: impl AsRef<Path>) -> Result<BTreeMap<String, TempoTag>
         }
         if let Some((name, tag)) = line.split_once('|') {
             if let Some(tag) = TempoTag::parse(tag) {
-                tags.insert(Path::new(name.trim()).file_stem().unwrap_or_default().to_string_lossy().into_owned(), tag);
+                tags.insert(
+                    Path::new(name.trim())
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    tag,
+                );
             }
         }
     }
@@ -336,24 +345,20 @@ mod tests {
 
     #[test]
     fn summary_reports_tempo_steps() {
-        let clips = [
-            ("slow", 8.0),
-            ("normal", 10.0),
-            ("fast", 12.0),
-        ]
-        .into_iter()
-        .map(|(tag, rate)| ClipTempoReport {
-            audio: PathBuf::from(format!("{tag}.wav")),
-            speech_seconds: 1.0,
-            rate: SpeakingRate {
-                chars_per_second: rate,
-                syllables_per_second: rate / 2.0,
-                words_per_minute: rate * 10.0,
-            },
-            tempo: TempoTag::parse(tag).unwrap(),
-            tempo_source: "script".into(),
-        })
-        .collect::<Vec<_>>();
+        let clips = [("slow", 8.0), ("normal", 10.0), ("fast", 12.0)]
+            .into_iter()
+            .map(|(tag, rate)| ClipTempoReport {
+                audio: PathBuf::from(format!("{tag}.wav")),
+                speech_seconds: 1.0,
+                rate: SpeakingRate {
+                    chars_per_second: rate,
+                    syllables_per_second: rate / 2.0,
+                    words_per_minute: rate * 10.0,
+                },
+                tempo: TempoTag::parse(tag).unwrap(),
+                tempo_source: "script".into(),
+            })
+            .collect::<Vec<_>>();
         let report = summarize_tempo(&clips);
         assert_eq!(report.steps_pct["unhurried"], 20);
         assert_eq!(report.steps_pct["brisk"], 20);

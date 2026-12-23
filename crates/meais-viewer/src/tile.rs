@@ -144,12 +144,19 @@ pub fn blend(height: u32, width: u32, channels: u32, pieces: &[BlendPiece]) -> R
     let mut coverage = vec![0.0; height as usize * width as usize];
     for (y, x, image, weight) in pieces {
         if image.channels != channels || weight.len() != (image.width * image.height) as usize {
-            return Err(ViewerError::invalid_input("blend", "piece dimensions do not match"));
+            return Err(ViewerError::invalid_input(
+                "blend",
+                "piece dimensions do not match",
+            ));
         }
         if x.checked_add(image.width).is_none_or(|right| right > width)
-            || y.checked_add(image.height).is_none_or(|bottom| bottom > height)
+            || y.checked_add(image.height)
+                .is_none_or(|bottom| bottom > height)
         {
-            return Err(ViewerError::invalid_input("blend", "a piece lies outside the canvas"));
+            return Err(ViewerError::invalid_input(
+                "blend",
+                "a piece lies outside the canvas",
+            ));
         }
         for tile_y in 0..image.height {
             for tile_x in 0..image.width {
@@ -256,12 +263,7 @@ fn crop_padded(
         .checked_mul(target_height as usize)
         .and_then(|size| size.checked_mul(image.channels as usize))
         .ok_or_else(|| ViewerError::invalid_input("tile", "the tile is too large"))?;
-    let mut output = FloatImage::new(
-        target_width,
-        target_height,
-        image.channels,
-        vec![0.0; size],
-    )?;
+    let mut output = FloatImage::new(target_width, target_height, image.channels, vec![0.0; size])?;
     for y in 0..target_height {
         let source_y = (tile_box.y + y.min(tile_box.height - 1)).min(image.height - 1);
         for x in 0..target_width {
@@ -313,7 +315,9 @@ mod tests {
             30,
             20,
             3,
-            (0..30 * 20 * 3).map(|value| value as f32 / 1800.0).collect(),
+            (0..30 * 20 * 3)
+                .map(|value| value as f32 / 1800.0)
+                .collect(),
         )
         .expect("image");
         let output = upscale_tiled(&image, |tile| Ok(tile.clone()), 16, 4, 1).expect("identity");

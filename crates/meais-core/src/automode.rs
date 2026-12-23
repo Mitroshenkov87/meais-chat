@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn shared_image_preset_drives_generation_and_lora_with_matching_precision_labels() {
-        use super::{image_memory_preset, BF16_RAM_MIN_GIB, ModelMode};
+        use super::{image_memory_preset, ModelMode, BF16_RAM_MIN_GIB};
         for (vram_mb, ram_mb, budget_gib) in [
             (12 * 1024, 32 * 1024, 12.0),
             (16 * 1024, 64 * 1024, 16.0),
@@ -597,15 +597,34 @@ mod tests {
             (24 * 1024, BF16_RAM_MIN_GIB * 1024, 24.0),
         ] {
             let tier = classify_hardware(vram_mb, ram_mb);
-            let generation = generation_preset(tier, budget_gib, ram_mb as f64 / 1024.0, &image_descriptors());
-            let shared = image_memory_preset(tier, budget_gib, ram_mb as f64 / 1024.0, ModelMode::Generate);
+            let generation = generation_preset(
+                tier,
+                budget_gib,
+                ram_mb as f64 / 1024.0,
+                &image_descriptors(),
+            );
+            let shared = image_memory_preset(
+                tier,
+                budget_gib,
+                ram_mb as f64 / 1024.0,
+                ModelMode::Generate,
+            );
             assert_eq!(generation.model_id, shared.model_id);
             assert_eq!(generation.precision, shared.precision);
             assert_eq!(generation.cpu_offload, shared.cpu_offload);
             assert!(!matches!(generation.precision, "fp32" | "float32"));
             assert_ne!(generation.precision, "float32");
-            let lora = lora_preset(tier, budget_gib, ram_mb as f64 / 1024.0, None, &image_descriptors());
-            assert_eq!(lora.precision == "bf16", lora.base_model == TURBO_BF16_MODEL);
+            let lora = lora_preset(
+                tier,
+                budget_gib,
+                ram_mb as f64 / 1024.0,
+                None,
+                &image_descriptors(),
+            );
+            assert_eq!(
+                lora.precision == "bf16",
+                lora.base_model == TURBO_BF16_MODEL
+            );
         }
         let sixteen = image_memory_preset(HardwareTier::Vram16, 16.0, 64.0, ModelMode::Generate);
         assert_eq!(sixteen.model_id, TURBO_16GB_MODEL);

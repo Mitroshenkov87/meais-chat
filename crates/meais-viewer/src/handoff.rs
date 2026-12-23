@@ -2,9 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use meais_chat_engine::{
-    CrossTabCommand, CrossTabDispatch, CrossTabDispatcher, CrossTabTarget,
-};
+use meais_chat_engine::{CrossTabCommand, CrossTabDispatch, CrossTabDispatcher, CrossTabTarget};
 use meais_core::provenance::{MediaKind, ProvenanceRecord};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Mutex};
@@ -163,9 +161,9 @@ impl ViewerHandoffDispatcher {
             handoff,
             created_at: Utc::now(),
         };
-        self.sender.send(envelope.clone()).map_err(|_| {
-            ViewerError::Handoff("the viewer handoff receiver is closed".into())
-        })?;
+        self.sender
+            .send(envelope.clone())
+            .map_err(|_| ViewerError::Handoff("the viewer handoff receiver is closed".into()))?;
         Ok(envelope)
     }
 
@@ -238,10 +236,8 @@ impl ViewerOpenRequest {
     }
 
     pub fn dispatch(&self, dispatcher: &CrossTabDispatcher) -> Result<CrossTabDispatch> {
-        Ok(dispatcher.dispatch_with_provenance(
-            self.cross_tab_command(),
-            self.provenance_id.clone(),
-        )?)
+        Ok(dispatcher
+            .dispatch_with_provenance(self.cross_tab_command(), self.provenance_id.clone())?)
     }
 
     pub fn from_dispatch(source: ViewerOpenSource, dispatch: CrossTabDispatch) -> Result<Self> {
@@ -289,8 +285,8 @@ mod tests {
     use meais_chat_engine::{CrossTabDispatcher, CrossTabTarget};
 
     use super::{
-        open_result_image, CropRect, ViewerHandoff, ViewerHandoffDispatcher,
-        ViewerHandoffTarget, ViewerOpenRequest, ViewerOpenSource,
+        open_result_image, CropRect, ViewerHandoff, ViewerHandoffDispatcher, ViewerHandoffTarget,
+        ViewerOpenRequest, ViewerOpenSource,
     };
 
     #[test]
@@ -308,7 +304,10 @@ mod tests {
             .dispatch(ViewerHandoffTarget::Chat, handoff.clone())
             .expect("handoff");
         assert_eq!(envelope.target, ViewerHandoffTarget::Chat);
-        assert_eq!(dispatcher.try_next().expect("queued handoff").handoff, handoff);
+        assert_eq!(
+            dispatcher.try_next().expect("queued handoff").handoff,
+            handoff
+        );
     }
 
     #[test]
@@ -330,7 +329,9 @@ mod tests {
         let dispatcher = CrossTabDispatcher::new();
         let mut handoff = ViewerHandoff::new("reference.webp");
         handoff.message = Some("Extend the background".into());
-        handoff.dispatch_to_canvas(&dispatcher).expect("Canvas dispatch");
+        handoff
+            .dispatch_to_canvas(&dispatcher)
+            .expect("Canvas dispatch");
         let dispatch = dispatcher.try_next().expect("dispatch");
         assert_eq!(dispatch.target, CrossTabTarget::Images);
         assert!(matches!(

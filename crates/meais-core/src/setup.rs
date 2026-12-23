@@ -594,13 +594,22 @@ mod tests {
         ] {
             let recommendation = recommend_for_vram(vram_mb, ram_mb);
             let tier = classify_hardware(vram_mb, ram_mb);
-            let automatic = generation_preset(tier, vram_mb as f64 / 1024.0, ram_mb as f64 / 1024.0, &[]);
+            let automatic =
+                generation_preset(tier, vram_mb as f64 / 1024.0, ram_mb as f64 / 1024.0, &[]);
             assert_eq!(recommendation.image_model_id, automatic.model_id);
             assert_eq!(recommendation.image_precision, automatic.precision);
             assert_eq!(recommendation.image_steps, automatic.steps);
-            assert_eq!(recommendation.image_precision == "bf16", recommendation.image_model_id == TURBO_BF16_MODEL);
-            assert!(!matches!(recommendation.image_precision.as_str(), "fp32" | "float32" | "fp16" | "float16"));
-            assert!(recommendation.notes[0].contains(&recommendation.image_precision.to_uppercase()));
+            assert_eq!(
+                recommendation.image_precision == "bf16",
+                recommendation.image_model_id == TURBO_BF16_MODEL
+            );
+            assert!(!matches!(
+                recommendation.image_precision.as_str(),
+                "fp32" | "float32" | "fp16" | "float16"
+            ));
+            assert!(
+                recommendation.notes[0].contains(&recommendation.image_precision.to_uppercase())
+            );
             if recommendation.tier == VramTier::Below16 {
                 assert!(recommendation.cpu_offload);
             } else {
@@ -610,7 +619,10 @@ mod tests {
         let note_16 = &recommend_for_vram(16 * 1024, 64 * 1024).notes[0];
         assert!(note_16.contains("FP8"), "{note_16}");
         let note_24_low_ram = &recommend_for_vram(24 * 1024, 32 * 1024).notes[0];
-        assert!(note_24_low_ram.contains(&format!("{BF16_RAM_MIN_GIB} GiB")), "{note_24_low_ram}");
+        assert!(
+            note_24_low_ram.contains(&format!("{BF16_RAM_MIN_GIB} GiB")),
+            "{note_24_low_ram}"
+        );
     }
 
     #[test]
@@ -741,8 +753,8 @@ mod tests {
                 .url
                 .contains("097de9bed91ab31e143aa0920c3c32c6a7eddbec")
         }));
-        for model_id in std::iter::once(DEFAULT_CHAT_MODEL_ID)
-            .chain(DEFAULT_DUBBING_MODEL_IDS.iter().copied())
+        for model_id in
+            std::iter::once(DEFAULT_CHAT_MODEL_ID).chain(DEFAULT_DUBBING_MODEL_IDS.iter().copied())
         {
             assert!(plan
                 .iter()

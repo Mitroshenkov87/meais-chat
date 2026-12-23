@@ -65,7 +65,9 @@ pub fn parse_format_version(value: &Value) -> Result<(u64, u64)> {
             }
         }
     }
-    Err(project_error(format!("format_version {value} must be MAJOR.MINOR")))
+    Err(project_error(format!(
+        "format_version {value} must be MAJOR.MINOR"
+    )))
 }
 
 fn require_supported(value: &Value) -> Result<(u64, u64)> {
@@ -107,14 +109,26 @@ pub fn fingerprint(path: &Path, project: Option<&Path>, full: bool) -> Result<Va
     } else {
         head.clone()
     };
-    let digest = if full { resume::file_sha256(path)? } else { String::new() };
+    let digest = if full {
+        resume::file_sha256(path)?
+    } else {
+        String::new()
+    };
     let absolute = path.canonicalize()?;
     let relative = project
         .and_then(|project| {
             let parent = project.canonicalize().ok()?.parent()?.to_path_buf();
-            absolute.strip_prefix(parent).ok().map(|path| path.to_string_lossy().into_owned())
+            absolute
+                .strip_prefix(parent)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
         })
-        .unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        .unwrap_or_else(|| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
     Ok(serde_json::json!({
         "absolute": absolute.to_string_lossy(),
         "relative": relative,
@@ -140,7 +154,11 @@ fn matches_fingerprint(path: &Path, source: &Value) -> bool {
         return false;
     };
     for key in ["head_sha256", "tail_sha256"] {
-        if let Some(expected) = source.get(key).and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        if let Some(expected) = source
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
             if found.get(key).and_then(Value::as_str) != Some(expected) {
                 return false;
             }
@@ -178,9 +196,12 @@ pub fn video_fingerprint(manifest: &Value) -> Value {
         .filter(|value| value.is_object())
         .cloned()
         .or_else(|| {
-            manifest.get("source").filter(|source| {
-                source.get("head_sha256").is_some() || source.get("absolute").is_some()
-            }).cloned()
+            manifest
+                .get("source")
+                .filter(|source| {
+                    source.get("head_sha256").is_some() || source.get("absolute").is_some()
+                })
+                .cloned()
         })
         .unwrap_or_else(|| Value::Object(Map::new()))
 }
@@ -189,8 +210,8 @@ fn read_json_object(payload: &[u8], name: &str) -> Result<Value> {
     if payload.len() > MAX_JSON {
         return Err(project_error(format!("{name} is larger than 4 MiB")));
     }
-    let text = std::str::from_utf8(payload)
-        .map_err(|_| project_error(format!("{name} is not UTF-8")))?;
+    let text =
+        std::str::from_utf8(payload).map_err(|_| project_error(format!("{name} is not UTF-8")))?;
     if text.starts_with('\u{feff}') {
         return Err(project_error(format!("{name} must not start with a BOM")));
     }
@@ -265,8 +286,13 @@ fn archive_entries<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Vec<En
         if info.encrypted() {
             return Err(project_error(format!("{name} is encrypted")));
         }
-        if !matches!(info.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
-            return Err(project_error(format!("{name} uses an unsupported compression method")));
+        if !matches!(
+            info.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
+            return Err(project_error(format!(
+                "{name} uses an unsupported compression method"
+            )));
         }
         let kind = info.unix_mode().unwrap_or(0) & 0o170000;
         if !matches!(kind, 0 | 0o100000 | 0o040000) {
@@ -274,12 +300,17 @@ fn archive_entries<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Vec<En
         }
         claimed = claimed.saturating_add(info.size());
         if claimed > MAX_TOTAL {
-            return Err(project_error("the project is larger than 512 MiB uncompressed"));
+            return Err(project_error(
+                "the project is larger than 512 MiB uncompressed",
+            ));
         }
         if info.size() > 0
-            && (info.compressed_size() == 0 || info.size() > info.compressed_size().saturating_mul(MAX_RATIO))
+            && (info.compressed_size() == 0
+                || info.size() > info.compressed_size().saturating_mul(MAX_RATIO))
         {
-            return Err(project_error(format!("{name} expands more than {MAX_RATIO}:1")));
+            return Err(project_error(format!(
+                "{name} expands more than {MAX_RATIO}:1"
+            )));
         }
         entries.push(EntryInfo {
             name: name.into_owned(),
@@ -322,10 +353,15 @@ fn read_member<R: Read + Seek>(
         .read_to_end(&mut payload)
         .map_err(|_| project_error(format!("{} could not be read", info.name)))?;
     if read as u64 > room {
-        return Err(project_error("the project is larger than 512 MiB uncompressed"));
+        return Err(project_error(
+            "the project is larger than 512 MiB uncompressed",
+        ));
     }
     if read as u64 > ratio_room && read > 0 {
-        return Err(project_error(format!("{} expands more than {MAX_RATIO}:1", info.name)));
+        return Err(project_error(format!(
+            "{} expands more than {MAX_RATIO}:1",
+            info.name
+        )));
     }
     *budget += read as u64;
     Ok(payload)
@@ -348,16 +384,24 @@ fn verify_files(
         safe_entry_name(name)?;
         let digest = meta.get("sha256").and_then(Value::as_str).unwrap_or("");
         let valid_digest = digest.len() == 64
-            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
         let size = meta.get("size").and_then(Value::as_u64);
         if !valid_digest || size.is_none() {
-            return Err(project_error(format!("files[{name}] must contain sha256 and size")));
+            return Err(project_error(format!(
+                "files[{name}] must contain sha256 and size"
+            )));
         }
-        let payload = payloads
-            .get(name)
-            .ok_or_else(|| project_error(format!("{name} is listed in files but missing from the archive")))?;
+        let payload = payloads.get(name).ok_or_else(|| {
+            project_error(format!(
+                "{name} is listed in files but missing from the archive"
+            ))
+        })?;
         if payload.len() as u64 != size.unwrap_or(0) || sha256(payload) != digest {
-            return Err(project_error(format!("{name} does not match the files checksum")));
+            return Err(project_error(format!(
+                "{name} does not match the files checksum"
+            )));
         }
         checked.insert(name.clone(), payload.clone());
     }
@@ -409,7 +453,9 @@ fn check_source(value: &Value) -> Result<()> {
     if let Some(digest) = source.get("sha256") {
         let valid = digest.as_str().is_some_and(|digest| {
             digest.len() == 64
-                && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         });
         if !valid {
             return Err(project_error("source.sha256 must be 64 lowercase hex"));
@@ -460,7 +506,11 @@ pub fn save_project(
     full_hash: bool,
     previous: Option<&Project>,
 ) -> Result<Project> {
-    let path = if path.extension().and_then(|value| value.to_str()).is_none_or(|suffix| !suffix.eq_ignore_ascii_case("vxclarity")) {
+    let path = if path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_none_or(|suffix| !suffix.eq_ignore_ascii_case("vxclarity"))
+    {
         path.with_extension("vxclarity")
     } else {
         path.to_path_buf()
@@ -472,7 +522,13 @@ pub fn save_project(
         .map(|project| project.manifest.as_object().cloned().unwrap_or_default())
         .unwrap_or_default();
     let mut settings_raw = previous
-        .map(|project| project.settings_raw.as_object().cloned().unwrap_or_default())
+        .map(|project| {
+            project
+                .settings_raw
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     let mut resume_raw = previous
         .map(|project| project.resume.as_object().cloned().unwrap_or_default())
@@ -483,14 +539,28 @@ pub fn save_project(
         .map(str::to_string)
         .unwrap_or_else(stamp);
     let video = fingerprint(source, Some(&path), full_hash)?;
-    let kind = source.extension().and_then(|value| value.to_str()).unwrap_or("video").to_ascii_lowercase();
+    let kind = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("video")
+        .to_ascii_lowercase();
     let mut suite_source = Map::new();
     suite_source.insert("format".into(), Value::String(kind));
     suite_source.insert(
         "filename".into(),
-        Value::String(source.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+        Value::String(
+            source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        ),
     );
-    if let Some(digest) = video.get("sha256").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+    if let Some(digest) = video
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
         suite_source.insert("sha256".into(), Value::String(digest.into()));
     }
     let mut clarity = manifest
@@ -504,7 +574,10 @@ pub fn save_project(
     for key in ["format", "app", "app_version", "modified", "files"] {
         manifest.remove(key);
     }
-    manifest.insert("format_version".into(), Value::String(FORMAT_VERSION.into()));
+    manifest.insert(
+        "format_version".into(),
+        Value::String(FORMAT_VERSION.into()),
+    );
     manifest.insert("created_by".into(), creator(previous));
     manifest.insert("generator".into(), actor());
     manifest.insert("created".into(), Value::String(created));
@@ -514,7 +587,12 @@ pub fn save_project(
     require_actor(manifest.get("created_by"), "created_by")?;
     require_actor(manifest.get("generator"), "generator")?;
     check_source(manifest.get("source").unwrap_or(&Value::Null))?;
-    for (key, value) in settings.digest_payload().as_object().cloned().unwrap_or_default() {
+    for (key, value) in settings
+        .digest_payload()
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    {
         settings_raw.insert(key, value);
     }
     if let Some(destination) = destination {
@@ -533,7 +611,9 @@ pub fn save_project(
     let stored_thumb = thumb
         .map(<[u8]>::to_vec)
         .or_else(|| previous.and_then(|project| project.thumb.clone()));
-    let extras = previous.map(|project| project.extras.clone()).unwrap_or_default();
+    let extras = previous
+        .map(|project| project.extras.clone())
+        .unwrap_or_default();
     let mut files = Map::new();
     files.insert(SETTINGS.into(), file_record(&settings_bytes));
     files.insert(RESUME.into(), file_record(&resume_bytes));
@@ -622,7 +702,8 @@ pub fn load_project(path: &Path) -> Result<Project> {
         return Err(project_error("the project file was not found"));
     }
     let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file).map_err(|_| project_error("the project is not a zip file"))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|_| project_error("the project is not a zip file"))?;
     let entries = archive_entries(&mut archive)?;
     let mut budget = 0;
     let mut payloads = BTreeMap::new();
@@ -634,7 +715,9 @@ pub fn load_project(path: &Path) -> Result<Project> {
         return Err(project_error("mimetype is not a Clarity project"));
     }
     let manifest = read_json_object(
-        payloads.get(MANIFEST).ok_or_else(|| project_error("manifest.json is missing"))?,
+        payloads
+            .get(MANIFEST)
+            .ok_or_else(|| project_error("manifest.json is missing"))?,
         MANIFEST,
     )?;
     require_supported(manifest.get("format_version").unwrap_or(&Value::Null))?;
@@ -666,7 +749,10 @@ pub fn load_project(path: &Path) -> Result<Project> {
         .filter(|(name, _)| !reserved(name))
         .collect();
     let source_record = video_fingerprint(&manifest);
-    let source = if source_record.as_object().is_some_and(|source| !source.is_empty()) {
+    let source = if source_record
+        .as_object()
+        .is_some_and(|source| !source.is_empty())
+    {
         resolve_source(path, &source_record)
     } else {
         None
@@ -692,7 +778,11 @@ pub fn sync_resume(path: &Path, work: &Path) -> Result<Project> {
         .filter(|source| source.is_file())
         .ok_or_else(|| project_error("the source video was not found"))?;
     let mut snapshot = current.resume.as_object().cloned().unwrap_or_default();
-    for (key, value) in resume_from_work(work).as_object().cloned().unwrap_or_default() {
+    for (key, value) in resume_from_work(work)
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    {
         snapshot.insert(key, value);
     }
     save_project(
@@ -708,7 +798,9 @@ pub fn sync_resume(path: &Path, work: &Path) -> Result<Project> {
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Some(override_path) = std::env::var_os("MEAIS_CLARITY_STATE").filter(|value| !value.is_empty()) {
+    if let Some(override_path) =
+        std::env::var_os("MEAIS_CLARITY_STATE").filter(|value| !value.is_empty())
+    {
         return PathBuf::from(override_path);
     }
     if cfg!(windows) {
@@ -720,7 +812,9 @@ pub fn state_dir() -> PathBuf {
     } else {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })
             .unwrap_or_else(|| PathBuf::from("."))
             .join("meais")
             .join("clarity")
@@ -728,7 +822,10 @@ pub fn state_dir() -> PathBuf {
 }
 
 pub fn recent_file(folder: Option<&Path>) -> PathBuf {
-    folder.map(Path::to_path_buf).unwrap_or_else(state_dir).join("recent.json")
+    folder
+        .map(Path::to_path_buf)
+        .unwrap_or_else(state_dir)
+        .join("recent.json")
 }
 
 pub fn load_recent(folder: Option<&Path>) -> Vec<String> {
@@ -748,7 +845,10 @@ pub fn remember_recent(path: &Path, folder: Option<&Path>) -> Result<Vec<String>
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    let mut paths: Vec<String> = load_recent(folder).into_iter().filter(|item| *item != text).collect();
+    let mut paths: Vec<String> = load_recent(folder)
+        .into_iter()
+        .filter(|item| *item != text)
+        .collect();
     paths.insert(0, text);
     paths.truncate(RECENT_LIMIT);
     let target = recent_file(folder);
@@ -847,7 +947,9 @@ impl<'de> Visitor<'de> for StrictVisitor {
         let mut values = Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if values.contains_key(&key) {
-                return Err(serde::de::Error::custom(format!("duplicate JSON key {key}")));
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key {key}"
+                )));
             }
             let value = map.next_value::<StrictValue>()?;
             values.insert(key, value.0);
@@ -877,8 +979,17 @@ mod tests {
             sharpen: 0.1,
             ..Settings::default()
         };
-        let mut first = save_project(&path, &source, &settings, Some(&destination), None, Some(b"\x89PNG\r\n"), false, None)
-            .expect("save");
+        let mut first = save_project(
+            &path,
+            &source,
+            &settings,
+            Some(&destination),
+            None,
+            Some(b"\x89PNG\r\n"),
+            false,
+            None,
+        )
+        .expect("save");
         first.manifest["editor_note"] = json!("keep me");
         first.settings_raw["custom"] = json!({"keep":true});
         first.resume["note"] = json!("journal");
@@ -900,14 +1011,22 @@ mod tests {
         assert_eq!(loaded.resume["note"], "journal");
         assert_eq!(loaded.thumb.as_deref(), Some(&b"\x89PNG\r\n"[..]));
         assert_eq!(loaded.source, source.canonicalize().ok());
-        assert!(loaded.manifest["x_clarity"]["video"]["head_sha256"].as_str().is_some());
+        assert!(loaded.manifest["x_clarity"]["video"]["head_sha256"]
+            .as_str()
+            .is_some());
     }
 
     #[test]
     fn versions_paths_and_recent_list_are_checked() {
         assert_eq!(parse_format_version(&json!(1)).expect("major"), (1, 0));
         assert!(parse_format_version(&json!(true)).is_err());
-        for name in ["../escape", "/absolute", "C:/escape", "a\\..\\escape", "a\x00b"] {
+        for name in [
+            "../escape",
+            "/absolute",
+            "C:/escape",
+            "a\\..\\escape",
+            "a\x00b",
+        ] {
             assert!(safe_entry_name(name).is_err(), "accepted {name}");
         }
         safe_entry_name("notes/valid.txt").expect("safe name");
@@ -919,7 +1038,10 @@ mod tests {
         std::fs::write(&second, b"b").expect("second");
         remember_recent(&first, Some(directory.path())).expect("remember");
         let found = remember_recent(&second, Some(directory.path())).expect("remember");
-        assert_eq!(found[0], second.canonicalize().expect("canonical").to_string_lossy());
+        assert_eq!(
+            found[0],
+            second.canonicalize().expect("canonical").to_string_lossy()
+        );
         assert_eq!(load_recent(Some(directory.path())).len(), 2);
     }
 
@@ -929,7 +1051,17 @@ mod tests {
         let source = directory.path().join("in.mkv");
         std::fs::write(&source, b"video").expect("source");
         let path = directory.path().join("job.vxclarity");
-        save_project(&path, &source, &Settings::default(), None, None, None, false, None).expect("save");
+        save_project(
+            &path,
+            &source,
+            &Settings::default(),
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .expect("save");
         assert!(load_project(&path).is_ok());
         assert!(read_json_object(br#"{"a":1,"a":2}"#, "duplicate.json").is_err());
         assert!(read_json_object(b"{\"a\":1}", "valid.json").is_ok());

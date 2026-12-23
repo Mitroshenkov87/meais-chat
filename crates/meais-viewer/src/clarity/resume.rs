@@ -193,10 +193,21 @@ mod tests {
         let plan = directory.path().join("plan.json");
         write_plan(&plan, &json!({"chunks":2})).expect("plan");
         let journal = directory.path().join("journal.jsonl");
-        append_journal(&journal, &ChunkRecord { index: 0, start: 0, stop: 10, sha256: "abc".into() })
-            .expect("journal");
-        std::fs::write(&journal, format!("{}{{torn", std::fs::read_to_string(&journal).expect("read")))
-            .expect("torn line");
+        append_journal(
+            &journal,
+            &ChunkRecord {
+                index: 0,
+                start: 0,
+                stop: 10,
+                sha256: "abc".into(),
+            },
+        )
+        .expect("journal");
+        std::fs::write(
+            &journal,
+            format!("{}{{torn", std::fs::read_to_string(&journal).expect("read")),
+        )
+        .expect("torn line");
         let done = load_done(&journal);
         assert_eq!(pending(&[(0, 10), (10, 20)], &done), [(1, 10, 20)]);
         let partial = directory.path().join("chunks/00001.mkv.partial");
@@ -211,7 +222,10 @@ mod tests {
     fn settings_digest_is_key_order_independent() {
         let left = json!({"b":2, "a":1});
         let right = json!({"a":1, "b":2});
-        assert_eq!(settings_digest(&left).expect("digest"), settings_digest(&right).expect("digest"));
+        assert_eq!(
+            settings_digest(&left).expect("digest"),
+            settings_digest(&right).expect("digest")
+        );
         let plan = json!({"settings_sha256":"d", "source":"in", "ranges":[[0,10]]});
         assert!(plan_matches(&plan, "d", "in", &[(0, 10)]));
     }
