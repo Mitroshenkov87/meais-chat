@@ -190,6 +190,10 @@ pub struct LoraTrainingConfig {
     pub adult_test_prompts: AdultTestPrompts,
     pub training_seed: u64,
     pub adult_context: AdultContext,
+    #[serde(default)]
+    pub lora_name: String,
+    #[serde(default)]
+    pub lora_description: String,
 }
 
 impl Default for LoraTrainingConfig {
@@ -216,6 +220,8 @@ impl Default for LoraTrainingConfig {
             adult_test_prompts: AdultTestPrompts::default(),
             training_seed: random_seed(),
             adult_context: AdultContext::General,
+            lora_name: String::new(),
+            lora_description: String::new(),
         }
     }
 }
