@@ -49,8 +49,10 @@ jobs:
         shell: bash
         run: |
           if command -v python3 >/dev/null 2>&1; then
+            python3 -m pip install --upgrade pip numpy pillow
             python3 -m unittest discover -s workers/tests
           else
+            python -m pip install --upgrade pip numpy pillow
             python -m unittest discover -s workers/tests
           fi
 
