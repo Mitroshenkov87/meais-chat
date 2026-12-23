@@ -118,10 +118,12 @@ fn dynamic_message(english: &str) -> Option<String> {
         return Some(format!("Сегментов озвучания в очереди: {count}"));
     }
     if let Some(minutes) = english
-        .strip_prefix("Assembly planned: ")
+        .strip_prefix("Assembly plan preview only (no audiobook file written): ")
         .and_then(|rest| rest.strip_suffix(" minutes"))
     {
-        return Some(format!("Сборка запланирована: {minutes} мин."));
+        return Some(format!(
+            "Только предпросмотр плана сборки (файл аудиокниги не создан): {minutes} мин."
+        ));
     }
     if let Some(path) = english.strip_prefix("Project archive exported: ") {
         return Some(format!("Архив проекта экспортирован: {path}"));
@@ -169,11 +171,13 @@ fn dynamic_message(english: &str) -> Option<String> {
     if let Some(path) = english.strip_prefix("Exported ") {
         return Some(format!("Экспортировано: {path}"));
     }
-    if let Some(rest) = english
-        .strip_prefix("Canvas job ")
-        .and_then(|rest| rest.strip_suffix(" is valid"))
+    if let Some(job_id) = english
+        .strip_prefix("Canvas plan preview only (job ")
+        .and_then(|rest| rest.strip_suffix(" valid, no image generated)"))
     {
-        return Some(format!("Задание Canvas {rest} корректно"));
+        return Some(format!(
+            "Только предпросмотр плана Canvas (задание {job_id} корректно, изображение не создано)"
+        ));
     }
     if let Some(path) = english.strip_prefix("Canvas source set to ") {
         return Some(format!("Источник Canvas: {path}"));
@@ -217,13 +221,13 @@ fn dynamic_message(english: &str) -> Option<String> {
     {
         return Some(format!("Файлов проиндексировано: {count}"));
     }
-    if let Some(rest) = english.strip_prefix("Batch plan: ") {
+    if let Some(rest) = english.strip_prefix("Batch plan preview only (no output files written): ") {
         if let Some((planned, skipped)) = rest
             .split_once(" planned, ")
             .and_then(|(left, right)| right.strip_suffix(" skipped").map(|right| (left, right)))
         {
             return Some(format!(
-                "План пакетной обработки: запланировано {planned}, пропущено {skipped}"
+                "Только предпросмотр плана пакетной конвертации (выходные файлы не созданы): запланировано {planned}, пропущено {skipped}"
             ));
         }
     }
@@ -297,11 +301,23 @@ fn dynamic_message(english: &str) -> Option<String> {
     if let Some(count) = english.strip_suffix(" checkpoint(s)") {
         return Some(format!("контрольных точек: {count}"));
     }
-    if let Some(rest) = english.strip_prefix("Enlarge plan ready: ") {
-        return Some(format!("План увеличения готов: {rest}"));
+    if let Some(rest) = english.strip_prefix("Enlarge plan preview only (no output file written): ") {
+        return Some(format!(
+            "Только предпросмотр плана увеличения (файл результата не записан): {rest}"
+        ));
     }
-    if let Some(rest) = english.strip_prefix("Clarity plan ready: ") {
-        return Some(format!("План восстановления готов: {rest}"));
+    if let Some(rest) = english.strip_prefix("Clarity plan preview only (no output file written): ") {
+        return Some(format!(
+            "Только предпросмотр плана восстановления (файл результата не записан): {rest}"
+        ));
+    }
+    if let Some(count) = english
+        .strip_prefix("Narration plan preview only (no audio generated): ")
+        .and_then(|rest| rest.strip_suffix(" segments"))
+    {
+        return Some(format!(
+            "Только предпросмотр плана озвучания (аудио не создано): сегментов {count}"
+        ));
     }
     if let Some(rest) = english.strip_prefix("Resume plan starts at ") {
         if let Some((stage, _)) = rest.split_once("; completed artifacts are retained") {
@@ -946,6 +962,23 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Preserve provenance", "Сохранять происхождение"),
     ("Dry run", "Пробный запуск"),
     ("Build batch plan", "Подготовить пакетный план"),
+    (
+        "Plan preview — live worker execution is not wired yet",
+        "Только предпросмотр плана — выполнение задачи воркером ещё не подключено",
+    ),
+    ("Preview plan: Enlarge", "Предпросмотр плана: Увеличение"),
+    ("Preview plan: Clarity", "Предпросмотр плана: Чёткость"),
+    (
+        "Preview plan: batch convert",
+        "Предпросмотр плана: пакетная конвертация",
+    ),
+    (
+        "Preview plan: narration queue",
+        "Предпросмотр плана: очередь озвучания",
+    ),
+    ("Preview plan: assembly", "Предпросмотр плана: сборка"),
+    ("Preview plan: image", "Предпросмотр плана: изображение"),
+    ("Preview playback", "Предпросмотр воспроизведения"),
     ("Planned", "Запланировано"),
     ("Skipped", "Пропущено"),
     ("Prepare an audiobook voice adapter and inspect its training plan", "Подготовка голосового адаптера и плана обучения"),
@@ -1231,6 +1264,35 @@ mod tests {
                     rest = &rest[end + 1..];
                 }
             }
+        }
+    }
+
+    #[test]
+    fn plan_preview_banner_labels_and_notices_have_russian_translations() {
+        let banner = crate::views::PLAN_PREVIEW_BANNER_TEXT;
+        assert_ne!(t(Language::Russian, banner), banner);
+        for label in [
+            "Preview plan: Enlarge",
+            "Preview plan: Clarity",
+            "Preview plan: batch convert",
+            "Preview plan: narration queue",
+            "Preview plan: assembly",
+            "Preview plan: image",
+            "Preview playback",
+        ] {
+            assert_ne!(t(Language::Russian, label), label, "untranslated label: {label}");
+        }
+        for notice in [
+            "Enlarge plan preview only (no output file written): 4× · /tmp/a.png",
+            "Clarity plan preview only (no output file written): /tmp/a.png",
+            "Batch plan preview only (no output files written): 3 planned, 1 skipped",
+            "Assembly plan preview only (no audiobook file written): 12.5 minutes",
+            "Narration plan preview only (no audio generated): 7 segments",
+            "Canvas plan preview only (job abc valid, no image generated)",
+        ] {
+            let russian = message(Language::Russian, notice);
+            assert_ne!(russian, notice, "untranslated notice: {notice}");
+            assert!(russian.contains("предпросмотр"), "unexpected Russian text: {russian}");
         }
     }
 

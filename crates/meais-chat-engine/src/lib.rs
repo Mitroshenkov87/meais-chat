@@ -16,5 +16,6 @@ pub use client::{
 pub use config::{SamplingParams, SamplingPreset, SidecarConfig, DEFAULT_MODEL_ID};
 pub use dispatch::{CrossTabCommand, CrossTabDispatch, CrossTabDispatcher, CrossTabTarget};
 pub use error::{ChatEngineError, Result};
-pub use sidecar::{LlamaSidecar, SidecarStatus};
+pub use sidecar::{LlamaSidecar, SidecarStatus, VramCapacity};
 pub use store::{ChatStore, SessionMetadata, StoredMessage, StoredSession};
+pub use vram_plan::{plan_server, vram_budget_gb, ServerPlan};

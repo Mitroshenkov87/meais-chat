@@ -325,8 +325,7 @@ fn canvas(
                     });
             });
             ui.horizontal_wrapped(|ui| {
-                if primary_icon_text_button(ui, OrbIcon::Play, tr("Generate image plan")).clicked()
-                {
+                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: image")).clicked() {
                     *action = Some(CanvasAction::Plan);
                 }
                 let running = jobs

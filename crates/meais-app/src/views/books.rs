@@ -10,7 +10,7 @@ use crate::theme::{
     page_header, pill, section_header, show_card, ERROR, HONEY, SPACE_2, SPACE_3, SUCCESS,
     TEXT_SECONDARY, WARNING,
 };
-use crate::views::{format_duration, notice};
+use crate::views::{format_duration, notice, plan_preview_banner};
 
 pub fn show(ui: &mut egui::Ui, language: Language, state: &mut BooksViewState) {
     let tr = |text| t(language, text);
@@ -143,6 +143,7 @@ fn audiobook(
                     tr("Segment preview"),
                     Some(tr("Normalization and stress are applied before synthesis")),
                 );
+                plan_preview_banner(ui, language);
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .max_height((ui.available_height() - 64.0).max(160.0))
@@ -150,7 +151,7 @@ fn audiobook(
                         ui.label(normalized_preview);
                     });
                 ui.horizontal(|ui| {
-                    if primary_icon_text_button(ui, OrbIcon::Play, tr("Queue chapter narration"))
+                    if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: narration queue"))
                         .clicked()
                     {
                         *action = Some(Action::Queue);
@@ -160,15 +161,16 @@ fn audiobook(
             });
         });
 
+        plan_preview_banner(ui, language);
         crate::views::text_edit_row(
             ui,
             &mut state.audiobook_output,
             tr("Audiobook output path"),
             |ui| {
-                if icon_text_button(ui, OrbIcon::Play, tr("Play / pause")).clicked() {
+                if icon_text_button(ui, OrbIcon::Play, tr("Preview playback")).clicked() {
                     *action = Some(Action::Playback);
                 }
-                if icon_text_button(ui, OrbIcon::Check, tr("Plan assembly")).clicked() {
+                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: assembly")).clicked() {
                     *action = Some(Action::Assemble);
                 }
                 ComboBox::from_id_salt("audiobook-format")

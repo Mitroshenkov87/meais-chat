@@ -15,7 +15,7 @@ use crate::ui::{
     drop_notice, drop_zone, empty_state, thumbnail_tile, DropSelection, DropTarget, EmptyState,
     ThumbnailCache,
 };
-use crate::views::{format_bytes, notice};
+use crate::views::{format_bytes, notice, plan_preview_banner};
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -253,25 +253,8 @@ pub fn show(
                     state.viewport.slideshow.pause();
                 }
             }
-            Action::Enlarge => match state.enlarge_request() {
-                Ok(request) => {
-                    state.notice = Some(format!(
-                        "Enlarge plan ready: {}× · {}",
-                        request.scale.factor(),
-                        request.output_path.display()
-                    ))
-                }
-                Err(error) => state.notice = Some(error),
-            },
-            Action::Clarity => match state.clarity_request() {
-                Ok(request) => {
-                    state.notice = Some(format!(
-                        "Clarity plan ready: {}",
-                        request.output_path.display()
-                    ))
-                }
-                Err(error) => state.notice = Some(error),
-            },
+            Action::Enlarge => state.preview_enlarge_plan(),
+            Action::Clarity => state.preview_clarity_plan(),
             Action::Batch => state.plan_batch(),
             Action::Handoff(target) => {
                 if let Some(path) = state.selected_path() {
@@ -561,6 +544,7 @@ fn inspector(
                 }
                 ui.separator();
                 section_header(ui, tr("Enlarge"), None);
+                plan_preview_banner(ui, language);
                 crate::views::text_edit_row(
                     ui,
                     &mut state.worker_model_id,
@@ -609,9 +593,7 @@ fn inspector(
                             );
                         });
                 });
-                if primary_icon_text_button(ui, OrbIcon::Play, tr("Build Enlarge worker plan"))
-                    .clicked()
-                {
+                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: Enlarge")).clicked() {
                     *action = Some(Action::Enlarge);
                 }
                 ui.separator();
@@ -620,6 +602,7 @@ fn inspector(
                     tr("Clarity"),
                     Some(tr("SDR, non-generative restoration")),
                 );
+                plan_preview_banner(ui, language);
                 ui.add(
                     TextEdit::singleline(&mut state.clarity_output)
                         .hint_text(tr("Clarity output"))
@@ -652,9 +635,7 @@ fn inspector(
                     .small()
                     .color(TEXT_SECONDARY),
                 );
-                if primary_icon_text_button(ui, OrbIcon::Play, tr("Build Clarity worker plan"))
-                    .clicked()
-                {
+                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: Clarity")).clicked() {
                     *action = Some(Action::Clarity);
                 }
             });
@@ -674,6 +655,7 @@ fn batch_panel(
             tr("Batch convert"),
             Some(tr("Plan all indexed inputs without executing writes")),
         );
+        plan_preview_banner(ui, language);
         ui.label(tr("Output"));
         crate::views::path_edit_row(
             ui,
@@ -710,7 +692,7 @@ fn batch_panel(
                 tr("Preserve provenance"),
             );
             ui.checkbox(&mut state.batch.dry_run, tr("Dry run"));
-            if primary_icon_text_button(ui, OrbIcon::Play, tr("Build batch plan")).clicked() {
+            if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: batch convert")).clicked() {
                 *action = Some(Action::Batch);
             }
         });

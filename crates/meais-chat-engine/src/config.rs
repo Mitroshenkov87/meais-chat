@@ -17,6 +17,16 @@ pub struct SidecarConfig {
     pub flash_attn: bool,
     pub vram_estimate_mb: u64,
     pub startup_timeout: Duration,
+    pub auto_vram_plan: bool,
+    pub vram_budget_percent: Option<u32>,
+    pub vram_total_mb: Option<u64>,
+    pub vram_free_mb: Option<u64>,
+    pub ctx_size_override: Option<u32>,
+    pub gpu_layers_override: Option<i32>,
+    pub batch_size_override: Option<u32>,
+    pub ubatch_size_override: Option<u32>,
+    pub cache_type_override: Option<String>,
+    pub cpu_moe_override: Option<u32>,
 }
 
 impl Default for SidecarConfig {
@@ -32,6 +42,16 @@ impl Default for SidecarConfig {
             flash_attn: true,
             vram_estimate_mb: 9_216,
             startup_timeout: Duration::from_secs(60),
+            auto_vram_plan: true,
+            vram_budget_percent: None,
+            vram_total_mb: None,
+            vram_free_mb: None,
+            ctx_size_override: None,
+            gpu_layers_override: None,
+            batch_size_override: None,
+            ubatch_size_override: None,
+            cache_type_override: None,
+            cpu_moe_override: None,
         }
     }
 }

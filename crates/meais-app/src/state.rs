@@ -1223,7 +1223,11 @@ impl BooksViewState {
             &book.metadata.language,
             output,
         ) {
-            Ok(count) => self.notice = Some(format!("Queued {count} narration segments")),
+            Ok(count) => {
+                self.notice = Some(format!(
+                    "Narration plan preview only (no audio generated): {count} segments"
+                ))
+            }
             Err(error) => self.notice = Some(error.to_string()),
         }
     }
@@ -1237,7 +1241,7 @@ impl BooksViewState {
         match AssemblyPlanner::plan(spec) {
             Ok(plan) => {
                 self.notice = Some(format!(
-                    "Assembly planned: {:.1} minutes",
+                    "Assembly plan preview only (no audiobook file written): {:.1} minutes",
                     plan.total_duration_ms as f64 / 60_000.0
                 ));
                 self.assembly = Some(plan);
@@ -1501,7 +1505,10 @@ impl ImagesViewState {
 
     pub fn plan_canvas(&mut self) {
         if let Some(job) = self.prepare_canvas_job() {
-            self.notice = Some(format!("Canvas job {} is valid", job.id));
+            self.notice = Some(format!(
+                "Canvas plan preview only (job {} valid, no image generated)",
+                job.id
+            ));
             self.last_canvas_plan = Some(job);
         }
     }
@@ -2307,6 +2314,27 @@ impl ViewerViewState {
         Ok(request)
     }
 
+    pub fn preview_enlarge_plan(&mut self) {
+        self.notice = Some(match self.enlarge_request() {
+            Ok(request) => format!(
+                "Enlarge plan preview only (no output file written): {}× · {}",
+                request.scale.factor(),
+                request.output_path.display()
+            ),
+            Err(error) => error,
+        });
+    }
+
+    pub fn preview_clarity_plan(&mut self) {
+        self.notice = Some(match self.clarity_request() {
+            Ok(request) => format!(
+                "Clarity plan preview only (no output file written): {}",
+                request.output_path.display()
+            ),
+            Err(error) => error,
+        });
+    }
+
     pub fn plan_batch(&mut self) {
         let inputs = self
             .index
@@ -2323,7 +2351,7 @@ impl ViewerViewState {
         {
             Ok(plan) => {
                 self.notice = Some(format!(
-                    "Batch plan: {} planned, {} skipped",
+                    "Batch plan preview only (no output files written): {} planned, {} skipped",
                     plan.planned_count(),
                     plan.skipped_count()
                 ));
@@ -2834,5 +2862,106 @@ mod tests {
                 .is_some_and(|message| message.starts_with("Verification failed: Checksum mismatch")),
             "unexpected verification result: {result:?}"
         );
+    }
+
+    #[test]
+    fn viewer_plan_previews_never_write_output_files() {
+        use super::{FolderEntry, FolderIndex, ViewerViewState};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let input = directory.path().join("source.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([12, 24, 48, 255]))
+            .save(&input)
+            .expect("save png");
+
+        let mut state = ViewerViewState::default();
+        state.preview_enlarge_plan();
+        assert_eq!(state.notice.as_deref(), Some("Select an image first"));
+        state.preview_clarity_plan();
+        assert_eq!(state.notice.as_deref(), Some("Select an image first"));
+
+        let entry = FolderEntry::from_path(input, false).expect("folder entry");
+        let mut index = FolderIndex::from_entries(directory.path().to_path_buf(), vec![entry]);
+        index.select(0);
+        state.index = Some(index);
+        let enlarge_out = directory.path().join("enlarged-out.png");
+        let clarity_out = directory.path().join("clarity-out.png");
+        state.enlarge_output = enlarge_out.to_string_lossy().into_owned();
+        state.clarity_output = clarity_out.to_string_lossy().into_owned();
+
+        state.preview_enlarge_plan();
+        assert!(state.notice.as_deref().is_some_and(|notice| {
+            notice.starts_with("Enlarge plan preview only (no output file written):")
+        }));
+        assert!(!enlarge_out.exists());
+
+        state.preview_clarity_plan();
+        assert!(state.notice.as_deref().is_some_and(|notice| {
+            notice.starts_with("Clarity plan preview only (no output file written):")
+        }));
+        assert!(!clarity_out.exists());
+
+        state.batch.output_directory = directory.path().join("batch-out");
+        state.batch.dry_run = false;
+        state.plan_batch();
+        assert!(state.batch_plan.is_some());
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Batch plan preview only (no output files written): 1 planned, 0 skipped")
+        );
+        assert!(!state.batch.output_directory.exists());
+    }
+
+    #[test]
+    fn books_narration_and_assembly_previews_only_report_plans() {
+        use meais_books::audiobook::model::AudioSegmentRef;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("book.txt");
+        std::fs::write(&source, "Chapter One\n\nA paragraph for narration preview.\n")
+            .expect("write txt");
+        let output = directory.path().join("audiobook.m4b");
+
+        let paths = meais_core::MeaisPaths::from_home(directory.path().join("home"));
+        let mut state = super::BooksViewState {
+            source_path: source.to_string_lossy().into_owned(),
+            audiobook_output: output.to_string_lossy().into_owned(),
+            ..super::BooksViewState::new(&paths)
+        };
+        state.load_book();
+        let book = state.book.as_mut().expect("book ingested");
+        book.chapters[0].audio = Some(AudioSegmentRef::new("chapter.wav", 2000, 24_000, 1));
+        state.selected_voice = Some(uuid::Uuid::new_v4());
+        state.selected_chapter = 0;
+
+        state.queue_chapter();
+        let queued = state.narration_queue.len();
+        assert!(queued > 0);
+        assert_eq!(
+            state.notice,
+            Some(format!(
+                "Narration plan preview only (no audio generated): {queued} segments"
+            ))
+        );
+
+        state.plan_assembly();
+        assert!(state.assembly.is_some());
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Assembly plan preview only (no audiobook file written): 0.0 minutes")
+        );
+        assert!(!output.exists());
+        assert!(!directory.path().join("segments").exists());
+    }
+
+    #[test]
+    fn canvas_plan_preview_states_no_image_was_generated() {
+        let mut state = super::ImagesViewState::default();
+        state.job.prompt = "A lighthouse at dusk".into();
+        state.plan_canvas();
+        assert!(state.last_canvas_plan.is_some());
+        assert!(state.notice.as_deref().is_some_and(|notice| {
+            notice.contains("plan preview only") && notice.contains("no image generated")
+        }));
     }
 }
