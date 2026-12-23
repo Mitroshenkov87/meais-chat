@@ -17,7 +17,7 @@ use meais_dubbing::{
 };
 use meais_images::canvas::{CanvasJobResult, CanvasProgressEvent, CanvasWorkerBridge};
 use meais_images::forge::{ForgeTrainingBridge, TrainingProgress, TrainingResult};
-use meais_images::policy::FailClosedAgeEstimator;
+use meais_images::policy::WorkerAgeEstimator;
 use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -136,7 +136,10 @@ impl JobRuntime {
             python_worker_spec("images_worker.py"),
             job.base_model_id.clone(),
             GpuLock::from_paths(&state.paths),
-            Arc::new(FailClosedAgeEstimator),
+            Arc::new(
+                WorkerAgeEstimator::new(python_worker_spec("images_worker.py"))
+                    .with_models_dir(state.paths.models().to_path_buf()),
+            ),
         );
         let parameters = serde_json::to_value(&job).unwrap_or(Value::Null);
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -252,7 +255,10 @@ impl JobRuntime {
             python_worker_spec("images_worker.py"),
             job.config.base_model.model_id(),
             GpuLock::from_paths(&state.paths),
-            Arc::new(FailClosedAgeEstimator),
+            Arc::new(
+                WorkerAgeEstimator::new(python_worker_spec("images_worker.py"))
+                    .with_models_dir(state.paths.models().to_path_buf()),
+            ),
         );
         let parameters = serde_json::to_value(&job.config).unwrap_or(Value::Null);
         let (sender, receiver) = mpsc::unbounded_channel();
