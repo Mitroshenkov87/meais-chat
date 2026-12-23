@@ -325,28 +325,36 @@ impl ViewerViewState {
         Ok(request)
     }
 
-    pub fn preview_enlarge_plan(&mut self) {
-        self.notice = Some(match self.enlarge_request() {
-            Ok(request) => format!(
-                "Enlarge plan preview only (no output file written): {}× · {}",
-                request.scale.factor(),
-                request.output_path.display()
-            ),
-            Err(error) => error,
-        });
+    pub fn start_enlarge(&mut self, jobs: &mut crate::jobs::JobsState) {
+        match self
+            .enlarge_request()
+            .map(crate::jobs::ViewerJobRequest::Enlarge)
+            .and_then(|request| jobs.start_viewer(request))
+        {
+            Ok(_) => {
+                self.notice = Some(format!("Enlarge queued · {}", self.enlarge_output));
+            }
+            Err(error) => self.notice = Some(error),
+        }
     }
 
-    pub fn preview_clarity_plan(&mut self) {
-        self.notice = Some(match self.clarity_request() {
-            Ok(request) => format!(
-                "Clarity plan preview only (no output file written): {}",
-                request.output_path.display()
-            ),
-            Err(error) => error,
-        });
+    pub fn start_clarity(&mut self, jobs: &mut crate::jobs::JobsState) {
+        match self
+            .clarity_request()
+            .map(crate::jobs::ViewerJobRequest::Clarity)
+            .and_then(|request| jobs.start_viewer(request))
+        {
+            Ok(_) => {
+                self.notice = Some(format!("Clarity queued · {}", self.clarity_output));
+            }
+            Err(error) => self.notice = Some(error),
+        }
     }
 
-    pub fn plan_batch(&mut self) {
+    pub fn batch_plan(&self) -> Result<BatchConvertPlan, String> {
+        if self.batch.dry_run {
+            return Err("Disable dry run to write converted output files".into());
+        }
         let inputs = self
             .index
             .as_ref()
@@ -358,17 +366,27 @@ impl ViewerViewState {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        match BatchConverter::new(self.batch.clone()).and_then(|converter| converter.plan(&inputs))
+        if inputs.is_empty() {
+            return Err("Open a folder with convertible images first".into());
+        }
+        let converter =
+            BatchConverter::new(self.batch.clone()).map_err(|error| error.to_string())?;
+        converter.plan(&inputs).map_err(|error| error.to_string())
+    }
+
+    pub fn start_batch(&mut self, jobs: &mut crate::jobs::JobsState) {
+        match self
+            .batch_plan()
+            .and_then(|plan| jobs.start_viewer(crate::jobs::ViewerJobRequest::Batch(plan)))
         {
-            Ok(plan) => {
+            Ok(_) => {
+                self.batch_plan = None;
                 self.notice = Some(format!(
-                    "Batch plan preview only (no output files written): {} planned, {} skipped",
-                    plan.planned_count(),
-                    plan.skipped_count()
+                    "Batch conversion queued · {}",
+                    self.batch.output_directory.display()
                 ));
-                self.batch_plan = Some(plan);
             }
-            Err(error) => self.notice = Some(error.to_string()),
+            Err(error) => self.notice = Some(error),
         }
     }
 }

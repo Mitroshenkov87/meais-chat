@@ -169,7 +169,7 @@ fn model_checksum_verification_runs_via_background_polling() {
 }
 
 #[test]
-fn viewer_plan_previews_never_write_output_files() {
+fn viewer_actions_queue_live_jobs() {
     use super::ViewerViewState;
     use meais_viewer::browser::{FolderEntry, FolderIndex};
 
@@ -180,9 +180,10 @@ fn viewer_plan_previews_never_write_output_files() {
         .expect("save png");
 
     let mut state = ViewerViewState::default();
-    state.preview_enlarge_plan();
+    let mut jobs = crate::jobs::JobsState::default();
+    state.start_enlarge(&mut jobs);
     assert_eq!(state.notice.as_deref(), Some("Select an image first"));
-    state.preview_clarity_plan();
+    state.start_clarity(&mut jobs);
     assert_eq!(state.notice.as_deref(), Some("Select an image first"));
 
     let entry = FolderEntry::from_path(input, false).expect("folder entry");
@@ -194,26 +195,51 @@ fn viewer_plan_previews_never_write_output_files() {
     state.enlarge_output = enlarge_out.to_string_lossy().into_owned();
     state.clarity_output = clarity_out.to_string_lossy().into_owned();
 
-    state.preview_enlarge_plan();
-    assert!(state.notice.as_deref().is_some_and(|notice| {
-        notice.starts_with("Enlarge plan preview only (no output file written):")
-    }));
-    assert!(!enlarge_out.exists());
-
-    state.preview_clarity_plan();
-    assert!(state.notice.as_deref().is_some_and(|notice| {
-        notice.starts_with("Clarity plan preview only (no output file written):")
-    }));
-    assert!(!clarity_out.exists());
-
-    state.batch.output_directory = directory.path().join("batch-out");
-    state.batch.dry_run = false;
-    state.plan_batch();
-    assert!(state.batch_plan.is_some());
+    assert!(state.enlarge_request().is_ok());
+    assert!(state.clarity_request().is_ok());
+    state.start_enlarge(&mut jobs);
+    assert!(jobs.viewer.pending.is_some());
+    assert!(state
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.starts_with("Enlarge queued")));
+    state.start_enlarge(&mut jobs);
     assert_eq!(
         state.notice.as_deref(),
-        Some("Batch plan preview only (no output files written): 1 planned, 0 skipped")
+        Some("A ViewCraft job is already running")
     );
+    if let Some(crate::jobs::ViewerJobRequest::Enlarge(request)) = jobs.viewer.pending.take() {
+        assert_eq!(request.output_path, enlarge_out);
+    } else {
+        panic!("expected enlarge job");
+    }
+
+    jobs.viewer.progress = None;
+    jobs = crate::jobs::JobsState::default();
+    state.start_clarity(&mut jobs);
+    if let Some(crate::jobs::ViewerJobRequest::Clarity(request)) = jobs.viewer.pending.take() {
+        assert_eq!(request.output_path, clarity_out);
+    } else {
+        panic!("expected clarity job");
+    }
+    assert!(state
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.starts_with("Clarity queued")));
+
+    jobs.viewer.progress = None;
+    jobs = crate::jobs::JobsState::default();
+    state.batch.output_directory = directory.path().join("batch-out");
+    state.batch.dry_run = false;
+    state.start_batch(&mut jobs);
+    assert!(matches!(
+        jobs.viewer.pending,
+        Some(crate::jobs::ViewerJobRequest::Batch(_))
+    ));
+    assert!(state
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.starts_with("Batch conversion queued")));
     assert!(!state.batch.output_directory.exists());
 }
 

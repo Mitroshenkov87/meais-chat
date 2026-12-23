@@ -15,6 +15,7 @@ use meais_core::mdl::{DownloadJob, DownloadQueue};
 use meais_images::canvas::CanvasJobSpec;
 use meais_images::forge::TrainingJob;
 use meais_images::CancellationToken as ImagesCancellationToken;
+use meais_viewer::{BatchConvertPlan, ClarityRequest, EnlargeRequest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -47,6 +48,21 @@ pub struct VoiceJobState {
     pub telemetry: TrainingTelemetry,
     pub cancellation: Option<DubbingCancellationToken>,
     pub(crate) pending: Option<VoiceJobRequest>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "operation", content = "request", rename_all = "snake_case")]
+pub enum ViewerJobRequest {
+    Enlarge(EnlargeRequest),
+    Clarity(ClarityRequest),
+    Batch(BatchConvertPlan),
+}
+
+#[derive(Default)]
+pub struct ViewerJobState {
+    pub progress: Option<JobProgress>,
+    pub cancellation: Option<DubbingCancellationToken>,
+    pub(crate) pending: Option<ViewerJobRequest>,
 }
 
 #[derive(Default)]
@@ -163,6 +179,7 @@ pub struct JobsState {
     pub lora: LoraJobState,
     pub voice: VoiceJobState,
     pub dubbing: DubbingRuntimeState,
+    pub viewer: ViewerJobState,
     pub export: ExportJobState,
     pub ffmpeg: FfmpegJobState,
     pub downloads: BTreeMap<Uuid, DownloadViewState>,
@@ -181,6 +198,7 @@ impl Default for JobsState {
             lora: LoraJobState::default(),
             voice: VoiceJobState::default(),
             dubbing: DubbingRuntimeState::default(),
+            viewer: ViewerJobState::default(),
             export: ExportJobState::default(),
             ffmpeg: FfmpegJobState::default(),
             downloads: BTreeMap::new(),
@@ -367,6 +385,49 @@ impl JobsState {
         }
     }
 
+    pub fn start_viewer(&mut self, request: ViewerJobRequest) -> Result<String, String> {
+        if self
+            .viewer
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return Err("A ViewCraft job is already running".into());
+        }
+        if let ViewerJobRequest::Batch(plan) = &request {
+            if plan.config.dry_run {
+                return Err("Disable dry run to write converted output files".into());
+            }
+            if plan.items.is_empty() {
+                return Err("Open a folder with convertible images first".into());
+            }
+        }
+        let title = match &request {
+            ViewerJobRequest::Enlarge(_) => "ViewCraft enlarge",
+            ViewerJobRequest::Clarity(_) => "ViewCraft Clarity",
+            ViewerJobRequest::Batch(_) => "ViewCraft batch convert",
+        };
+        let id = Uuid::new_v4().to_string();
+        self.viewer.cancellation = Some(DubbingCancellationToken::new());
+        self.viewer.progress = Some(JobProgress::start_with_id(
+            &id,
+            title,
+            "Waiting for the ViewCraft runtime",
+            Instant::now(),
+        ));
+        self.viewer.pending = Some(request);
+        Ok(id)
+    }
+
+    pub fn cancel_viewer(&mut self) {
+        if let Some(cancellation) = &self.viewer.cancellation {
+            cancellation.cancel();
+        }
+        if let Some(progress) = &mut self.viewer.progress {
+            progress.set_step("Cancellation requested");
+        }
+    }
+
     pub fn start_dubbing(&mut self, checkpoint: PathBuf, job_id: Uuid) {
         if self
             .dubbing
@@ -527,6 +588,7 @@ impl JobsState {
             ("lora", self.lora.progress.as_ref()),
             ("voice", self.voice.progress.as_ref()),
             ("dubbing", self.dubbing.progress.as_ref()),
+            ("viewer", self.viewer.progress.as_ref()),
             ("export", self.export.progress.as_ref()),
             ("ffmpeg", self.ffmpeg.progress.as_ref()),
         ] {
@@ -558,6 +620,7 @@ impl JobsState {
             "lora" => self.cancel_lora(),
             "voice" => self.cancel_voice(),
             "dubbing" => self.cancel_dubbing(),
+            "viewer" => self.cancel_viewer(),
             "export" => self.cancel_export(),
             "ffmpeg" => self.cancel_ffmpeg(),
             "download" => {
@@ -587,6 +650,11 @@ impl JobsState {
                 .is_some_and(JobProgress::is_running)
             || self
                 .dubbing
+                .progress
+                .as_ref()
+                .is_some_and(JobProgress::is_running)
+            || self
+                .viewer
                 .progress
                 .as_ref()
                 .is_some_and(JobProgress::is_running)

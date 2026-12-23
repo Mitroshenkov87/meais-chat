@@ -7,15 +7,16 @@ use meais_viewer::{ClarityLimits, EnlargeOutputFormat, EnlargeScale, ProvenanceS
 
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
+use crate::jobs::JobsState;
 use crate::state::{CrossTabQueue, ViewerViewState};
 use crate::theme::{
     page_header, pill, section_header, show_card, ERROR, SPACE_3, SUCCESS, TEXT_SECONDARY,
 };
 use crate::ui::{
-    drop_notice, drop_zone, empty_state, thumbnail_tile, DropSelection, DropTarget, EmptyState,
-    ThumbnailCache,
+    drop_notice, drop_zone, empty_state, job_progress_card, thumbnail_tile, DropSelection,
+    DropTarget, EmptyState, ThumbnailCache,
 };
-use crate::views::{format_bytes, notice, plan_preview_banner};
+use crate::views::{format_bytes, notice};
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -23,6 +24,8 @@ pub fn show(
     state: &mut ViewerViewState,
     queue: &mut CrossTabQueue,
     thumbnails: &mut ThumbnailCache,
+    jobs: &mut JobsState,
+    reduced_motion: bool,
 ) {
     let tr = |text| t(language, text);
     let mut action = None;
@@ -189,6 +192,12 @@ pub fn show(
     }
     ui.add_space(SPACE_3);
     batch_panel(ui, language, state, &mut action);
+    if let Some(progress) = &jobs.viewer.progress {
+        ui.add_space(SPACE_3);
+        if job_progress_card(ui, language, progress, reduced_motion) {
+            jobs.cancel_viewer();
+        }
+    }
     notice(ui, language, &state.notice);
 
     if let Some(action) = action {
@@ -253,9 +262,9 @@ pub fn show(
                     state.viewport.slideshow.pause();
                 }
             }
-            Action::Enlarge => state.preview_enlarge_plan(),
-            Action::Clarity => state.preview_clarity_plan(),
-            Action::Batch => state.plan_batch(),
+            Action::Enlarge => state.start_enlarge(jobs),
+            Action::Clarity => state.start_clarity(jobs),
+            Action::Batch => state.start_batch(jobs),
             Action::Handoff(target) => {
                 if let Some(path) = state.selected_path() {
                     let mut handoff = ViewerHandoff::new(path);
@@ -544,7 +553,6 @@ fn inspector(
                 }
                 ui.separator();
                 section_header(ui, tr("Enlarge"), None);
-                plan_preview_banner(ui, language);
                 crate::views::text_edit_row(
                     ui,
                     &mut state.worker_model_id,
@@ -593,7 +601,7 @@ fn inspector(
                             );
                         });
                 });
-                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: Enlarge")).clicked() {
+                if icon_text_button(ui, OrbIcon::Play, tr("Enlarge")).clicked() {
                     *action = Some(Action::Enlarge);
                 }
                 ui.separator();
@@ -602,7 +610,6 @@ fn inspector(
                     tr("Clarity"),
                     Some(tr("SDR, non-generative restoration")),
                 );
-                plan_preview_banner(ui, language);
                 ui.add(
                     TextEdit::singleline(&mut state.clarity_output)
                         .hint_text(tr("Clarity output"))
@@ -635,7 +642,7 @@ fn inspector(
                     .small()
                     .color(TEXT_SECONDARY),
                 );
-                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: Clarity")).clicked() {
+                if icon_text_button(ui, OrbIcon::Play, tr("Run Clarity")).clicked() {
                     *action = Some(Action::Clarity);
                 }
             });
@@ -653,9 +660,10 @@ fn batch_panel(
         section_header(
             ui,
             tr("Batch convert"),
-            Some(tr("Plan all indexed inputs without executing writes")),
+            Some(tr(
+                "Convert indexed images and write them to the output directory",
+            )),
         );
-        plan_preview_banner(ui, language);
         ui.label(tr("Output"));
         crate::views::path_edit_row(
             ui,
@@ -691,8 +699,7 @@ fn batch_panel(
                 &mut state.batch.preserve_provenance,
                 tr("Preserve provenance"),
             );
-            ui.checkbox(&mut state.batch.dry_run, tr("Dry run"));
-            if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: batch convert")).clicked() {
+            if icon_text_button(ui, OrbIcon::Play, tr("Convert images")).clicked() {
                 *action = Some(Action::Batch);
             }
         });

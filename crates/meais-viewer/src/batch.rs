@@ -296,6 +296,42 @@ impl BatchConverter {
         plan: &BatchConvertPlan,
         cancellation: CancellationToken,
     ) -> Result<BatchConvertReport> {
+        self.run_with_progress(plan, cancellation, |_, _, _| {})
+    }
+
+    /// Convert every planned item and report completion of each item.
+    ///
+    /// The callback executes on the converter's background thread. GUI callers
+    /// must send its values over a channel rather than touching UI state here.
+    pub fn run_with_progress(
+        &self,
+        plan: &BatchConvertPlan,
+        cancellation: CancellationToken,
+        mut on_progress: impl FnMut(usize, usize, String),
+    ) -> Result<BatchConvertReport> {
+        let total = plan.items.len();
+        let mut processed = 0usize;
+        self.run_with_item_result(plan, cancellation, |item| {
+            processed += 1;
+            let step = match &item {
+                BatchItemStatus::Completed { output_path, .. } => {
+                    format!("Converted {}", output_path.display())
+                }
+                BatchItemStatus::Skipped { reason } => format!("Skipped: {reason}"),
+                BatchItemStatus::Failed { error } => format!("Conversion failed: {error}"),
+                BatchItemStatus::Cancelled => "Conversion cancelled".into(),
+                _ => "Processed item".into(),
+            };
+            on_progress(processed, total, step);
+        })
+    }
+
+    fn run_with_item_result(
+        &self,
+        plan: &BatchConvertPlan,
+        cancellation: CancellationToken,
+        mut on_item: impl FnMut(&BatchItemStatus),
+    ) -> Result<BatchConvertReport> {
         if plan.config != self.config {
             return Err(ViewerError::invalid_input(
                 "batch plan",
@@ -308,33 +344,39 @@ impl BatchConverter {
                 BatchItemStatus::Planned { output_path } => output_path.clone(),
                 BatchItemStatus::Skipped { .. } | BatchItemStatus::Failed { .. } => {
                     report.push(item.status.clone());
+                    on_item(report.items.last().expect("just recorded item"));
                     continue;
                 }
                 _ => {
                     report.push(BatchItemStatus::Failed {
                         error: "item was not prepared by the batch planner".into(),
                     });
+                    on_item(report.items.last().expect("just recorded item"));
                     continue;
                 }
             };
             if cancellation.is_cancelled() {
                 report.push(BatchItemStatus::Cancelled);
+                on_item(report.items.last().expect("just recorded item"));
                 continue;
             }
             if self.config.dry_run {
                 report.push(BatchItemStatus::Planned { output_path });
+                on_item(report.items.last().expect("just recorded item"));
                 continue;
             }
-            match self.convert_item(item, &output_path, &cancellation) {
-                Ok(provenance_path) => report.push(BatchItemStatus::Completed {
+            let result = match self.convert_item(item, &output_path, &cancellation) {
+                Ok(provenance_path) => BatchItemStatus::Completed {
                     output_path,
                     provenance_path,
-                }),
-                Err(ViewerError::Cancelled) => report.push(BatchItemStatus::Cancelled),
-                Err(error) => report.push(BatchItemStatus::Failed {
+                },
+                Err(ViewerError::Cancelled) => BatchItemStatus::Cancelled,
+                Err(error) => BatchItemStatus::Failed {
                     error: error.to_string(),
-                }),
-            }
+                },
+            };
+            on_item(&result);
+            report.push(result);
         }
         Ok(report)
     }

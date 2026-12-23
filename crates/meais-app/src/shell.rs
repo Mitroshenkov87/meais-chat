@@ -603,6 +603,8 @@ impl MeaisApp {
                         &mut self.state.viewer,
                         &mut self.state.cross_tab,
                         &mut self.state.thumbnails,
+                        &mut self.state.jobs,
+                        reduced,
                     ),
                 }
             });

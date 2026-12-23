@@ -18,6 +18,10 @@ use meais_dubbing::{
 use meais_images::canvas::{CanvasJobResult, CanvasProgressEvent, CanvasWorkerBridge};
 use meais_images::forge::{ForgeTrainingBridge, TrainingProgress, TrainingResult};
 use meais_images::policy::FailClosedAgeEstimator;
+use meais_viewer::{
+    BatchConvertReport, BatchConverter, BatchItemStatus, ClarityMediaKind, ClarityWorkerBridge,
+    EnlargeWorkerBridge, ViewerWorkerProgress, ViewerWorkerResult,
+};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -31,6 +35,7 @@ pub struct JobRuntime {
     lora: Option<ActiveJob<LoraEvent>>,
     voice: Option<ActiveJob<VoiceEvent>>,
     dubbing: Option<ActiveJob<DubbingEvent>>,
+    viewer: Option<ActiveJob<ViewerEvent>>,
     export: Option<ActiveJob<ExportEvent>>,
     ffmpeg: Option<ActiveJob<FfmpegEvent>>,
     downloads: BTreeMap<Uuid, ActiveJob<DownloadEvent>>,
@@ -59,6 +64,28 @@ enum VoiceEvent {
 pub struct VoiceResult {
     pub output: Value,
     pub artifacts: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+enum ViewerEvent {
+    Progress(ViewerProgress),
+    Finished(Result<ViewerResult, String>),
+}
+
+#[derive(Debug)]
+struct ViewerProgress {
+    fraction: f32,
+    step: String,
+}
+
+#[derive(Debug)]
+enum ViewerResult {
+    Enlarge(ViewerWorkerResult),
+    Clarity {
+        result: ViewerWorkerResult,
+        open_in_viewer: bool,
+    },
+    Batch(BatchConvertReport),
 }
 
 enum DubbingEvent {
@@ -91,6 +118,7 @@ impl JobRuntime {
         self.start_lora(state, runtime);
         self.start_voice(state, runtime);
         self.start_dubbing(state, runtime);
+        self.start_viewer(state, runtime);
         self.start_export(state);
         self.start_ffmpeg(state, runtime);
         self.start_downloads(state, runtime);
@@ -98,6 +126,7 @@ impl JobRuntime {
         self.poll_lora(state);
         self.poll_voice(state);
         self.poll_dubbing(state);
+        self.poll_viewer(state);
         self.poll_export(state);
         self.poll_ffmpeg(state);
         self.poll_downloads(state, runtime);
@@ -700,6 +729,236 @@ impl JobRuntime {
         }
     }
 
+    fn start_viewer(&mut self, state: &mut AppState, runtime: &Runtime) {
+        if self.viewer.is_some() {
+            return;
+        }
+        let Some(request) = state.jobs.viewer.pending.take() else {
+            return;
+        };
+        let parameters = serde_json::to_value(&request).unwrap_or(Value::Null);
+        let cancellation = state.jobs.viewer.cancellation.clone().unwrap_or_default();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let lock = GpuLock::from_paths(&state.paths);
+        match request {
+            crate::jobs::ViewerJobRequest::Enlarge(request) => {
+                let progress_sender = sender.clone();
+                runtime.spawn(async move {
+                    let bridge =
+                        EnlargeWorkerBridge::new(python_worker_spec("viewer_worker.py"), lock);
+                    let (progress, mut updates) = mpsc::unbounded_channel::<ViewerWorkerProgress>();
+                    tokio::spawn(async move {
+                        while let Some(update) = updates.recv().await {
+                            let _ = progress_sender.send(ViewerEvent::Progress(ViewerProgress {
+                                fraction: update.fraction,
+                                step: update
+                                    .message
+                                    .or(update.stage)
+                                    .unwrap_or_else(|| "Enlarging image".into()),
+                            }));
+                        }
+                    });
+                    let result = bridge
+                        .enlarge(request, Some(progress), cancellation)
+                        .await
+                        .map(ViewerResult::Enlarge)
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(ViewerEvent::Finished(result));
+                });
+            }
+            crate::jobs::ViewerJobRequest::Clarity(request) => {
+                let progress_sender = sender.clone();
+                let open_in_viewer = request.media_kind == ClarityMediaKind::Image;
+                runtime.spawn(async move {
+                    let bridge =
+                        ClarityWorkerBridge::new(python_worker_spec("viewer_worker.py"), lock);
+                    let (progress, mut updates) = mpsc::unbounded_channel::<ViewerWorkerProgress>();
+                    tokio::spawn(async move {
+                        while let Some(update) = updates.recv().await {
+                            let _ = progress_sender.send(ViewerEvent::Progress(ViewerProgress {
+                                fraction: update.fraction,
+                                step: update
+                                    .message
+                                    .or(update.stage)
+                                    .unwrap_or_else(|| "Restoring image".into()),
+                            }));
+                        }
+                    });
+                    let result = bridge
+                        .restore(request, Some(progress), cancellation)
+                        .await
+                        .map(|result| ViewerResult::Clarity {
+                            result,
+                            open_in_viewer,
+                        })
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(ViewerEvent::Finished(result));
+                });
+            }
+            crate::jobs::ViewerJobRequest::Batch(plan) => {
+                runtime.spawn_blocking(move || {
+                    let progress_sender = sender.clone();
+                    let result = BatchConverter::new(plan.config.clone())
+                        .and_then(|converter| {
+                            converter.run_with_progress(
+                                &plan,
+                                cancellation,
+                                move |completed, total, step| {
+                                    let _ = progress_sender.send(ViewerEvent::Progress(
+                                        ViewerProgress {
+                                            fraction: completed as f32 / total.max(1) as f32,
+                                            step,
+                                        },
+                                    ));
+                                },
+                            )
+                        })
+                        .map(ViewerResult::Batch)
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(ViewerEvent::Finished(result));
+                });
+            }
+        }
+        self.viewer = Some(ActiveJob {
+            receiver,
+            parameters,
+        });
+    }
+
+    fn poll_viewer(&mut self, state: &mut AppState) {
+        let mut finished = false;
+        let mut disconnected = false;
+        let mut history_outputs = Vec::new();
+        let mut history_error = None;
+        let mut output_directory = None;
+        let parameters = self
+            .viewer
+            .as_ref()
+            .map(|active| active.parameters.clone())
+            .unwrap_or(Value::Null);
+        if let Some(active) = self.viewer.as_mut() {
+            loop {
+                match active.receiver.try_recv() {
+                    Ok(ViewerEvent::Progress(event)) => {
+                        if let Some(progress) = state.jobs.viewer.progress.as_mut() {
+                            progress.set_fraction(event.fraction);
+                            progress.set_step(event.step);
+                        }
+                    }
+                    Ok(ViewerEvent::Finished(result)) => {
+                        finished = true;
+                        match result {
+                            Ok(ViewerResult::Enlarge(result)) => {
+                                history_outputs = vec![result.output_path.clone()];
+                                state.viewer.open_asset(&result.output_path);
+                                state.viewer.notice = Some(format!(
+                                    "Enlarge complete · {}",
+                                    result.output_path.display()
+                                ));
+                                if let Some(progress) = state.jobs.viewer.progress.as_mut() {
+                                    progress.set_step("Enlarged image saved");
+                                    progress.complete(Instant::now());
+                                }
+                            }
+                            Ok(ViewerResult::Clarity {
+                                result,
+                                open_in_viewer,
+                            }) => {
+                                history_outputs = vec![result.output_path.clone()];
+                                if open_in_viewer {
+                                    state.viewer.open_asset(&result.output_path);
+                                }
+                                state.viewer.notice = Some(format!(
+                                    "Clarity complete · {}",
+                                    result.output_path.display()
+                                ));
+                                if let Some(progress) = state.jobs.viewer.progress.as_mut() {
+                                    progress.set_step("Restored output saved");
+                                    progress.complete(Instant::now());
+                                }
+                            }
+                            Ok(ViewerResult::Batch(report)) => {
+                                history_outputs = report
+                                    .items
+                                    .iter()
+                                    .filter_map(|item| match item {
+                                        BatchItemStatus::Completed { output_path, .. } => {
+                                            Some(output_path.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                output_directory = parameters
+                                    .pointer("/request/config/output_directory")
+                                    .and_then(Value::as_str)
+                                    .map(PathBuf::from);
+                                let summary = format!(
+                                    "Batch convert: {} completed, {} skipped, {} failed, {} cancelled",
+                                    report.completed, report.skipped, report.failed, report.cancelled
+                                );
+                                state.viewer.notice = Some(summary.clone());
+                                if let Some(progress) = state.jobs.viewer.progress.as_mut() {
+                                    progress.set_step(summary);
+                                    if report.failed > 0 || report.cancelled > 0 {
+                                        progress.cancel(Instant::now());
+                                    } else {
+                                        progress.complete(Instant::now());
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                state.viewer.notice = Some(error.clone());
+                                if !error.to_ascii_lowercase().contains("cancel") {
+                                    history_error = Some(error.clone());
+                                }
+                                if let Some(progress) = state.jobs.viewer.progress.as_mut() {
+                                    if error.to_ascii_lowercase().contains("cancel") {
+                                        progress.cancel(Instant::now());
+                                    } else {
+                                        progress.fail(error, Instant::now());
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected && !finished {
+            history_error = Some("The ViewCraft worker disconnected".into());
+            if let Some(progress) = state.jobs.viewer.progress.as_mut() {
+                progress.fail("The ViewCraft worker disconnected", Instant::now());
+            }
+        }
+        if finished || disconnected {
+            output_directory = output_directory.or_else(|| {
+                parameters
+                    .pointer("/request/config/output_directory")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+            });
+            record_history(
+                state,
+                "viewer",
+                state.jobs.viewer.progress.clone(),
+                parameters,
+                history_outputs,
+                history_error,
+            );
+            if let Some(path) = output_directory {
+                state.viewer.batch.output_directory = path;
+            }
+            self.viewer = None;
+            state.jobs.viewer.cancellation = None;
+        }
+    }
+
     fn start_export(&mut self, state: &mut AppState) {
         if self.export.is_some() {
             return;
@@ -1289,6 +1548,8 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::JobsState;
+    use meais_chat_engine::CancellationToken;
     use meais_core::export::{ExportKind, ExportProjectRequest};
 
     #[test]
@@ -1322,6 +1583,76 @@ mod tests {
         );
         assert_eq!(entry.output_paths, vec![output]);
         assert_eq!(entry.parameters["files"][0]["kind"], "image");
+    }
+
+    #[test]
+    fn viewer_batch_converts_an_image_through_the_live_job_boundary() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let input = directory.path().join("source.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 40, 60, 255]))
+            .save(&input)
+            .expect("save PNG");
+        let output = directory.path().join("converted");
+        let config =
+            meais_viewer::BatchConvertConfig::new(&output, meais_viewer::MediaFormat::Jpeg);
+        let converter = meais_viewer::BatchConverter::new(config.clone()).expect("converter");
+        let plan = converter.plan(&[input]).expect("plan");
+        let mut jobs = JobsState::default();
+        jobs.start_viewer(crate::jobs::ViewerJobRequest::Batch(plan.clone()))
+            .expect("queue conversion");
+        let runtime = Runtime::new().expect("runtime");
+        let mut state = AppState::new(meais_core::MeaisPaths::from_home(
+            directory.path().join("home"),
+        ));
+        state.jobs.viewer = jobs.viewer;
+        let mut worker = JobRuntime::default();
+        for _ in 0..1_000 {
+            worker.poll(&mut state, &runtime);
+            if worker.viewer.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(worker.viewer.is_none());
+        assert!(output.join("source.jpg").is_file());
+        assert_eq!(
+            state
+                .jobs
+                .viewer
+                .progress
+                .as_ref()
+                .map(|progress| progress.status),
+            Some(crate::ui::JobStatus::Completed)
+        );
+        assert_eq!(
+            state
+                .jobs
+                .history
+                .first()
+                .map(|entry| entry.output_paths.as_slice()),
+            Some(&[output.join("source.jpg")][..])
+        );
+    }
+
+    #[test]
+    fn cancelled_viewer_batch_does_not_write_output() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let input = directory.path().join("source.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 40, 60, 255]))
+            .save(&input)
+            .expect("save PNG");
+        let output = directory.path().join("converted");
+        let converter = meais_viewer::BatchConverter::new(meais_viewer::BatchConvertConfig::new(
+            &output,
+            meais_viewer::MediaFormat::Png,
+        ))
+        .expect("converter");
+        let plan = converter.plan(&[input]).expect("plan");
+        let token = CancellationToken::new();
+        token.cancel();
+        let report = converter.run(&plan, token).expect("cancelled report");
+        assert_eq!(report.cancelled, 1);
+        assert!(!output.exists());
     }
 
     #[test]
