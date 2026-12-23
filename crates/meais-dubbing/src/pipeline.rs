@@ -15,6 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    cleanup::cleanup_intermediate_audio,
     config::{DubbingJobConfig, SubtitleFormat, TimeStretchMode},
     media::{
         audio_extraction_command, inspect_media, mkv_mux_command, run_command, stem_mix_command,
@@ -193,6 +194,27 @@ impl DubbingPipeline {
                                 .into()
                         });
                     }
+                    if stage == PipelineStage::MuxMkv {
+                        let message = match cleanup_intermediate_audio(&state) {
+                            Ok(count) => {
+                                format!("Dubbed video saved; removed {count} temporary audio files")
+                            }
+                            Err(error) => {
+                                let message = format!(
+                                    "Dubbed video saved; intermediate audio cleanup was incomplete: {error}"
+                                );
+                                tracing::error!("{message}");
+                                message
+                            }
+                        };
+                        if let Some(record) =
+                            state.stages.iter_mut().find(|record| record.stage == stage)
+                        {
+                            record.message = Some(message.clone());
+                        }
+                        state.save(&checkpoint)?;
+                        event.message = Some(message);
+                    }
                     emit(progress.as_ref(), event);
                 }
                 Err(error) => {
@@ -254,7 +276,7 @@ impl DubbingPipeline {
     ) -> Result<StageArtifacts> {
         let probe = required_probe(state)?;
         let selected = probe.selected_audio(&state.config.audio_track)?;
-        let output = state.config.work_dir.join("source-audio.wav");
+        let output = state.config.work_dir.join("source-audio.flac");
         let channels = if selected.channels == 1 { 1 } else { 2 };
         let command = audio_extraction_command(
             self.ffmpeg.clone(),
@@ -279,8 +301,8 @@ impl DubbingPipeline {
             .source_audio
             .clone()
             .ok_or_else(|| missing_artifact("extracted source audio"))?;
-        let vocals = state.config.work_dir.join("vocals.wav");
-        let accompaniment = state.config.work_dir.join("accompaniment.wav");
+        let vocals = state.config.work_dir.join("vocals.flac");
+        let accompaniment = state.config.work_dir.join("accompaniment.flac");
         let response = self
             .worker
             .stem_separate(
@@ -376,7 +398,7 @@ impl DubbingPipeline {
                         model_id: state.config.models.tts.clone(),
                         segment: segment.clone(),
                         reference_clip,
-                        output_path: output_dir.join(format!("{}.wav", segment.source_segment_id)),
+                        output_path: output_dir.join(format!("{}.flac", segment.source_segment_id)),
                         target_language: state.config.target_language.clone(),
                     },
                     cancellation.clone(),
@@ -431,7 +453,7 @@ impl DubbingPipeline {
                         translated: translated.clone(),
                         synthesized: synthesized.clone(),
                         output_path: output_dir
-                            .join(format!("{}.wav", translated.source_segment_id)),
+                            .join(format!("{}.flac", translated.source_segment_id)),
                         time_fit: state.config.time_fit,
                     },
                     cancellation.clone(),
@@ -498,7 +520,7 @@ impl DubbingPipeline {
             let placed = plan.get(index + 1).ok_or_else(|| {
                 DubbingError::InvalidState(format!("line {} has no time-fit placement", index + 1))
             })?;
-            let output = output_dir.join(format!("{}.wav", translated.source_segment_id));
+            let output = output_dir.join(format!("{}.flac", translated.source_segment_id));
             if (placed.stretch_rate - 1.0).abs() < 0.001 {
                 tokio::fs::copy(&synthesized.audio_path, &output)
                     .await
@@ -557,7 +579,7 @@ impl DubbingPipeline {
             .clone();
         let aligned = &required_artifacts(state, PipelineStage::TimeStretchAlign)?.aligned_segments;
         let probe = required_probe(state)?;
-        let dubbed_dialogue = state.config.work_dir.join("dubbed-dialogue.wav");
+        let dubbed_dialogue = state.config.work_dir.join("dubbed-dialogue.flac");
         let timeline = dialogue_timeline_command(
             self.ffmpeg.clone(),
             aligned,
@@ -565,7 +587,7 @@ impl DubbingPipeline {
             probe.duration_ms,
         )?;
         run_command(timeline, cancellation.clone()).await?;
-        let mixed_audio = state.config.work_dir.join("mixed-dub.wav");
+        let mixed_audio = state.config.work_dir.join("mixed-dub.flac");
         if let Some(accompaniment) = accompaniment {
             let mix = stem_mix_command(
                 self.ffmpeg.clone(),
@@ -823,7 +845,7 @@ fn dialogue_timeline_command(
         "-ac".into(),
         "2".into(),
         "-c:a".into(),
-        "pcm_s24le".into(),
+        "flac".into(),
         output.as_ref().as_os_str().into(),
     ]);
     Ok(command)
@@ -864,6 +886,9 @@ mod tests {
         DubbingError,
     };
 
+    #[cfg(unix)]
+    use crate::state::{StageArtifacts, PIPELINE_STAGES};
+
     fn aligned(id: Uuid, start_ms: u64, end_ms: u64) -> AlignedSegment {
         AlignedSegment {
             source_segment_id: id,
@@ -872,7 +897,7 @@ mod tests {
             target_end_ms: end_ms,
             start_ms,
             end_ms,
-            audio_path: PathBuf::from(format!("{id}.wav")),
+            audio_path: PathBuf::from(format!("{id}.flac")),
             stretch_rate: 1.0,
             shift_ms: 0,
             translated_text: "Translated dialogue".into(),
@@ -885,7 +910,7 @@ mod tests {
             aligned(Uuid::new_v4(), 1_000, 2_000),
             aligned(Uuid::new_v4(), 4_000, 5_500),
         ];
-        let command = dialogue_timeline_command("ffmpeg", &segments, "dialogue.wav", 8_000)
+        let command = dialogue_timeline_command("ffmpeg", &segments, "dialogue.flac", 8_000)
             .expect("timeline command");
         let args: Vec<_> = command
             .argv
@@ -901,7 +926,8 @@ mod tests {
         assert!(filter.contains("adelay=4000:all=1"));
         assert!(filter.contains("amix=inputs=2"));
         assert!(filter.contains("apad=whole_dur=8.000"));
-        assert_eq!(args.last().map(AsRef::as_ref), Some("dialogue.wav"));
+        assert_eq!(args.last().map(AsRef::as_ref), Some("dialogue.flac"));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "flac"]));
     }
 
     #[test]
@@ -913,6 +939,112 @@ mod tests {
             sha256_file(&path).expect("hash"),
             "41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_mux_copies_video_then_cleans_temporary_audio() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let work = directory.path().join("work");
+        fs::create_dir_all(&work).expect("work directory");
+        let config = DubbingJobConfig::new(
+            directory.path().join("input.wav"),
+            directory.path().join("output.mkv"),
+            work.clone(),
+            LanguageCode::new("ru").expect("language"),
+        );
+        fs::write(&config.input_path, "original user input").expect("input");
+        let mut state = DubbingJobState::new(config.clone()).expect("checkpoint");
+        for stage in PIPELINE_STAGES
+            .iter()
+            .copied()
+            .filter(|stage| *stage != PipelineStage::MuxMkv)
+        {
+            state.begin_stage(stage).expect("start prior stage");
+            state
+                .complete_stage(stage, StageArtifacts::default())
+                .expect("complete prior stage");
+        }
+        let temporary = work.join("dialogue.flac");
+        fs::write(&temporary, "temporary audio").expect("temporary audio");
+        fs::write(work.join("mixed.flac"), "mixed audio").expect("mixed audio");
+        let subtitle = work.join("watch/part-001.ass");
+        fs::create_dir_all(subtitle.parent().expect("subtitle directory"))
+            .expect("subtitle directory");
+        fs::write(&subtitle, "[Script Info]").expect("subtitle");
+        let probe = crate::media::parse_ffprobe_json(
+            r#"{"format":{"duration":"2.0"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2}]}"#,
+        )
+        .expect("test media metadata");
+        let artifacts = state
+            .stages
+            .iter_mut()
+            .find(|record| record.stage == PipelineStage::Probe)
+            .map(|record| &mut record.artifacts)
+            .expect("probe artifacts");
+        artifacts.probe = Some(probe);
+        let artifacts = state
+            .stages
+            .iter_mut()
+            .find(|record| record.stage == PipelineStage::MixAudio)
+            .map(|record| &mut record.artifacts)
+            .expect("mix artifacts");
+        artifacts.dubbed_dialogue = Some(temporary.clone());
+        artifacts.mixed_audio = Some(work.join("mixed.flac"));
+        artifacts.subtitles = Some(subtitle.clone());
+        state
+            .stages
+            .iter_mut()
+            .find(|record| record.stage == PipelineStage::TimeStretchAlign)
+            .expect("alignment artifacts")
+            .artifacts
+            .aligned_segments = vec![aligned(Uuid::new_v4(), 1_000, 2_000)];
+        state
+            .save(DubbingPipeline::checkpoint_path(&config))
+            .expect("resumable checkpoint");
+        let pipeline = DubbingPipeline::new(
+            DubbingTranslator::local("http://127.0.0.1:1"),
+            DubbingWorkerBridge::new(
+                WorkerSpec::new("worker-that-must-not-start"),
+                GpuLock::new(directory.path().join("gpu.lock")),
+            ),
+        )
+        .with_media_programs("ffprobe-must-not-run", work.join("fake-ffmpeg"));
+        let ffmpeg = work.join("fake-ffmpeg");
+        let arguments = work.join("ffmpeg-arguments.txt");
+        fs::write(
+            &ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nfor argument in \"$@\"; do last=\"$argument\"; done\n: > \"$last\"\n",
+                arguments.display()
+            ),
+        )
+        .expect("test exporter");
+        let mut permissions = fs::metadata(&ffmpeg)
+            .expect("exporter metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&ffmpeg, permissions).expect("exporter permission");
+        let checkpoint = DubbingPipeline::checkpoint_path(&config);
+        pipeline
+            .resume(&checkpoint, CancellationToken::new())
+            .await
+            .expect("successful final export and cleanup");
+        let state = DubbingJobState::load(checkpoint).expect("final checkpoint");
+        assert_eq!(state.current_stage, PipelineStage::Completed);
+        assert!(!temporary.exists());
+        assert!(config.output_path.exists());
+        assert!(config.input_path.exists());
+        assert!(subtitle.exists());
+        let executed = fs::read_to_string(arguments).expect("exporter arguments");
+        assert!(executed
+            .lines()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|argument| argument == ["-c:v", "copy"]));
     }
 
     #[tokio::test]

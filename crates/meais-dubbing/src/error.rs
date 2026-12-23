@@ -22,6 +22,8 @@ pub enum DubbingError {
     Parse { kind: String, message: String },
     #[error("invalid pipeline state: {0}")]
     InvalidState(String),
+    #[error("FLAC decode error: {0}")]
+    FlacDecode(String),
     #[error("media processing failed: {0}")]
     Media(String),
     #[error("translation failed: {0}")]

@@ -315,7 +315,7 @@ pub fn time_stretch_command(
         "-filter:a".into(),
         chain.into(),
         "-c:a".into(),
-        "pcm_s16le".into(),
+        "flac".into(),
         output.as_ref().as_os_str().into(),
     ];
     Ok(command)
@@ -517,7 +517,16 @@ mod tests {
     }
 
     #[test]
-    fn pure_rust_fallback_changes_wav_duration() {
+    fn time_stretch_commands_use_lossless_flac() {
+        let command = time_stretch_command("ffmpeg", "speech.flac", "aligned.flac", 1.5)
+            .expect("time-stretch command");
+        assert!(command
+            .argv
+            .ends_with(&["-c:a".into(), "flac".into(), "aligned.flac".into(),]));
+    }
+
+    #[test]
+    fn pure_rust_fallback_changes_flac_duration() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let input = directory.path().join("in.wav");
         let output = directory.path().join("nested/out.wav");

@@ -524,7 +524,7 @@ impl AppState {
                 }
                 let id = uuid::Uuid::new_v4();
                 self.jobs
-                    .start_dubbing(PathBuf::from(self.dubbing.checkpoint_path.trim()), id);
+                    .start_dubbing(PathBuf::from(self.dubbing.checkpoint_path.trim()), id)?;
                 self.active_tab = StudioTab::Dubbing;
                 Ok(id.to_string())
             }
@@ -611,11 +611,8 @@ impl AppState {
             }
             AppAction::CancelVoice => self.jobs.cancel_voice(),
             AppAction::StartDubbing => {
-                if let Some(job) = &self.dubbing.state {
-                    self.jobs.start_dubbing(
-                        PathBuf::from(self.dubbing.checkpoint_path.trim()),
-                        job.job_id,
-                    );
+                if let Err(error) = self.dubbing.start_pipeline(&mut self.jobs) {
+                    self.dubbing.notice = Some(error);
                 }
             }
             AppAction::CancelDubbing => self.jobs.cancel_dubbing(),

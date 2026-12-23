@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import books_worker
 import dubbing_worker
-from _meais_wire import DomainError
+from _meais_wire import DomainError, ModelMissing
 
 
 class VoiceDesignModel:
@@ -317,6 +317,37 @@ class DubbingWorkerTests(unittest.TestCase):
         with wave.open(str(vocals), "rb") as audio:
             self.assertEqual(audio.getnframes(), 8820)
             self.assertNotEqual(set(audio.readframes(audio.getnframes())), {0})
+
+    def test_generated_flac_uses_soundfile_and_legacy_wav_remains_supported(self):
+        output = self.root / "speech.flac"
+        soundfile = mock.Mock()
+        soundfile.info.return_value = types.SimpleNamespace(frames=1200, samplerate=24000, channels=1)
+        numpy = types.SimpleNamespace(
+            float32="float32",
+            asarray=lambda values, dtype: values,
+            clip=lambda values, _minimum, _maximum: values,
+        )
+        with mock.patch.dict(sys.modules, {"numpy": numpy, "soundfile": soundfile}):
+            info = dubbing_worker._write_audio_samples(output, [0.0, 0.25], 24000)
+        soundfile.write.assert_called_once_with(
+            str(output), [0.0, 0.25], 24000, format="FLAC", subtype="PCM_16"
+        )
+        soundfile.info.assert_called_once_with(str(output))
+        self.assertEqual(info["duration_ms"], 50)
+        self.assertEqual(info["sample_rate"], 24000)
+
+        legacy = self.root / "legacy.wav"
+        legacy_info = dubbing_worker._write_audio_samples(legacy, [0.0, 0.25], 24000, )
+        self.assertEqual(legacy_info["sample_rate"], 24000)
+        with wave.open(str(legacy), "rb") as audio:
+            self.assertEqual(audio.getnframes(), 2)
+
+    def test_missing_soundfile_reports_dependency_without_writing_flac(self):
+        output = self.root / "speech.flac"
+        with mock.patch.dict(sys.modules, {"soundfile": None}):
+            with self.assertRaises(ModelMissing):
+                dubbing_worker._write_audio_samples(output, [0.0], 24000)
+        self.assertFalse(output.exists())
 
     def test_opus_translation_uses_bf16_and_returns_model_to_cpu(self):
         class Input:

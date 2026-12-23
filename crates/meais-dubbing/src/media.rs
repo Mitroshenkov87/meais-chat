@@ -294,7 +294,7 @@ pub fn audio_extraction_command(
         "-ac".into(),
         channels.to_string().into(),
         "-c:a".into(),
-        "pcm_s24le".into(),
+        "flac".into(),
         output.as_ref().as_os_str().into(),
     ];
     Ok(command)
@@ -334,7 +334,7 @@ pub fn stem_mix_command(
         "-ac".into(),
         "2".into(),
         "-c:a".into(),
-        "pcm_s24le".into(),
+        "flac".into(),
         output.as_ref().as_os_str().into(),
     ];
     Ok(command)
@@ -602,7 +602,7 @@ pub fn mix_dialogue_windows_command(
         "-ac".into(),
         "2".into(),
         "-c:a".into(),
-        "pcm_s24le".into(),
+        "flac".into(),
         output.as_ref().as_os_str().into(),
     ]);
     Ok(command)
@@ -879,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn extraction_selects_the_original_stream_and_pcm_format() {
+    fn extraction_selects_the_original_stream_and_flac_format() {
         let command =
             audio_extraction_command("ffmpeg", "film.mkv", 4, "source.wav", 2).expect("command");
         let args: Vec<_> = command
@@ -889,7 +889,7 @@ mod tests {
             .collect();
         assert!(args.windows(2).any(|pair| pair == ["-map", "0:4"]));
         assert!(args.windows(2).any(|pair| pair == ["-ar", "48000"]));
-        assert!(args.windows(2).any(|pair| pair == ["-c:a", "pcm_s24le"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "flac"]));
     }
 
     #[test]
@@ -937,6 +937,7 @@ mod tests {
             .map(|value| value.to_string_lossy())
             .collect();
         assert!(args.windows(2).any(|pair| pair == ["-c:v", "copy"]));
+        assert!(!args.windows(2).any(|pair| pair == ["-c:v", "mpeg4"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:a:2", "flac"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:s:1", "ass"]));

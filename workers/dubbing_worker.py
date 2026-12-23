@@ -18,15 +18,42 @@ from _meais_models import (
     resolve_model_dir,
     resolve_model_files,
     runtime_info,
-    write_wav_samples,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker_main
+from _meais_wire import Cancelled, DomainError, InvalidRequest, ModelMissing, check_cancelled, emit_progress, run_worker_main
 
 
 def _path(value, name):
     if not isinstance(value, str) or not value:
         raise InvalidRequest(f"{name} must be a nonempty path")
     return Path(value)
+
+
+def _write_audio_samples(path, samples, sample_rate):
+    """Write FLAC intermediates through soundfile, retaining legacy WAV support."""
+    path = Path(path).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    check_cancelled()
+    if path.suffix.lower() != ".flac":
+        from _meais_models import write_wav_samples
+
+        return write_wav_samples(path, samples, sample_rate)
+    try:
+        import numpy as np
+        import soundfile as sf
+    except ImportError as error:
+        raise ModelMissing(
+            "FLAC intermediates require the soundfile package; no output was written",
+            details={"dependency": "soundfile", "error": str(error)},
+        ) from error
+    values = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+    sf.write(str(path), values, int(sample_rate), format="FLAC", subtype="PCM_16")
+    info = sf.info(str(path))
+    return {
+        "path": str(path),
+        "duration_ms": round(info.frames / info.samplerate * 1000),
+        "sample_rate": info.samplerate,
+        "channels": info.channels,
+    }
 
 
 def _duration_ms(path, default=500):
@@ -112,14 +139,14 @@ def stem_separate(request_id, data, parameters=None):
             )
         emit_progress(request_id, 0.25, "separating", "original audio passthrough; no separation model selected")
         samples, rate = read_audio_samples(data.get("input_audio"), 44100)
-        write_wav_samples(vocals, samples, rate)
+        _write_audio_samples(vocals, samples, rate)
         accompaniment.unlink(missing_ok=True)
         mode = runtime_info("original_audio_passthrough", "cpu") | {"passthrough": True}
         return {"vocals_path": str(vocals), "accompaniment_path": None, **mode}, [str(vocals)]
     speech, background, rate, mode = real
-    write_wav_samples(vocals, speech, rate)
+    _write_audio_samples(vocals, speech, rate)
     check_cancelled()
-    write_wav_samples(accompaniment, background, rate)
+    _write_audio_samples(accompaniment, background, rate)
     return {"vocals_path": str(vocals), "accompaniment_path": str(accompaniment), "passthrough": False, **mode}, [str(vocals), str(accompaniment)]
 
 
@@ -404,7 +431,7 @@ def synthesize_tts(request_id, data, parameters=None):
         samples, native_rate, mode = real
         from _meais_models import resample_samples
 
-        info = write_wav_samples(output_path, resample_samples(samples, native_rate, sample_rate), sample_rate)
+        info = _write_audio_samples(output_path, resample_samples(samples, native_rate, sample_rate), sample_rate)
     segment = {"source_segment_id": source_segment_id, "speaker": speaker, "audio_path": str(output_path), "natural_duration_ms": info["duration_ms"], "sample_rate": sample_rate, "channels": info["channels"]}
     return {"segment": segment, **mode}, [str(output_path)]
 

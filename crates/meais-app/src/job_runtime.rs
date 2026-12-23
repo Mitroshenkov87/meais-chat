@@ -691,9 +691,13 @@ impl JobRuntime {
                         finished = true;
                         match *result {
                             Ok(job) => {
+                                let completion_notice = job
+                                    .record(meais_dubbing::PipelineStage::MuxMkv)
+                                    .and_then(|record| record.message.clone())
+                                    .unwrap_or_else(|| "Dubbing pipeline completed".into());
                                 history_outputs = vec![job.config.output_path.clone()];
                                 state.dubbing.state = Some(job);
-                                state.dubbing.notice = Some("Dubbing pipeline completed".into());
+                                state.dubbing.notice = Some(completion_notice);
                                 if let Some(progress) = &mut state.jobs.dubbing.progress {
                                     progress.set_step("Dubbed video saved");
                                     progress.complete(Instant::now());

@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 chrono.workspace = true
+claxon.workspace = true
 hex.workspace = true
 meais-chat-engine.workspace = true
 meais-core.workspace = true
