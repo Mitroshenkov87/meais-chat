@@ -150,6 +150,22 @@ def stem_separate(request_id, data, parameters=None):
     return {"vocals_path": str(vocals), "accompaniment_path": str(accompaniment), "passthrough": False, **mode}, [str(vocals), str(accompaniment)]
 
 
+def _pyannote_audio_input(path):
+    import numpy as np
+    import torch
+
+    try:
+        import soundfile as sf
+
+        data, rate = sf.read(str(path), dtype="float32", always_2d=True)
+        array = np.ascontiguousarray(np.asarray(data, dtype=np.float32).T)
+    except Exception:
+        samples, rate = read_audio_samples(path, 16000)
+        array = np.ascontiguousarray(np.asarray(samples, dtype=np.float32).reshape(1, -1))
+    tensor = torch.from_numpy(array).to(torch.float32)
+    return {"waveform": tensor, "sample_rate": int(rate)}
+
+
 def _speaker_turns(path, model_id, device):
     if force_cpu() or not has_torch() or not has_package("pyannote.audio") or not resolve_model_files(model_id):
         return None
@@ -164,8 +180,7 @@ def _speaker_turns(path, model_id, device):
         if pipeline is None:
             raise RuntimeError("diarization pipeline did not load")
         pipeline.to(torch.device(device))
-        samples, rate = read_audio_samples(path, 16000)
-        result = pipeline({"waveform": torch.from_numpy(samples)[None, :], "sample_rate": rate})
+        result = pipeline(_pyannote_audio_input(path))
         annotation = getattr(result, "exclusive_speaker_diarization", None) or getattr(result, "speaker_diarization", None) or result
         return [
             {"start": turn.start, "end": turn.end, "speaker": str(label)}

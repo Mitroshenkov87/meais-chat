@@ -27,7 +27,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the workspace crate map a
 
 ## Worker Python dependencies
 
-Use separate virtual environments for the image and Qwen TTS Python dependencies. `diffusers==0.43.0` requires `huggingface-hub>=1.32.0,<3.0`, whereas `qwen-tts==0.1.1` pins `transformers==4.57.3`, which requires `huggingface-hub<1.0`; one environment cannot satisfy both sets. Install [`workers/requirements-diffusers.txt`](workers/requirements-diffusers.txt) in the image environment and [`workers/requirements-qwen-tts.txt`](workers/requirements-qwen-tts.txt) in the Qwen TTS environment. Qwen TTS also requires the SoX executable. PyTorch and Torchaudio remain platform/CUDA-specific installs.
+Use separate virtual environments for the image and Qwen TTS Python dependencies. `diffusers==0.43.0` requires `huggingface-hub>=1.32.0,<3.0`, whereas `qwen-tts==0.1.1` itself pins `transformers==4.57.3` (which requires `huggingface-hub<1.0`), though our requirements file allows `transformers>=4.57.3,<4.58`; one environment cannot satisfy both sets. Install [`workers/requirements-diffusers.txt`](workers/requirements-diffusers.txt) in the image environment and [`workers/requirements-qwen-tts.txt`](workers/requirements-qwen-tts.txt) in the Qwen TTS environment. When `qwen-asr` is installed into the Qwen TTS environment (books/dubbing workers), pass `--override workers/overrides-qwen-tts.txt` so `transformers` resolves to 4.57.6. Qwen TTS also requires the SoX executable. PyTorch and Torchaudio remain platform/CUDA-specific installs.
 
 ## License
 
