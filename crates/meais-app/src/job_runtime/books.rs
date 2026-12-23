@@ -1,6 +1,7 @@
 use super::*;
 use crate::jobs::{BooksJobRequest, PlaybackCommand, PlaybackParameters};
 use meais_books::audiobook::assembly::AssemblySpec;
+use meais_books::audiobook::cleanup::cleanup_intermediate_files;
 use meais_books::audiobook::export_run::execute_export;
 use meais_books::audiobook::playback::PlaybackStatus;
 use meais_books::audiobook::tts_worker::{
@@ -197,6 +198,33 @@ impl JobRuntime {
                                 }
                             }
                             Ok(BooksResult::Assembled(result)) => {
+                                if let Some(root) = result.output_path.parent() {
+                                    let paths = result
+                                        .chapters
+                                        .iter()
+                                        .flat_map(|chapter| {
+                                            chapter
+                                                .chapter_audio
+                                                .iter()
+                                                .map(|audio| audio.path.clone())
+                                                .chain(
+                                                    chapter
+                                                        .paragraphs
+                                                        .iter()
+                                                        .map(|paragraph| paragraph.path.clone()),
+                                                )
+                                        })
+                                        .collect::<Vec<_>>();
+                                    if let Err(error) = cleanup_intermediate_files(
+                                        root,
+                                        &paths,
+                                        std::slice::from_ref(&result.output_path),
+                                    ) {
+                                        state.error_toast(format!(
+                                            "Audiobook cleanup failed: {error}"
+                                        ));
+                                    }
+                                }
                                 history_outputs.push(result.output_path.clone());
                                 state.books.assembly =
                                     meais_books::audiobook::assembly::AssemblyPlanner::plan(
@@ -453,7 +481,7 @@ fn apply_narration_results(
 fn merge_chapter_audio(
     chapter: &meais_books::audiobook::model::Chapter,
 ) -> Result<meais_books::audiobook::model::AudioSegmentRef, String> {
-    use meais_books::audiobook::audio::{read_wav, write_wav, AudioBuffer};
+    use meais_books::audiobook::audio::{read_audio, write_audio, AudioBuffer};
 
     let parts: Vec<_> = chapter
         .paragraphs
@@ -472,7 +500,7 @@ fn merge_chapter_audio(
     let mut samples = Vec::new();
     let mut duration_ms: u64 = 0;
     for part in parts {
-        let audio = read_wav(&part.path).map_err(|error| error.to_string())?;
+        let audio = read_audio(&part.path).map_err(|error| error.to_string())?;
         if sample_rate.is_some_and(|rate| rate != part.sample_rate) {
             return Err("Narration produced inconsistent sample rates".into());
         }
@@ -488,8 +516,8 @@ fn merge_chapter_audio(
         .path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!("{}-chapter.wav", chapter.id));
-    write_wav(
+        .join(format!("{}-chapter.flac", chapter.id));
+    write_audio(
         &path,
         &AudioBuffer {
             samples,

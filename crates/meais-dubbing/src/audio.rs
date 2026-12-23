@@ -194,6 +194,49 @@ impl WavAudio {
     }
 }
 
+/// Decode a generated FLAC or a legacy WAV checkpoint without requiring an
+/// external decoder
+pub fn read_audio(path: impl AsRef<Path>) -> Result<WavAudio> {
+    let path = path.as_ref();
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+    {
+        read_flac(path)
+    } else {
+        read_wav(path)
+    }
+}
+
+pub fn read_flac(path: impl AsRef<Path>) -> Result<WavAudio> {
+    let path = path.as_ref();
+    let mut reader = claxon::FlacReader::open(path)
+        .map_err(|error| DubbingError::FlacDecode(format!("{}: {error}", path.display())))?;
+    let info = reader.streaminfo();
+    let bits = info.bits_per_sample;
+    if bits == 0 || bits > 32 {
+        return Err(DubbingError::FlacDecode(format!(
+            "unsupported {bits}-bit FLAC"
+        )));
+    }
+    let channels = u16::try_from(info.channels)
+        .map_err(|_| DubbingError::FlacDecode("invalid channel count".to_owned()))?;
+    let scale = (1_u64 << (bits - 1)) as f64;
+    let samples = reader
+        .samples()
+        .map(|sample| {
+            sample
+                .map(|value| (value as f64 / scale) as f32)
+                .map_err(|error| DubbingError::FlacDecode(error.to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(WavAudio {
+        samples,
+        sample_rate: info.sample_rate,
+        channels,
+    })
+}
+
 pub fn read_wav(path: impl AsRef<Path>) -> Result<WavAudio> {
     let path = path.as_ref();
     let bytes = fs::read(path)
@@ -349,6 +392,10 @@ pub fn write_wav_with_format(
     }
     fs::write(path, bytes)
         .map_err(|error| DubbingError::io(format!("writing {}", path.display()), error))
+}
+
+pub fn read_audio_range(path: impl AsRef<Path>, start_sec: f64, end_sec: f64) -> Result<WavAudio> {
+    Ok(read_audio(path)?.range(start_sec, end_sec))
 }
 
 pub fn read_wav_range(path: impl AsRef<Path>, start_sec: f64, end_sec: f64) -> Result<WavAudio> {
@@ -785,6 +832,47 @@ mod tests {
         let float = directory.path().join("stereo.wav");
         write_wav_with_format(&float, &stereo, WavSampleFormat::Float32).expect("write float");
         assert_eq!(read_wav(float).expect("read float"), stereo);
+    }
+
+    #[test]
+    fn ffmpeg_flac_intermediates_and_legacy_wavs_are_decoded() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("legacy.wav");
+        let flac = directory.path().join("intermediate.flac");
+        let audio = WavAudio::new(vec![0.0, 0.25, -0.5, 1.0], 16_000, 1).expect("audio");
+        write_wav(&source, &audio).expect("legacy WAV");
+        let conversion = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&source)
+            .args(["-c:a", "flac"])
+            .arg(&flac)
+            .output()
+            .expect("generate FLAC");
+        assert!(conversion.status.success(), "{:?}", conversion.stderr);
+        let legacy = read_audio(&source).expect("legacy WAV");
+        assert_eq!(legacy.channels, audio.channels);
+        assert_eq!(legacy.sample_rate, audio.sample_rate);
+        assert!(legacy
+            .samples
+            .iter()
+            .zip(&audio.samples)
+            .all(|(actual, expected)| (actual - expected).abs() < 0.0001));
+        let decoded = read_audio(&flac).expect("read FLAC");
+        assert_eq!(decoded.sample_rate, 16_000);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.frame_count(), audio.frame_count());
+        assert!(decoded
+            .samples
+            .iter()
+            .zip(audio.samples)
+            .all(|(actual, expected)| (actual - expected).abs() < 0.0001));
     }
 
     #[test]

@@ -523,14 +523,19 @@ impl JobsState {
         }
     }
 
-    pub fn start_dubbing(&mut self, checkpoint: PathBuf, job_id: Uuid) {
+    pub fn start_dubbing(&mut self, checkpoint: PathBuf, job_id: Uuid) -> Result<(), String> {
         if self
             .dubbing
             .progress
             .as_ref()
             .is_some_and(JobProgress::is_running)
         {
-            return;
+            return Err("A dubbing pipeline is already running".into());
+        }
+        let job =
+            meais_dubbing::DubbingJobState::load(&checkpoint).map_err(|error| error.to_string())?;
+        if job.next_pending_stage().is_none() {
+            return Err("The dubbing job is complete; there is nothing to resume".into());
         }
         let cancellation = DubbingCancellationToken::new();
         self.dubbing.cancellation = Some(cancellation);
@@ -541,6 +546,7 @@ impl JobsState {
             Instant::now(),
         ));
         self.dubbing.pending_checkpoint = Some(checkpoint);
+        Ok(())
     }
 
     pub fn cancel_dubbing(&mut self) {
@@ -775,6 +781,18 @@ impl JobsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dubbing_launch_rejects_missing_checkpoints_without_queueing_work() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut jobs = JobsState::default();
+        let error = jobs
+            .start_dubbing(directory.path().join("missing.json"), Uuid::new_v4())
+            .expect_err("missing checkpoint must be reported synchronously");
+        assert!(error.contains("missing.json"));
+        assert!(jobs.dubbing.pending_checkpoint.is_none());
+        assert!(jobs.dubbing.cancellation.is_none());
+    }
 
     #[test]
     fn image_jobs_track_start_state_and_existing_cancellation_tokens() {

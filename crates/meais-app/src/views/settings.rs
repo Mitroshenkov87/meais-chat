@@ -138,8 +138,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
             if icon_text_button(ui, OrbIcon::Save, tr("Save session now")).clicked() {
                 action = Some(SettingsAction::SaveSession);
             }
-            if icon_text_button(ui, OrbIcon::Refresh, tr("Restore saved session")).clicked() {
+            let can_restore = can_restore_session(state.jobs.has_running_jobs());
+            if ui
+                .add_enabled_ui(can_restore, |ui| {
+                    icon_text_button(ui, OrbIcon::Refresh, tr("Restore saved session"))
+                })
+                .inner
+                .clicked()
+            {
                 action = Some(SettingsAction::RestoreSession);
+            }
+            if !can_restore {
+                ui.colored_label(
+                    WARNING,
+                    tr("Wait for running jobs to finish before restoring"),
+                );
             }
             if crate::theme::secondary_button(ui, tr("Discard saved session")).clicked() {
                 action = Some(SettingsAction::DiscardRestore);
@@ -267,6 +280,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
     action
 }
 
+pub(crate) fn can_restore_session(has_running_jobs: bool) -> bool {
+    !has_running_jobs
+}
+
 fn paths(ui: &mut egui::Ui, language: Language, paths: &MeaisPaths) {
     for (name, path) in [
         (t(language, "Home"), paths.home()),
@@ -296,4 +313,15 @@ fn swatch(ui: &mut egui::Ui, name: &str, color: Color32) {
             color.b()
         ));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_restore_session;
+
+    #[test]
+    fn restoring_is_blocked_while_jobs_can_still_write_state() {
+        assert!(can_restore_session(false));
+        assert!(!can_restore_session(true));
+    }
 }

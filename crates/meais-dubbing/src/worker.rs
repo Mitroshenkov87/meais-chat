@@ -14,7 +14,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    audio::read_wav,
+    audio::read_audio,
     config::{LanguageCode, TimeFitConfig},
     ffmpeg::ensure_ffmpeg,
     segments::{
@@ -264,7 +264,7 @@ impl DubbingWorkerBridge {
         let speaker = request.translated.speaker.clone();
         let time_fit = request.time_fit;
         let (request, stretch_rate) = tokio::task::spawn_blocking(move || {
-            let input = read_wav(&request.synthesized.audio_path)?;
+            let input = read_audio(&request.synthesized.audio_path)?;
             let input_duration_sec = input.duration_sec();
             if input_duration_sec <= 0.0 {
                 return Err(DubbingError::invalid_input(
@@ -292,7 +292,7 @@ impl DubbingWorkerBridge {
         )?;
         run_time_stretch(command, cancellation.clone()).await?;
         let output_path = request.output_path.clone();
-        let output = tokio::task::spawn_blocking(move || read_wav(output_path)).await??;
+        let output = tokio::task::spawn_blocking(move || read_audio(output_path)).await??;
         let duration_ms = (output.duration_sec() * 1_000.0).round().max(1.0) as u64;
         let end_ms = request
             .translated
@@ -498,7 +498,7 @@ mod tests {
         TimeStretchAlignResponse, TranslateRequest,
     };
     use crate::{
-        audio::{read_wav, write_wav, WavAudio},
+        audio::{read_audio, write_wav, WavAudio},
         config::{LanguageCode, TimeFitConfig},
         ffmpeg::discover_ffmpeg,
         segments::{ReferenceClip, SpeakerId, SynthesizedSegment, TranslatedSegment},
@@ -609,7 +609,7 @@ mod tests {
     ) -> (tempfile::TempDir, TimeStretchAlignResponse, WavAudio) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let input = directory.path().join("synthesized.wav");
-        let output = directory.path().join("aligned.wav");
+        let output = directory.path().join("aligned.flac");
         let samples = (0..8_000)
             .map(|index| 0.5 * (std::f32::consts::TAU * 440.0 * index as f32 / 8_000.0).sin())
             .collect();
@@ -652,7 +652,7 @@ mod tests {
             .await
             .expect("alignment");
         assert!(!directory.path().join("gpu.lock").exists());
-        let audio = read_wav(directory.path().join("aligned.wav")).expect("aligned WAV");
+        let audio = read_audio(directory.path().join("aligned.flac")).expect("aligned FLAC");
         (directory, response, audio)
     }
 
@@ -725,7 +725,7 @@ mod tests {
             assert_eq!(segment.target_end_ms, 2_000 + target_duration_ms);
             assert_eq!(segment.start_ms, 2_000);
             assert_eq!(segment.shift_ms, 0);
-            assert_eq!(segment.audio_path, directory.path().join("aligned.wav"));
+            assert_eq!(segment.audio_path, directory.path().join("aligned.flac"));
             assert_eq!(segment.translated_text, "Aligned tone");
             assert!(audio.samples.iter().any(|sample| sample.abs() > 0.1));
         }

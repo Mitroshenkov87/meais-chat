@@ -26,6 +26,11 @@ pub fn show(
 ) {
     let tr = |text| t(language, text);
     let mut action = None;
+    let running = jobs
+        .dubbing
+        .progress
+        .as_ref()
+        .is_some_and(|progress| progress.is_running());
     page_header(
         ui,
         "Movie Dubber",
@@ -73,8 +78,8 @@ pub fn show(
                 ui.add(TextEdit::singleline(&mut state.target_language).desired_width(72.0));
                 ui.end_row();
             });
-        if primary_icon_text_button(ui, OrbIcon::Play, tr("Create job plan")).clicked() {
-            action = Some(Action::Create);
+        if primary_icon_text_button(ui, OrbIcon::Play, tr("Run pipeline")).clicked() && !running {
+            action = Some(Action::Run);
         }
         CollapsingHeader::new(tr("Details")).show(ui, |ui| {
             ui.label(
@@ -178,17 +183,10 @@ pub fn show(
                     );
                 }
                 if has_job {
-                    if primary_icon_text_button(ui, OrbIcon::Play, tr("Plan resume")).clicked() {
-                        action = Some(Action::Resume);
-                    }
-                    let running = jobs
-                        .dubbing
-                        .progress
-                        .as_ref()
-                        .is_some_and(|progress| progress.is_running());
-                    if icon_text_button(ui, OrbIcon::Play, tr("Run pipeline")).clicked() && !running
+                    if resume_stage.is_none()
+                        && primary_icon_text_button(ui, OrbIcon::Play, tr("Run pipeline")).clicked()
                     {
-                        action = Some(Action::Run);
+                        action = Some(Action::Resume);
                     }
                     if icon_text_button(ui, OrbIcon::Refresh, tr("Reset job")).clicked() {
                         action = Some(Action::Reset);
@@ -243,7 +241,6 @@ pub fn show(
     transcript_editor(ui, language, state, &mut action);
     notice(ui, language, &state.notice);
     match action {
-        Some(Action::Create) => state.create_job(),
         Some(Action::InputDrop(selection)) => {
             let notice = drop_notice(language, &selection, tr("media file"));
             if let Some(path) = selection.path {
@@ -267,18 +264,10 @@ pub fn show(
         Some(Action::Load) => state.load_checkpoint(),
         Some(Action::Save) => state.save_checkpoint(),
         Some(Action::Reset) => state.create_job(),
-        Some(Action::Run) => {
-            if let Some(job) = &state.state {
-                jobs.start_dubbing(PathBuf::from(state.checkpoint_path.trim()), job.job_id);
+        Some(Action::Run) | Some(Action::Resume) => {
+            if let Err(error) = state.start_pipeline(jobs) {
+                state.notice = Some(error);
             }
-        }
-        Some(Action::Resume) => {
-            state.notice = Some(match state.resume_stage() {
-                Some(stage) => {
-                    format!("Resume plan starts at {stage:?}; completed artifacts are retained")
-                }
-                None => "The dubbing job is complete".into(),
-            });
         }
         None => {}
     }
@@ -621,7 +610,6 @@ fn transcript_editor(
 }
 
 enum Action {
-    Create,
     InputDrop(DropSelection),
     ProjectDrop(DropSelection),
     Probe,

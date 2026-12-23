@@ -4,6 +4,9 @@ import inspect
 import json
 import math
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -22,6 +25,43 @@ from _meais_models import (
     write_wav_samples,
 )
 from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker_main
+
+
+VOICE_DATASET_SUFFIXES = (".flac", ".opus", ".wav")
+
+
+def _find_ref_sample(root):
+    return next(
+        (root / f"ref_sample{suffix}" for suffix in VOICE_DATASET_SUFFIXES
+         if (root / f"ref_sample{suffix}").is_file()),
+        None,
+    )
+
+
+def _normalize_ref_audio(path, directory):
+    if path.suffix.lower() == ".wav":
+        return path
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise DomainError("FLAC and Opus voice datasets require FFmpeg")
+    output = directory / (path.stem + ".wav")
+    result = subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-i", str(path), "-vn", "-ac", "2",
+         "-ar", "24000", "-c:a", "pcm_s16le", str(output)],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode or not output.is_file():
+        raise DomainError(f"could not normalize voice sample {path}: {result.stderr.strip()}")
+    return output
+
+
+def _store_voice_reference(source, adapter_dir):
+    suffix = source.suffix.lower()
+    if suffix not in VOICE_DATASET_SUFFIXES:
+        raise DomainError(f"unsupported voice reference format: {suffix}")
+    destination = adapter_dir / f"ref_sample{suffix}"
+    shutil.copy2(source, destination)
+    return destination
 
 
 def _required_path(value, name):
@@ -144,10 +184,10 @@ def _default_reference_voice(request_id=None):
             "the base TTS model needs reference audio; install voices-ru or supply a reference audio file"
         )
     candidates = [root / "noa"] + [root / name for name in ("levi", "miriam", "natan", "rivka", "shimon")]
-    voice = next((folder for folder in candidates if (folder / "ref_sample.wav").is_file()), None)
+    voice = next((folder for folder in candidates if _find_ref_sample(folder) is not None), None)
     if voice is None:
         raise DomainError(
-            "voices-ru has no voice folder with ref_sample.wav; install voices-ru or supply a reference audio file"
+            "voices-ru has no voice folder with ref_sample FLAC/Opus/WAV; install voices-ru or supply a reference audio file"
         )
     reference_text = ""
     for name in ("voice.json", "training_meta.json"):
@@ -163,17 +203,19 @@ def _default_reference_voice(request_id=None):
             break
     if request_id is not None:
         emit_progress(request_id, 0.4, "loading_voice", f"default reference voices-ru/{voice.name}")
-    return voice / "ref_sample.wav", reference_text
+    return _find_ref_sample(voice), reference_text
 
 
 def _generate_without_reference(model, data, text, language, kwargs, request_id=None):
     model_type = _tts_model_type(model)
     if model_type == "base" and hasattr(model, "generate_voice_clone"):
         reference, reference_text = _default_reference_voice(request_id)
-        prompt = model.create_voice_clone_prompt(
-            ref_audio=str(reference), ref_text=reference_text,
-            x_vector_only_mode=not bool(reference_text),
-        )
+        with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
+            reference = _normalize_ref_audio(reference, Path(temporary))
+            prompt = model.create_voice_clone_prompt(
+                ref_audio=str(reference), ref_text=reference_text,
+                x_vector_only_mode=not bool(reference_text),
+            )
         return model.generate_voice_clone(
             text=text, language=language, voice_clone_prompt=prompt, **kwargs
         )
@@ -214,6 +256,12 @@ def _generate_tts(model, data, text, request_id=None):
     references = data.get("reference_audio") or []
     if isinstance(references, (str, Path)):
         references = [references]
+    with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
+        references = [_normalize_ref_audio(Path(path), Path(temporary)) for path in references]
+        return _generate_with_references(model, data, text, language, references, request_id)
+
+
+def _generate_with_references(model, data, text, language, references, request_id=None):
     ref_text = data.get("reference_text") or data.get("ref_text")
     kwargs = {}
     for key in ("temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens"):
@@ -236,9 +284,11 @@ def _generate_tts(model, data, text, request_id=None):
             )
         elif hasattr(model, "create_voice_clone_prompt") and data.get("voice_model_id"):
             adapter_root = resolve_model_dir(data["voice_model_id"])
-            reference = adapter_root / "ref_sample.wav"
-            if reference.is_file():
-                prompt = model.create_voice_clone_prompt(ref_audio=str(reference), ref_text=ref_text or "")
+            reference = _find_ref_sample(adapter_root)
+            if reference is not None:
+                with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
+                    reference = _normalize_ref_audio(reference, Path(temporary))
+                    prompt = model.create_voice_clone_prompt(ref_audio=str(reference), ref_text=ref_text or "")
         if prompt is None and not references:
             return _generate_without_reference(model, data, text, language, kwargs, request_id)
         return model.generate_voice_clone(
@@ -259,6 +309,23 @@ def _generated_samples(result):
     if hasattr(result, "cpu"):
         result = result.detach().float().cpu().numpy()
     return result, 24000
+
+
+def _write_synth_audio(output_path, samples, rate):
+    if output_path.suffix.lower() != ".flac":
+        return write_wav_samples(output_path, samples, rate)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise DomainError("FLAC narration intermediates require FFmpeg in the Python worker")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-f", "f32le", "-ar", str(rate),
+         "-ac", "1", "-i", "pipe:0", "-c:a", "flac", str(output_path)],
+        input=samples.astype("<f4").tobytes(), capture_output=True, check=False,
+    )
+    if result.returncode or not output_path.is_file():
+        raise DomainError(f"could not encode FLAC narration: {result.stderr.decode(errors='replace').strip()}")
+    return {"duration_ms": max(1, round(len(samples) * 1000 / rate)), "channels": 1, "sample_rate": rate}
 
 
 def synthesize(request_id, data, parameters=None):
@@ -306,7 +373,7 @@ def synthesize(request_id, data, parameters=None):
                 length = max(1, round(len(samples) / speed))
                 samples = np.interp(np.linspace(0, len(samples) - 1, length), np.arange(len(samples)), samples).astype(np.float32)
             samples = resample_samples(samples, native_rate, sample_rate)
-            audio_info = write_wav_samples(output_path, samples, sample_rate)
+            audio_info = _write_synth_audio(output_path, samples, sample_rate)
         except DomainError:
             raise
         except (Cancelled, InvalidRequest):
@@ -382,7 +449,9 @@ def accentuate(data, parameters=None):
 
 def _voice_dataset(root):
     rows = []
-    for audio in sorted(root.rglob("*.wav")):
+    for audio in sorted(
+        path for suffix in VOICE_DATASET_SUFFIXES for path in root.rglob(f"*{suffix}")
+    ):
         candidates = [audio.with_suffix(".txt"), audio.with_name(audio.name + ".txt")]
         transcript = next((path for path in candidates if path.is_file()), None)
         if transcript is not None and transcript.read_text(encoding="utf-8-sig").strip():
@@ -480,7 +549,14 @@ def _train_voice_model(request_id, data, model_id, manifest_path):
         raise DomainError("voice training requires a dataset directory")
     rows = _voice_dataset(Path(dataset).expanduser())
     if not rows:
-        raise DomainError("voice training found no WAV clips with transcripts")
+        raise DomainError("voice training found no FLAC, Opus, or WAV clips with transcripts")
+    reference_source = rows[0][0]
+    with tempfile.TemporaryDirectory(prefix="meais-books-voice-train-") as temporary:
+        rows = [(_normalize_ref_audio(path, Path(temporary)), text) for path, text in rows]
+        return _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, reference_source)
+
+
+def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, reference_source):
     model = _load_tts(model_id)
     if model is None:
         return None
@@ -554,7 +630,7 @@ def _train_voice_model(request_id, data, model_id, manifest_path):
         import shutil
 
         save_file({"speaker_embedding": centroid.astype(np.float32)}, str(adapter_dir / "speaker_centroid.safetensors"))
-        shutil.copy2(rows[0][0], adapter_dir / "ref_sample.wav")
+        _store_voice_reference(reference_source, adapter_dir)
         (adapter_dir / "training_meta.json").write_text(json.dumps({"ref_sample_text": rows[0][1], "steps": len(losses), "final_loss": losses[-1]}, ensure_ascii=False, indent=2), encoding="utf-8")
         adapter = adapter_dir / "adapter_model.safetensors"
         if not adapter.is_file():

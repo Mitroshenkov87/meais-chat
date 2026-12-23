@@ -74,8 +74,56 @@ pub fn planned_encoder(codec: VideoCodec, available: &BTreeSet<String>) -> (&'st
     };
     match select_encoder(codec, available) {
         Ok(encoder) => (encoder, true),
+        Err(_) if matches!(codec, VideoCodec::Hevc) && available.contains("libsvtav1") => {
+            ("libsvtav1", true)
+        }
         Err(_) => (preferred, false),
     }
+}
+
+/// Return the encoder to retry with when hardware initialization fails.
+/// HEVC remains an explicit option, with software AV1 as its portable fallback.
+pub fn failed_encoder_fallback(encoder: &str) -> Option<&'static str> {
+    match encoder {
+        "av1_nvenc" | "hevc_nvenc" => Some("libsvtav1"),
+        _ => None,
+    }
+}
+
+/// A tiny real encode catches a listed NVENC encoder whose driver/GPU is unusable.
+pub fn encoder_probe_command(ffmpeg: &str, encoder: &str) -> Result<Vec<String>> {
+    assert_encoder_allowed(encoder)?;
+    let mut command = strings(&[
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=size=16x16:rate=1",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+    ]);
+    command.extend(strings(&["-f", "null", "-"]));
+    Ok(command)
+}
+
+/// Replace a failed hardware encoder in a planned command. Call only after
+/// `encoder_probe_command` (or a real encode) fails.
+pub fn fallback_encoder_command(command: &mut Vec<String>) -> Result<bool> {
+    let position = command
+        .iter()
+        .position(|argument| argument == "-c:v")
+        .ok_or_else(|| ViewerError::invalid_input("encoder", "encoding command has no -c:v"))?;
+    let current = command.get(position + 1).map(String::as_str).unwrap_or("");
+    let Some(fallback) = failed_encoder_fallback(current) else {
+        return Ok(false);
+    };
+    command.extend(video_args(fallback, 20)?);
+    Ok(true)
 }
 
 pub fn encoder_pix_fmt(source_pix_fmt: &str) -> &'static str {
@@ -388,8 +436,9 @@ mod tests {
 
     use super::{
         assert_encoder_allowed, concat_list, decode_command, decode_range_command,
-        encode_chunk_command, encode_command, encoder_pix_fmt, parse_encoder_list, select_encoder,
-        Container, VideoCodec,
+        encode_chunk_command, encode_command, encoder_pix_fmt, encoder_probe_command,
+        failed_encoder_fallback, fallback_encoder_command, parse_encoder_list, planned_encoder,
+        select_encoder, Container, VideoCodec,
     };
 
     fn encoders(names: &[&str]) -> BTreeSet<String> {
@@ -414,6 +463,32 @@ mod tests {
             select_encoder(VideoCodec::Hevc, &encoders(&["hevc_nvenc"])).expect("encoder"),
             "hevc_nvenc"
         );
+    }
+
+    #[test]
+    fn failed_hardware_probes_fall_back_to_software_av1() {
+        assert_eq!(failed_encoder_fallback("av1_nvenc"), Some("libsvtav1"));
+        assert_eq!(failed_encoder_fallback("hevc_nvenc"), Some("libsvtav1"));
+        assert_eq!(failed_encoder_fallback("libsvtav1"), None);
+        assert_eq!(
+            planned_encoder(VideoCodec::Hevc, &encoders(&["libsvtav1"])),
+            ("libsvtav1", true)
+        );
+        let probe = encoder_probe_command("ffmpeg", "av1_nvenc").expect("probe command");
+        assert!(probe.windows(2).any(|part| part == ["-c:v", "av1_nvenc"]));
+        assert_eq!(probe.last().map(String::as_str), Some("-"));
+        for hardware in ["av1_nvenc", "hevc_nvenc"] {
+            let mut command =
+                encode_chunk_command("ffmpeg", hardware, "chunk.mkv", 16, 16, 24.0, "yuv420p")
+                    .expect("planned command");
+            assert!(fallback_encoder_command(&mut command).expect("fallback"));
+            let last_encoder = command
+                .iter()
+                .rposition(|part| part == "-c:v")
+                .expect("last codec");
+            assert_eq!(command[last_encoder + 1], "libsvtav1");
+            assert!(command.contains(&"-crf".into()));
+        }
     }
 
     #[test]

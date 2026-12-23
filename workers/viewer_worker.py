@@ -275,6 +275,55 @@ def _probe_video(path):
     return int(stream["width"]), int(stream["height"]), fps, float(stream.get("duration") or 0.0)
 
 
+def _video_encoder_probe(encoder, ffmpeg="ffmpeg"):
+    completed = subprocess.run(
+        [
+            ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=16x16:r=1",
+            "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
+        ],
+        check=False,
+        capture_output=True,
+    )
+    return completed.returncode == 0
+
+
+def _available_video_encoders(ffmpeg="ffmpeg"):
+    completed = subprocess.run(
+        [ffmpeg, "-hide_banner", "-encoders"], check=True, capture_output=True, text=True
+    )
+    return {
+        columns[1].lower()
+        for line in completed.stdout.splitlines()
+        if len(columns := line.split()) > 1
+    }
+
+
+def select_video_encoder(codec="av1", available=None, probe=_video_encoder_probe):
+    """Select a usable encoder, preferring AV1 hardware and falling back to SVT-AV1."""
+    codec = str(codec).strip().lower()
+    if codec not in ("av1", "hevc"):
+        raise InvalidRequest("video_codec must be av1 or hevc")
+    if available is None:
+        available = _available_video_encoders()
+    available = {str(name).strip().lower() for name in available}
+    if codec == "hevc" and "hevc_nvenc" in available and probe("hevc_nvenc"):
+        return "hevc_nvenc"
+    if "av1_nvenc" in available and probe("av1_nvenc"):
+        return "av1_nvenc"
+    if "libsvtav1" in available:
+        return "libsvtav1"
+    requested = "hevc_nvenc or an AV1 fallback" if codec == "hevc" else "av1_nvenc or libsvtav1"
+    raise DomainError(f"this ffmpeg cannot export the requested video; install {requested}")
+
+
+def _video_encoder_args(encoder):
+    if encoder in ("av1_nvenc", "hevc_nvenc"):
+        return ["-c:v", encoder, "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "20"]
+    if encoder == "libsvtav1":
+        return ["-c:v", encoder, "-preset", "8", "-crf", "20"]
+    raise DomainError(f"unsupported video encoder: {encoder}")
+
+
 def _restore_video(request_id, data, infer, mode):
     import numpy as np
 
@@ -283,9 +332,10 @@ def _restore_video(request_id, data, infer, mode):
     width, height, fps, duration = _probe_video(source)
     decoder = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(source), "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    encoder_name = select_video_encoder(data.get("video_codec", "av1"))
     encoder_command = [
         "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0",
-        "-i", str(source), "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "copy", "-shortest", str(destination),
+        "-i", str(source), "-map", "0:v:0", "-map", "1:a:0?", *_video_encoder_args(encoder_name), "-pix_fmt", "yuv420p", "-c:a", "copy", "-shortest", str(destination),
     ]
     encoder = subprocess.Popen(encoder_command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
     frame_size = width * height * 3
@@ -326,7 +376,7 @@ def _restore_video(request_id, data, infer, mode):
         decoder.wait()
         encoder.wait()
         raise
-    return width, height, round(frame_count * 1000 / fps) if fps else round(duration * 1000), mode
+    return width, height, round(frame_count * 1000 / fps) if fps else round(duration * 1000), mode | {"video_encoder": encoder_name}
 
 
 def _real_clarity(request_id, data, model_id, media_kind):

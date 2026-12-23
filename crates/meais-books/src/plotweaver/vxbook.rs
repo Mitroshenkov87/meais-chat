@@ -461,14 +461,24 @@ pub fn write_vxbook(path: impl AsRef<Path>, document: &Vxbook) -> Result<()> {
         ("book.md".into(), book.into_bytes()),
         ("speakers.json".into(), render_speakers(&people)),
     ];
+    let detected_cover;
+    let cover = if let Some(cover) = &document.cover {
+        Some(cover.as_slice())
+    } else {
+        detected_cover =
+            super::cover::detect_cover(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        detected_cover.as_ref().map(|(bytes, _)| bytes.as_slice())
+    };
     let note = render_note(&document.synopsis);
     if let Some(note) = &note {
         members.push(("notes/synopsis.md".into(), note.clone()));
     }
-    if let Some(cover) = &document.cover {
-        if !cover.is_empty() {
-            members.push(("cover.avif".into(), cover.clone()));
-        }
+    let webp_cover = cover
+        .filter(|cover| !cover.is_empty())
+        .map(crate::plotweaver::cover::cover_for_epub)
+        .transpose()?;
+    if let Some(cover) = &webp_cover {
+        members.push(("cover.webp".into(), cover.clone()));
     }
     let created = if document.created.is_empty() {
         even_utc_now()
@@ -491,12 +501,8 @@ pub fn write_vxbook(path: impl AsRef<Path>, document: &Vxbook) -> Result<()> {
     if note.is_some() {
         manifest["notes"] = json!(["notes/synopsis.md"]);
     }
-    if document
-        .cover
-        .as_ref()
-        .is_some_and(|cover| !cover.is_empty())
-    {
-        manifest["cover"] = json!("cover.avif");
+    if webp_cover.is_some() {
+        manifest["cover"] = json!("cover.webp");
     }
     pack_vxbook(path, &manifest, &members)?;
     let errors = validate_vxbook(path)
@@ -1044,7 +1050,7 @@ fn member_rank(name: &str) -> (usize, &str) {
         "cast.json" => (4, name),
         "sound.json" => (5, name),
         "sound-cast.json" => (6, name),
-        "cover.avif" | "cover.jpg" => (7, name),
+        "cover.webp" | "cover.avif" | "cover.jpg" | "cover.png" => (7, name),
         name if name.starts_with("notes/") => (8, name),
         "narration.json" => (10, name),
         _ => (9, name),
@@ -1160,7 +1166,7 @@ fn read_members(path: &Path) -> Result<ArchiveRead> {
 fn entry_cap(name: &str) -> u64 {
     match name {
         "book.md" => MAX_BOOK,
-        "cover.avif" | "cover.jpg" => MAX_COVER,
+        "cover.webp" | "cover.avif" | "cover.jpg" | "cover.png" => MAX_COVER,
         name if name.starts_with("notes/") && name.ends_with(".md") => MAX_NOTE,
         name if name.ends_with(".json") => MAX_JSON,
         _ => MAX_BOOK,
@@ -1345,7 +1351,7 @@ fn check_manifest_shape(
             "chapters must list at least one chapter",
         ));
     }
-    let covers = ["cover.avif", "cover.jpg"]
+    let covers = ["cover.webp", "cover.avif", "cover.jpg", "cover.png"]
         .into_iter()
         .filter(|name| members.contains_key(*name))
         .collect::<Vec<_>>();

@@ -31,6 +31,19 @@ pub enum ModelCardAction {
     CancelDownload(Uuid),
 }
 
+pub(crate) fn resolve_model_card_action(
+    select_clicked: bool,
+    action: Option<ModelCardAction>,
+) -> Option<ModelCardAction> {
+    match action {
+        download @ Some(ModelCardAction::Download(_)) => download,
+        cancel @ Some(ModelCardAction::CancelDownload(_)) => cancel,
+        Some(ModelCardAction::Select) => Some(ModelCardAction::Select),
+        None if select_clicked => Some(ModelCardAction::Select),
+        None => None,
+    }
+}
+
 pub fn model_card(
     ui: &mut Ui,
     language: Language,
@@ -113,10 +126,7 @@ pub fn model_card(
                 }
             }
         });
-    if output.response.interact(Sense::click()).clicked() && action.is_none() {
-        action = Some(ModelCardAction::Select);
-    }
-    action
+    resolve_model_card_action(output.response.interact(Sense::click()).clicked(), action)
 }
 
 pub fn fit_badge(ui: &mut Ui, language: Language, fit: ModelFit) {
@@ -138,4 +148,30 @@ pub fn fit_badge(ui: &mut Ui, language: Language, fit: ModelFit) {
                     .color(color),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_model_card_action;
+    use crate::ui::ModelCardAction;
+
+    #[test]
+    fn model_row_actions_are_not_replaced_by_row_selection() {
+        let download = Some(ModelCardAction::Download("av1-model".into()));
+        assert_eq!(
+            resolve_model_card_action(true, download).expect("download"),
+            ModelCardAction::Download("av1-model".into())
+        );
+        let id = uuid::Uuid::new_v4();
+        let cancel = Some(ModelCardAction::CancelDownload(id));
+        assert_eq!(
+            resolve_model_card_action(true, cancel).expect("cancel"),
+            ModelCardAction::CancelDownload(id)
+        );
+        assert_eq!(
+            resolve_model_card_action(true, None).expect("select"),
+            ModelCardAction::Select
+        );
+        assert!(resolve_model_card_action(false, None).is_none());
+    }
 }

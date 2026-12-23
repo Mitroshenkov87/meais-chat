@@ -669,13 +669,36 @@ impl DubbingViewState {
     }
 
     pub fn save_checkpoint(&mut self) {
-        let Some(state) = &self.state else {
-            return;
-        };
-        match state.save(self.checkpoint_path.trim()) {
-            Ok(()) => self.notice = Some("Checkpoint saved".into()),
-            Err(error) => self.notice = Some(error.to_string()),
+        match self.persist_checkpoint() {
+            Ok(_) => self.notice = Some("Checkpoint saved".into()),
+            Err(error) => self.notice = Some(error),
         }
+    }
+
+    pub fn persist_checkpoint(&self) -> Result<PathBuf, String> {
+        let job = self
+            .state
+            .as_ref()
+            .ok_or_else(|| "Create or load a dubbing job first".to_owned())?;
+        let path = PathBuf::from(self.checkpoint_path.trim());
+        job.save(&path).map_err(|error| error.to_string())?;
+        Ok(path)
+    }
+
+    pub fn start_pipeline(&mut self, jobs: &mut crate::jobs::JobsState) -> Result<String, String> {
+        if self.state.is_none() {
+            self.create_job();
+        }
+        let Some(job_id) = self.state.as_ref().map(|job| job.job_id) else {
+            return Err(self
+                .notice
+                .clone()
+                .unwrap_or_else(|| "Create or load a dubbing job first".into()));
+        };
+        self.persist_checkpoint()
+            .and_then(|checkpoint| jobs.start_dubbing(checkpoint, job_id))?;
+        self.notice = Some("Dubbing pipeline started".into());
+        Ok(job_id.to_string())
     }
 
     pub fn resume_stage(&self) -> Option<PipelineStage> {
@@ -758,6 +781,41 @@ mod live_execution_tests {
         jobs.cancel_books();
         assert!(jobs
             .books
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled()));
+    }
+
+    #[test]
+    fn dubbing_launch_persists_a_new_job_before_execution() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = DubbingViewState {
+            input_path: directory.path().join("source.mkv").display().to_string(),
+            output_path: directory.path().join("dubbed.mkv").display().to_string(),
+            work_dir: directory.path().join("work").display().to_string(),
+            ..DubbingViewState::default()
+        };
+        let mut jobs = crate::jobs::JobsState::default();
+        let id = state
+            .start_pipeline(&mut jobs)
+            .expect("start real pipeline");
+        assert!(jobs
+            .dubbing
+            .progress
+            .as_ref()
+            .is_some_and(crate::ui::JobProgress::is_running));
+        assert_eq!(
+            state
+                .state
+                .as_ref()
+                .map(|job| job.job_id.to_string())
+                .as_deref(),
+            Some(id.as_str())
+        );
+        assert!(state.start_pipeline(&mut jobs).is_err());
+        jobs.cancel_dubbing();
+        assert!(jobs
+            .dubbing
             .cancellation
             .as_ref()
             .is_some_and(|token| token.is_cancelled()));

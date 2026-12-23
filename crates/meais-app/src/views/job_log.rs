@@ -19,12 +19,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     ui.add_space(SPACE_2);
     let mut clear = false;
     let mut retry = None;
+    let mut copy = false;
     ui.horizontal(|ui| {
         ui.label(format!(
             "{}: {}",
             tr("Saved entries"),
             state.jobs.history.len()
         ));
+        if !state.jobs.history.is_empty() && secondary_button(ui, tr("Copy history")).clicked() {
+            copy = true;
+        }
         if !state.jobs.history.is_empty() && secondary_button(ui, tr("Clear history")).clicked() {
             clear = true;
         }
@@ -117,6 +121,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.add_space(SPACE_2);
             }
         });
+    if copy {
+        match history_json(&state.jobs.history) {
+            Ok(json) => {
+                ui.ctx().copy_text(json);
+                state.toast("Job history copied");
+            }
+            Err(error) => state.error_toast(error.to_string()),
+        }
+    }
     if clear {
         if let Err(error) = state.jobs.clear_history() {
             state.error_toast(error.to_string());
@@ -134,4 +147,36 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     }
     ui.add_space(SPACE_3);
+}
+
+fn history_json(
+    history: &[meais_core::job_history::JobHistoryEntry],
+) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(history)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_json;
+    use chrono::Utc;
+    use meais_core::job_history::{JobHistoryEntry, JobHistoryStatus};
+    use serde_json::json;
+
+    #[test]
+    fn copied_job_history_contains_diagnostics_and_outputs() {
+        let mut entry = JobHistoryEntry::new(
+            "job-7",
+            "viewer",
+            "Enlarge",
+            JobHistoryStatus::Failed,
+            Utc::now(),
+            json!({"format":"webp"}),
+        );
+        entry.error = Some("failed".into());
+        entry.hint = Some("retry".into());
+        entry.output_paths.push("result.webp".into());
+        let json = history_json(&[entry]).expect("serialize history");
+        assert!(json.contains("failed") && json.contains("retry"));
+        assert!(json.contains("result.webp") && json.contains("webp"));
+    }
 }

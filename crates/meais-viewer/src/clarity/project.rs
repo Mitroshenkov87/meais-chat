@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
+use image::ImageFormat;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -31,7 +32,8 @@ const MAX_DEPTH: usize = 32;
 const MANIFEST: &str = "manifest.json";
 const SETTINGS: &str = "settings.json";
 const RESUME: &str = "resume.json";
-const THUMB: &str = "thumb.png";
+const THUMB: &str = "thumb.webp";
+const LEGACY_THUMB: &str = "thumb.png";
 const MIME_NAME: &str = "mimetype";
 
 #[derive(Debug, Clone)]
@@ -609,8 +611,10 @@ pub fn save_project(
     let settings_bytes = dump(&Value::Object(settings_raw))?;
     let resume_bytes = dump(&Value::Object(resume_raw))?;
     let stored_thumb = thumb
-        .map(<[u8]>::to_vec)
-        .or_else(|| previous.and_then(|project| project.thumb.clone()));
+        .or_else(|| previous.and_then(|project| project.thumb.as_deref()))
+        .map(|bytes| encode_thumbnail(bytes).map_err(|error| error.to_string()))
+        .transpose()
+        .map_err(project_error)?;
     let extras = previous
         .map(|project| project.extras.clone())
         .unwrap_or_default();
@@ -646,6 +650,12 @@ pub fn save_project(
     load_project(&path)
 }
 
+fn encode_thumbnail(bytes: &[u8]) -> image::ImageResult<Vec<u8>> {
+    let mut encoded = Cursor::new(Vec::new());
+    image::load_from_memory(bytes)?.write_to(&mut encoded, ImageFormat::WebP)?;
+    Ok(encoded.into_inner())
+}
+
 fn creator(previous: Option<&Project>) -> Value {
     previous
         .and_then(|project| project.manifest.get("created_by"))
@@ -668,7 +678,10 @@ fn dump(value: &Value) -> Result<Vec<u8>> {
 }
 
 fn reserved(name: &str) -> bool {
-    matches!(name, MIME_NAME | MANIFEST | SETTINGS | RESUME | THUMB)
+    matches!(
+        name,
+        MIME_NAME | MANIFEST | SETTINGS | RESUME | THUMB | LEGACY_THUMB
+    )
 }
 
 fn write_archive(path: &Path, entries: &[(String, Vec<u8>, bool)]) -> Result<()> {
@@ -739,11 +752,12 @@ pub fn load_project(path: &Path) -> Result<Project> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let thumb = if payloads.contains_key(THUMB) {
-        checked.get(THUMB).cloned()
+    let thumb_name = if payloads.contains_key(THUMB) {
+        Some(THUMB)
     } else {
-        None
+        payloads.contains_key(LEGACY_THUMB).then_some(LEGACY_THUMB)
     };
+    let thumb = thumb_name.and_then(|name| checked.get(name).cloned());
     let extras = checked
         .into_iter()
         .filter(|(name, _)| !reserved(name))
@@ -962,10 +976,11 @@ impl<'de> Visitor<'de> for StrictVisitor {
 mod tests {
     use super::{
         load_project, load_recent, parse_format_version, read_json_object, remember_recent,
-        safe_entry_name, save_project, MIME,
+        safe_entry_name, save_project, LEGACY_THUMB, MIME, THUMB,
     };
     use crate::clarity::pipeline::Settings;
     use serde_json::json;
+    use std::io::Write;
 
     #[test]
     fn project_round_trip_preserves_unknown_fields() {
@@ -979,13 +994,21 @@ mod tests {
             sharpen: 0.1,
             ..Settings::default()
         };
+        let thumbnail = {
+            let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([32, 64, 128, 255]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .expect("thumbnail");
+            bytes.into_inner()
+        };
         let mut first = save_project(
             &path,
             &source,
             &settings,
             Some(&destination),
             None,
-            Some(b"\x89PNG\r\n"),
+            Some(&thumbnail),
             false,
             None,
         )
@@ -1009,7 +1032,75 @@ mod tests {
         assert_eq!(loaded.manifest["created_by"]["app"], "MEAIS Clarity");
         assert_eq!(loaded.settings_raw["custom"]["keep"], true);
         assert_eq!(loaded.resume["note"], "journal");
-        assert_eq!(loaded.thumb.as_deref(), Some(&b"\x89PNG\r\n"[..]));
+        assert_eq!(loaded.thumb.as_deref(), first.thumb.as_deref());
+        assert_eq!(&loaded.thumb.as_deref().expect("thumbnail")[..4], b"RIFF");
+        assert!(loaded.manifest["files"]["thumb.webp"]["size"].is_u64());
+
+        // A legacy archive remains readable and is migrated on the next save.
+        let legacy_path = directory.path().join("legacy.vxclarity");
+        let mut source_archive =
+            zip::ZipArchive::new(std::fs::File::open(&path).expect("open current archive"))
+                .expect("current archive");
+        let mut legacy_archive = zip::ZipWriter::new(
+            std::fs::File::create(&legacy_path).expect("create legacy archive"),
+        );
+        let mut legacy_manifest = loaded.manifest.clone();
+        legacy_manifest["files"]
+            .as_object_mut()
+            .expect("file manifest")
+            .remove(THUMB)
+            .expect("WebP manifest entry");
+        legacy_manifest["files"][LEGACY_THUMB] = serde_json::json!({
+            "sha256": super::sha256(&thumbnail),
+            "size": thumbnail.len(),
+        });
+        let mut manifest_bytes = Vec::new();
+        serde_json::to_writer_pretty(&mut manifest_bytes, &legacy_manifest)
+            .expect("serialize legacy manifest");
+        for index in 0..source_archive.len() {
+            let mut member = source_archive.by_index(index).expect("archive member");
+            let member_name = member.name().expect("legacy member name").into_owned();
+            let name = if member_name == THUMB {
+                LEGACY_THUMB
+            } else {
+                &member_name
+            };
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(member.compression())
+                .unix_permissions(0o644);
+            legacy_archive.start_file(name, options).expect("copy name");
+            if member_name == "manifest.json" {
+                legacy_archive
+                    .write_all(&manifest_bytes)
+                    .expect("legacy manifest");
+            } else if member_name == THUMB {
+                legacy_archive
+                    .write_all(&thumbnail)
+                    .expect("legacy PNG thumbnail");
+            } else {
+                std::io::copy(&mut member, &mut legacy_archive).expect("copy member");
+            }
+        }
+        legacy_archive.finish().expect("finish legacy archive");
+        std::fs::rename(&legacy_path, &path).expect("legacy archive");
+        let migrated = load_project(&path).expect("legacy thumbnail");
+        assert_eq!(
+            migrated.thumb.as_deref().expect("thumbnail").get(..4),
+            Some(b"\x89PNG".as_slice())
+        );
+        let resaved = save_project(
+            &path,
+            &source,
+            &migrated.settings,
+            migrated.destination.as_deref(),
+            Some(&migrated.resume),
+            None,
+            false,
+            Some(&migrated),
+        )
+        .expect("migrate legacy thumbnail");
+        assert!(resaved.manifest["files"].get("thumb.webp").is_some());
+        assert!(resaved.manifest["files"].get("thumb.png").is_none());
         assert_eq!(loaded.source, source.canonicalize().ok());
         assert!(loaded.manifest["x_clarity"]["video"]["head_sha256"]
             .as_str()

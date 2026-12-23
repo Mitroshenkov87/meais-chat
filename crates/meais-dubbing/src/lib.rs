@@ -1,5 +1,6 @@
 pub mod actor_voice;
 pub mod audio;
+pub mod cleanup;
 pub mod config;
 pub mod error;
 pub mod ffmpeg;

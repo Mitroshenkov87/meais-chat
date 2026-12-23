@@ -155,17 +155,7 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 8 => EnlargeScale::X8,
                 _ => anyhow::bail!("Enlarge scale must be 4 or 8"),
             };
-            let output_format = match output
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "png" => EnlargeOutputFormat::Png,
-                "avif" => EnlargeOutputFormat::Avif,
-                _ => anyhow::bail!("Enlarge output must end in .png or .avif"),
-            };
+            let output_format = enlarge_output_format(&output)?;
             let request = EnlargeRequest {
                 model_id,
                 input_path: input,
@@ -248,6 +238,22 @@ pub async fn run(args: ViewerArgs, paths: &MeaisPaths, json_output: bool) -> Res
     }
 }
 
+pub(crate) fn enlarge_output_format(path: &std::path::Path) -> Result<EnlargeOutputFormat> {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "webp" => Ok(EnlargeOutputFormat::Webp),
+        "png" => Ok(EnlargeOutputFormat::Png),
+        "avif" => Ok(EnlargeOutputFormat::Avif),
+        "jpg" | "jpeg" => Ok(EnlargeOutputFormat::Jpeg),
+        _ => anyhow::bail!("Enlarge output must end in .webp, .avif, .png, .jpg, or .jpeg"),
+    }
+}
+
 fn parse_overwrite(value: &str) -> Result<OverwritePolicy> {
     match value.trim().to_ascii_lowercase().as_str() {
         "error" => Ok(OverwritePolicy::Error),
@@ -255,5 +261,34 @@ fn parse_overwrite(value: &str) -> Result<OverwritePolicy> {
         "replace" => Ok(OverwritePolicy::Replace),
         "rename" => Ok(OverwritePolicy::Rename),
         _ => anyhow::bail!("overwrite must be error, skip, replace, or rename"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::enlarge_output_format;
+    use meais_viewer::EnlargeOutputFormat;
+
+    #[test]
+    fn enlarge_accepts_webp_and_existing_formats_case_insensitively() {
+        for (name, expected) in [
+            ("image.webp", EnlargeOutputFormat::Webp),
+            ("image.WEBP", EnlargeOutputFormat::Webp),
+            ("image.avif", EnlargeOutputFormat::Avif),
+            ("image.png", EnlargeOutputFormat::Png),
+            ("image.jpg", EnlargeOutputFormat::Jpeg),
+            ("image.jpeg", EnlargeOutputFormat::Jpeg),
+        ] {
+            assert_eq!(
+                enlarge_output_format(Path::new(name)).expect("supported format"),
+                expected
+            );
+        }
+        let error = enlarge_output_format(Path::new("image.bmp"))
+            .expect_err("invalid extension")
+            .to_string();
+        assert!(error.contains(".webp") && error.contains(".avif") && error.contains(".png"));
     }
 }

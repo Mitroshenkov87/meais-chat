@@ -9,8 +9,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::audiobook::audio::{
-    inspect_audio, read_wav, read_wav_bytes, trim_silence_detailed, write_wav, AudioBuffer,
-    TrimConfig,
+    inspect_audio, read_audio, trim_silence_detailed, write_audio, AudioBuffer, TrimConfig,
 };
 use crate::audiobook::chunking::{chunk_paragraphs_with_limits, ChunkLimits, PauseSettings};
 use crate::audiobook::model::{detect_text_language, Chapter};
@@ -106,8 +105,8 @@ impl NarrationCache {
         hex::encode(hasher.finalize())
     }
 
-    pub fn wav_path(&self, key: &str) -> PathBuf {
-        self.root.join("chunks").join(format!("{key}.wav"))
+    pub fn path(&self, key: &str) -> PathBuf {
+        self.root.join("chunks").join(format!("{key}.flac"))
     }
 
     pub fn manifest_path(&self, key: &str) -> PathBuf {
@@ -116,7 +115,14 @@ impl NarrationCache {
 
     pub fn get(&self, text: &str, settings: &NarrationSettings) -> Option<PathBuf> {
         let key = Self::key(text, settings);
-        self.valid_entry(&key).map(|_| self.wav_path(&key))
+        self.valid_entry(&key).map(|_| {
+            let path = self.path(&key);
+            if path.is_file() {
+                path
+            } else {
+                path.with_extension("wav")
+            }
+        })
     }
 
     pub fn valid_entry(&self, key: &str) -> Option<CacheManifest> {
@@ -125,12 +131,17 @@ impl NarrationCache {
         if manifest.version != 1 || manifest.key != key {
             return None;
         }
-        let path = self.wav_path(key);
-        let bytes = fs::read(path).ok()?;
+        let flac = self.path(key);
+        let path = if flac.is_file() {
+            flac
+        } else {
+            flac.with_extension("wav")
+        };
+        let bytes = fs::read(&path).ok()?;
         if hex::encode(Sha256::digest(&bytes)) != manifest.wav_sha256 {
             return None;
         }
-        let audio = read_wav_bytes(&bytes).ok()?;
+        let audio = read_audio(&path).ok()?;
         if audio.frame_count() == 0
             || audio.sample_rate != manifest.sample_rate
             || audio.channels != manifest.channels
@@ -142,12 +153,15 @@ impl NarrationCache {
 
     pub fn store(&self, text: &str, settings: &NarrationSettings, wav: &Path) -> Result<PathBuf> {
         let key = Self::key(text, settings);
-        let destination = self.wav_path(&key);
+        let destination = self.path(&key);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
         }
-        if wav != destination {
+        if wav.extension().is_some_and(|extension| extension == "wav") && wav != destination {
+            let audio = read_audio(wav)?;
+            write_audio(&destination, &audio)?;
+        } else if wav != destination {
             fs::copy(wav, &destination).map_err(|error| {
                 BooksError::io(format!("caching {}", destination.display()), error)
             })?;
@@ -262,10 +276,12 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
         let key = NarrationCache::key(&chunk.text, &settings);
         if cache.valid_entry(&key).is_some() {
             cached += 1;
-            paths.push(cache.wav_path(&key));
+            paths.push(cache.get(&chunk.text, &settings).ok_or_else(|| {
+                BooksError::InvalidState("validated narration cache entry disappeared".into())
+            })?);
             continue;
         }
-        let path = cache.wav_path(&key);
+        let path = cache.path(&key);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
@@ -308,13 +324,13 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
 }
 
 fn join_narration_chunks(paths: &[PathBuf], pauses: &[u64], output: &Path) -> Result<AudioBuffer> {
-    let first = read_wav(&paths[0])?;
+    let first = read_audio(&paths[0])?;
     let sample_rate = first.sample_rate;
     let channels = first.channels;
     let mut output_audio = AudioBuffer::silence(0, sample_rate, channels);
     let mut trailing_frames = 0;
     for (index, path) in paths.iter().enumerate() {
-        let trimmed = trim_silence_detailed(&read_wav(path)?, TrimConfig::default())?;
+        let trimmed = trim_silence_detailed(&read_audio(path)?, TrimConfig::default())?;
         if index > 0 {
             let wanted = (u128::from(sample_rate) * u128::from(pauses[index - 1]) / 1_000) as usize;
             let missing = wanted.saturating_sub(trailing_frames + trimmed.leading_frames);
@@ -326,7 +342,7 @@ fn join_narration_chunks(paths: &[PathBuf], pauses: &[u64], output: &Path) -> Re
         trailing_frames = trimmed.trailing_frames;
         output_audio.samples.extend(trimmed.audio.samples);
     }
-    write_wav(output, &output_audio)?;
+    write_audio(output, &output_audio)?;
     Ok(output_audio)
 }
 
@@ -356,7 +372,7 @@ mod tests {
                     request.sample_rate,
                     1,
                 )?;
-                write_wav(request.output_path, &audio)
+                write_audio(request.output_path, &audio)
             })
         }
     }
@@ -373,7 +389,7 @@ mod tests {
         let fake = FakeSynthesizer {
             calls: AtomicUsize::new(0),
         };
-        let output = directory.join("chapter.wav");
+        let output = directory.join("chapter.flac");
         let first = narrate_chapter_with(
             &chapter,
             &cache,
@@ -399,7 +415,52 @@ mod tests {
         assert_eq!(second.cached_chunks, first.chunk_count);
         assert_eq!(second.synthesized_chunks, 0);
         assert_eq!(fake.calls.load(Ordering::SeqCst), calls);
-        assert!(read_wav(&output).unwrap().frame_count() > 0);
+        assert!(read_audio(&output).unwrap().frame_count() > 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cache_resumes_valid_legacy_wav_chunks() {
+        let directory =
+            std::env::temp_dir().join(format!("meais-narration-legacy-{}", Uuid::new_v4()));
+        let cache = NarrationCache::new(directory.join("cache"));
+        let settings = NarrationSettings::new(Uuid::new_v4(), "test-model");
+        let key = NarrationCache::key("A paragraph.", &settings);
+        let chunk = directory.join("chunk.wav");
+        crate::audiobook::audio::write_wav(&chunk, &AudioBuffer::silence(100, 24_000, 1)).unwrap();
+        cache.store("A paragraph.", &settings, &chunk).unwrap();
+        let stored = cache.path(&key);
+        let legacy = stored.with_extension("wav");
+        let bytes = fs::read(&stored).unwrap();
+        fs::remove_file(&stored).unwrap();
+        fs::write(&legacy, &bytes).unwrap();
+        let manifest_path = cache.manifest_path(&key);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["wav_sha256"] = serde_json::Value::String(hex::encode(Sha256::digest(&bytes)));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cache.valid_entry(&key).is_none(),
+            "a WAV header cannot masquerade as FLAC"
+        );
+        fs::remove_file(&legacy).unwrap();
+        crate::audiobook::audio::write_wav(&legacy, &AudioBuffer::silence(100, 24_000, 1)).unwrap();
+        assert!(
+            cache.valid_entry(&key).is_none(),
+            "a stale checksum must still be checked"
+        );
+        manifest["wav_sha256"] =
+            serde_json::Value::String(hex::encode(Sha256::digest(fs::read(&legacy).unwrap())));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache.get("A paragraph.", &settings).unwrap(), legacy);
         fs::remove_dir_all(directory).unwrap();
     }
 

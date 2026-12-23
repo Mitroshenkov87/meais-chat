@@ -10,6 +10,9 @@ authors.workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+claxon.workspace = true
+image.workspace = true
+flacenc.workspace = true
 hex.workspace = true
 meais-chat-engine.workspace = true
 meais-core.workspace = true

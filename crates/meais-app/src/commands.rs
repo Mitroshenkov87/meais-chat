@@ -524,7 +524,7 @@ impl AppState {
                 }
                 let id = uuid::Uuid::new_v4();
                 self.jobs
-                    .start_dubbing(PathBuf::from(self.dubbing.checkpoint_path.trim()), id);
+                    .start_dubbing(PathBuf::from(self.dubbing.checkpoint_path.trim()), id)?;
                 self.active_tab = StudioTab::Dubbing;
                 Ok(id.to_string())
             }
@@ -611,11 +611,8 @@ impl AppState {
             }
             AppAction::CancelVoice => self.jobs.cancel_voice(),
             AppAction::StartDubbing => {
-                if let Some(job) = &self.dubbing.state {
-                    self.jobs.start_dubbing(
-                        PathBuf::from(self.dubbing.checkpoint_path.trim()),
-                        job.job_id,
-                    );
+                if let Err(error) = self.dubbing.start_pipeline(&mut self.jobs) {
+                    self.dubbing.notice = Some(error);
                 }
             }
             AppAction::CancelDubbing => self.jobs.cancel_dubbing(),
@@ -653,6 +650,18 @@ fn parse_job_parameters<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_keeps_unrelated_commands_out_of_results() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = AppState::new(meais_core::MeaisPaths::from_home(directory.path()));
+        let commands = available_commands(&state);
+        let filtered = filter_commands(&commands, "model manager");
+        assert!(!filtered.is_empty());
+        assert!(filtered
+            .iter()
+            .all(|command| command.action == AppAction::ToggleModels));
+    }
 
     #[test]
     fn model_forge_retry_uses_the_existing_age_validation() {

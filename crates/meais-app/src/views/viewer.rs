@@ -3,7 +3,9 @@ use meais_viewer::browser::{SortDirection, SortOrder};
 use meais_viewer::formats::MediaFormat;
 use meais_viewer::handoff::{ViewerHandoff, ViewerHandoffTarget};
 use meais_viewer::viewport::{CompareMode, ShortcutAction};
-use meais_viewer::{ClarityLimits, EnlargeOutputFormat, EnlargeScale, ProvenanceStatus};
+use meais_viewer::{
+    ClarityLimits, ClarityMediaKind, EnlargeOutputFormat, EnlargeScale, ProvenanceStatus,
+};
 
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
@@ -589,16 +591,18 @@ fn inspector(
                     ComboBox::from_id_salt("enlarge-format")
                         .selected_text(format!("{:?}", state.enlarge_format))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.enlarge_format,
-                                EnlargeOutputFormat::Png,
-                                "PNG",
-                            );
-                            ui.selectable_value(
-                                &mut state.enlarge_format,
+                            for format in [
+                                EnlargeOutputFormat::Webp,
                                 EnlargeOutputFormat::Avif,
-                                "AVIF",
-                            );
+                                EnlargeOutputFormat::Png,
+                                EnlargeOutputFormat::Jpeg,
+                            ] {
+                                ui.selectable_value(
+                                    &mut state.enlarge_format,
+                                    format,
+                                    format.extension().to_ascii_uppercase(),
+                                );
+                            }
                         });
                 });
                 if icon_text_button(ui, OrbIcon::Play, tr("Enlarge")).clicked() {
@@ -633,6 +637,22 @@ fn inspector(
                         .range(0.0..=ClarityLimits::STRICT.max_sharpen_strength)
                         .fixed_decimals(2),
                 );
+                if matches!(state.clarity.media_kind, ClarityMediaKind::Video) {
+                    ComboBox::from_id_salt("clarity-video-codec")
+                        .selected_text(format!("{:?}", state.clarity.video_codec))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.clarity.video_codec,
+                                meais_viewer::clarity::encode::VideoCodec::Av1,
+                                tr("AV1 (auto hardware / SVT fallback)"),
+                            );
+                            ui.selectable_value(
+                                &mut state.clarity.video_codec,
+                                meais_viewer::clarity::encode::VideoCodec::Hevc,
+                                tr("HEVC (fast NVENC / AV1 fallback)"),
+                            );
+                        });
+                }
                 ui.checkbox(&mut state.clarity.preserve_grain, tr("Preserve grain"));
                 ui.label(
                     RichText::new(format!(
