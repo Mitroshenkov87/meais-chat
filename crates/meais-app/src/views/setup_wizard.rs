@@ -323,6 +323,9 @@ fn downloads_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardU
         tr("Downloads"),
         Some(tr("Nothing downloads until you press Download. Every transfer is cancellable, and Skip is always available.")),
     );
+    if state.wizard.plan_loading {
+        ui.spinner();
+    }
     for model in &state.wizard.models {
         show_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {

@@ -31,8 +31,9 @@ use meais_core::gpu_lock::{GpuLock, GpuLockQueueState};
 use meais_core::hardware::HardwareProfile;
 use meais_core::license_gate::LicenseGate;
 use meais_core::mdl::{
-    huggingface_search_url, parse_huggingface_models, DownloadJob, HuggingFaceModel,
-    InstalledModel, ModelCatalog, ModelStore, SafetyPolicy, SuiteCatalog, HF_SEARCH_LIMIT,
+    huggingface_search_url, parse_huggingface_models, verify_file_sha256, DownloadJob,
+    HuggingFaceModel, InstalledModel, ModelCatalog, ModelStore, SafetyPolicy, SuiteCatalog,
+    HF_SEARCH_LIMIT,
 };
 use meais_core::MeaisPaths;
 use meais_dubbing::media::{ffprobe_command, parse_ffprobe_json, CommandSpec, MediaProbeResult};
@@ -241,6 +242,52 @@ impl CrossTabQueue {
 
     pub fn remember_viewer(&mut self, envelope: ViewerHandoffEnvelope) {
         self.viewer_dispatched.push_back(envelope);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskPoll<T> {
+    Pending,
+    Ready(T),
+    Disconnected,
+}
+
+#[derive(Debug)]
+pub struct BackgroundTask<T> {
+    receiver: Receiver<T>,
+}
+
+impl<T: Send + 'static> BackgroundTask<T> {
+    pub fn spawn<F>(work: F) -> Self
+    where
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let value = work();
+            let _ = sender.send(value);
+        });
+        Self { receiver }
+    }
+
+    pub fn from_runtime<Fut>(runtime: &tokio::runtime::Runtime, future: Fut) -> Self
+    where
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let value = future.await;
+            let _ = sender.send(value);
+        });
+        Self { receiver }
+    }
+
+    pub fn poll(&self) -> TaskPoll<T> {
+        match self.receiver.try_recv() {
+            Ok(value) => TaskPoll::Ready(value),
+            Err(TryRecvError::Empty) => TaskPoll::Pending,
+            Err(TryRecvError::Disconnected) => TaskPoll::Disconnected,
+        }
     }
 }
 
@@ -632,6 +679,22 @@ impl AppState {
     pub fn refresh_runtime_status(&mut self) {
         self.hardware = HardwareSnapshot::probe();
         self.gpu_lock = GpuLockSnapshot::read(&self.paths);
+    }
+
+    pub fn poll_background_tasks(&mut self, runtime: &tokio::runtime::Runtime) -> bool {
+        let viewer_busy = self.viewer.poll_background();
+        self.images.poll_dataset_scan();
+        self.voices.poll_scan();
+        self.models.poll_verification(runtime);
+        self.models.poll_bundled_downloads(&mut self.jobs);
+        self.wizard.poll_background(&mut self.jobs);
+        viewer_busy
+            || self.images.dataset_scanning
+            || self.voices.scanning
+            || self.models.verification_running()
+            || self.models.bundled_downloads_running()
+            || self.wizard.plan_loading
+            || self.wizard.has_pending_downloads()
     }
 
     pub fn dispatch(&mut self, command: CrossTabCommand) {
@@ -1349,6 +1412,9 @@ pub struct ImagesViewState {
     pub incoming_caption: Option<(String, PathBuf)>,
     pub validation_attempted: bool,
     pub notice: Option<String>,
+    pub dataset_scanning: bool,
+    dataset_scan_root: PathBuf,
+    dataset_scan_task: Option<BackgroundTask<Result<DatasetManifest, String>>>,
 }
 
 impl Default for ImagesViewState {
@@ -1382,6 +1448,9 @@ impl Default for ImagesViewState {
             incoming_caption: None,
             validation_attempted: false,
             notice: None,
+            dataset_scanning: false,
+            dataset_scan_root: PathBuf::new(),
+            dataset_scan_task: None,
         }
     }
 }
@@ -1446,6 +1515,8 @@ impl ImagesViewState {
         if self.training.dataset_root != root {
             self.dataset = None;
             self.captions = None;
+            self.dataset_scan_task = None;
+            self.dataset_scanning = false;
         }
         self.training.dataset_root = root;
     }
@@ -1462,7 +1533,48 @@ impl ImagesViewState {
     }
 
     pub fn scan_forge_dataset(&mut self) {
-        match scan_dataset(&self.training.dataset_root, self.training.dataset_mode) {
+        let root = self.training.dataset_root.clone();
+        let mode = self.training.dataset_mode;
+        self.dataset_scan_root = root.clone();
+        self.dataset_scanning = true;
+        self.dataset_scan_task = Some(BackgroundTask::spawn(move || {
+            scan_dataset(&root, mode).map_err(|error| error.to_string())
+        }));
+    }
+
+    pub fn scan_forge_dataset_blocking(&mut self) {
+        self.dataset_scan_task = None;
+        self.dataset_scanning = false;
+        let result = scan_dataset(&self.training.dataset_root, self.training.dataset_mode)
+            .map_err(|error| error.to_string());
+        self.apply_dataset_scan(result);
+    }
+
+    pub fn poll_dataset_scan(&mut self) {
+        let outcome = self
+            .dataset_scan_task
+            .as_ref()
+            .map(|task| task.poll());
+        match outcome {
+            Some(TaskPoll::Ready(result)) => {
+                let current = self.training.dataset_root == self.dataset_scan_root;
+                self.dataset_scan_task = None;
+                self.dataset_scanning = false;
+                if current {
+                    self.apply_dataset_scan(result);
+                }
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.dataset_scan_task = None;
+                self.dataset_scanning = false;
+                self.notice = Some("The dataset scan worker disconnected".into());
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+    }
+
+    fn apply_dataset_scan(&mut self, result: Result<DatasetManifest, String>) {
+        match result {
             Ok(dataset) => {
                 self.captions = Some(CaptionQueue::from_dataset(&dataset));
                 self.notice = Some(format!("Scanned {} dataset images", dataset.entries.len()));
@@ -1471,7 +1583,7 @@ impl ImagesViewState {
             Err(error) => {
                 self.dataset = None;
                 self.captions = None;
-                self.notice = Some(error.to_string());
+                self.notice = Some(error);
             }
         }
     }
@@ -1607,18 +1719,41 @@ pub struct VoiceTrainingState {
     pub manifest_path: Option<PathBuf>,
     pub error: Option<String>,
     pub notice: Option<String>,
+    pub scanning: bool,
+    scan_task: Option<BackgroundTask<Result<Vec<TrainingClip>, String>>>,
 }
 
 impl VoiceTrainingState {
     pub fn scan(&mut self) {
         self.error = None;
         self.notice = None;
-        match scan_voice_dataset(&self.config.dataset_dir) {
-            Ok(clips) => {
-                self.notice = Some(format!("Scanned {} voice clips", clips.len()));
-                self.clips = clips;
+        let dir = self.config.dataset_dir.clone();
+        self.scanning = true;
+        self.scan_task = Some(BackgroundTask::spawn(move || {
+            scan_voice_dataset(&dir).map_err(|error| error.to_string())
+        }));
+    }
+
+    pub fn poll_scan(&mut self) {
+        let outcome = self.scan_task.as_ref().map(|task| task.poll());
+        match outcome {
+            Some(TaskPoll::Ready(result)) => {
+                self.scan_task = None;
+                self.scanning = false;
+                match result {
+                    Ok(clips) => {
+                        self.notice = Some(format!("Scanned {} voice clips", clips.len()));
+                        self.clips = clips;
+                    }
+                    Err(error) => self.error = Some(error),
+                }
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Some(TaskPoll::Disconnected) => {
+                self.scan_task = None;
+                self.scanning = false;
+                self.error = Some("The voice dataset scan worker disconnected".into());
+            }
+            Some(TaskPoll::Pending) | None => {}
         }
     }
 
@@ -1864,6 +1999,12 @@ impl DubbingViewState {
     }
 }
 
+struct ViewerInspection {
+    metadata: Result<ImageMetadata, String>,
+    histogram: Option<Histogram>,
+    provenance: Result<ProvenanceBadge, String>,
+}
+
 pub struct ViewerViewState {
     pub folder_path: String,
     pub scan_options: FolderScanOptions,
@@ -1885,6 +2026,11 @@ pub struct ViewerViewState {
     pub batch_plan: Option<BatchConvertPlan>,
     pub inspector_open: bool,
     pub notice: Option<String>,
+    pub scanning: bool,
+    pub inspecting: bool,
+    scan_task: Option<BackgroundTask<Result<FolderIndex, String>>>,
+    inspect_task: Option<BackgroundTask<ViewerInspection>>,
+    pending_open: Option<PathBuf>,
 }
 
 impl Default for ViewerViewState {
@@ -1918,6 +2064,11 @@ impl Default for ViewerViewState {
             batch_plan: None,
             inspector_open: true,
             notice: None,
+            scanning: false,
+            inspecting: false,
+            scan_task: None,
+            inspect_task: None,
+            pending_open: None,
         }
     }
 }
@@ -1925,25 +2076,19 @@ impl Default for ViewerViewState {
 impl ViewerViewState {
     pub fn open_folder(&mut self, path: PathBuf) {
         self.folder_path = path.to_string_lossy().into_owned();
+        self.pending_open = None;
         self.scan();
     }
 
     pub fn scan(&mut self) {
-        match FolderIndex::scan_with_options(self.folder_path.trim(), self.scan_options) {
-            Ok(index) => {
-                self.notice = Some(format!("Indexed {} files", index.visible_len()));
-                self.index = Some(index);
-                if self
-                    .index
-                    .as_mut()
-                    .and_then(|index| index.first())
-                    .is_some()
-                {
-                    self.inspect_selected();
-                }
-            }
-            Err(error) => self.notice = Some(error.to_string()),
-        }
+        self.pending_open = None;
+        let root = self.folder_path.trim().to_owned();
+        let options = self.scan_options;
+        self.scanning = true;
+        self.notice = None;
+        self.scan_task = Some(BackgroundTask::spawn(move || {
+            FolderIndex::scan_with_options(&root, options).map_err(|error| error.to_string())
+        }));
     }
 
     pub fn apply_filter(&mut self) {
@@ -1984,34 +2129,24 @@ impl ViewerViewState {
     }
 
     pub fn open_asset(&mut self, path: &Path) {
+        match FolderEntry::from_path(path.to_path_buf(), false) {
+            Ok(entry) => {
+                let mut index = FolderIndex::from_entries(path.to_path_buf(), vec![entry]);
+                let _ = index.select_path(path);
+                self.index = Some(index);
+            }
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                return;
+            }
+        }
         if let Some(parent) = path.parent() {
             self.folder_path = parent.to_string_lossy().into_owned();
-            if let Ok(index) = FolderIndex::scan_with_options(parent, self.scan_options) {
-                self.index = Some(index);
-                if let Some(index) = &mut self.index {
-                    let _ = index.select_path(path);
-                }
-            }
+            self.scan();
+            self.pending_open = Some(path.to_path_buf());
+        } else {
+            self.inspect_selected();
         }
-        if self
-            .index
-            .as_ref()
-            .and_then(|index| index.selected())
-            .is_none()
-        {
-            match FolderEntry::from_path(path.to_path_buf(), true) {
-                Ok(entry) => {
-                    let mut index = FolderIndex::from_entries(path.to_path_buf(), vec![entry]);
-                    let _ = index.first();
-                    self.index = Some(index);
-                }
-                Err(error) => {
-                    self.notice = Some(error.to_string());
-                    return;
-                }
-            }
-        }
-        self.inspect_selected();
     }
 
     pub fn inspect_selected(&mut self) {
@@ -2019,21 +2154,10 @@ impl ViewerViewState {
             self.metadata = None;
             self.provenance = None;
             self.histogram = None;
+            self.inspect_task = None;
+            self.inspecting = false;
             return;
         };
-        match inspect_metadata(&path) {
-            Ok(metadata) => {
-                self.histogram = image::open(&path)
-                    .ok()
-                    .map(|image| Histogram::from_rgba_image(&image.into_rgba8()));
-                self.metadata = Some(metadata);
-            }
-            Err(error) => self.notice = Some(error.to_string()),
-        }
-        match read_provenance_badge(&path) {
-            Ok(badge) => self.provenance = Some(badge),
-            Err(error) => self.notice = Some(error.to_string()),
-        }
         self.clarity.input_path = path.clone();
         self.enlarge_output = path
             .with_file_name(format!(
@@ -2054,6 +2178,91 @@ impl ViewerViewState {
             ))
             .to_string_lossy()
             .into_owned();
+        self.metadata = None;
+        self.provenance = None;
+        self.histogram = None;
+        self.inspecting = true;
+        self.inspect_task = Some(BackgroundTask::spawn(move || {
+            let metadata = inspect_metadata(&path).map_err(|error| error.to_string());
+            let histogram = image::open(&path)
+                .ok()
+                .map(|image| Histogram::from_rgba_image(&image.into_rgba8()));
+            let provenance =
+                read_provenance_badge(&path).map_err(|error| error.to_string());
+            ViewerInspection {
+                metadata,
+                histogram,
+                provenance,
+            }
+        }));
+    }
+
+    pub fn poll_background(&mut self) -> bool {
+        let scan_outcome = self.scan_task.as_ref().map(|task| task.poll());
+        match scan_outcome {
+            Some(TaskPoll::Ready(Ok(index))) => {
+                self.scan_task = None;
+                self.scanning = false;
+                self.apply_scanned_index(index);
+            }
+            Some(TaskPoll::Ready(Err(error))) => {
+                self.scan_task = None;
+                self.scanning = false;
+                self.notice = Some(error);
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.scan_task = None;
+                self.scanning = false;
+                self.notice = Some("The viewer folder scan worker disconnected".into());
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+
+        let inspect_outcome = self.inspect_task.as_ref().map(|task| task.poll());
+        match inspect_outcome {
+            Some(TaskPoll::Ready(inspection)) => {
+                self.inspect_task = None;
+                self.inspecting = false;
+                match inspection.metadata {
+                    Ok(metadata) => {
+                        self.metadata = Some(metadata);
+                        self.histogram = inspection.histogram;
+                    }
+                    Err(error) => self.notice = Some(error),
+                }
+                match inspection.provenance {
+                    Ok(badge) => self.provenance = Some(badge),
+                    Err(error) => self.notice = Some(error),
+                }
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.inspect_task = None;
+                self.inspecting = false;
+                self.notice = Some("The viewer inspector worker disconnected".into());
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+
+        self.scan_task.is_some() || self.inspect_task.is_some()
+    }
+
+    fn apply_scanned_index(&mut self, mut index: FolderIndex) {
+        if let Some(target) = self.pending_open.take() {
+            if index.select_path(&target).is_none() {
+                match FolderEntry::from_path(target.clone(), false) {
+                    Ok(entry) => {
+                        index = FolderIndex::from_entries(target, vec![entry]);
+                        let _ = index.first();
+                    }
+                    Err(error) => self.notice = Some(error.to_string()),
+                }
+            }
+        } else {
+            let _ = index.first();
+        }
+        self.notice = Some(format!("Indexed {} files", index.visible_len()));
+        self.index = Some(index);
+        self.inspect_selected();
     }
 
     pub fn enlarge_request(&self) -> Result<EnlargeRequest, String> {
@@ -2131,6 +2340,9 @@ pub struct ModelsViewState {
     pub verify_requested: Option<String>,
     pub license_gate: LicenseGate,
     pub notice: Option<String>,
+    models_dir: PathBuf,
+    verify_task: Option<BackgroundTask<(String, String)>>,
+    bundled_download_tasks: Vec<(String, BackgroundTask<Result<meais_core::setup::SetupModelPlan, String>>)>,
 }
 
 impl ModelsViewState {
@@ -2158,6 +2370,9 @@ impl ModelsViewState {
             verify_requested: None,
             license_gate: LicenseGate::default(),
             notice: catalog_error,
+            models_dir: paths.models().to_path_buf(),
+            verify_task: None,
+            bundled_download_tasks: Vec::new(),
         }
     }
 
@@ -2195,38 +2410,137 @@ impl ModelsViewState {
         }
     }
 
+    pub fn verification_running(&self) -> bool {
+        self.verify_task.is_some() || self.verify_requested.is_some()
+    }
+
+    pub fn bundled_downloads_running(&self) -> bool {
+        !self.bundled_download_tasks.is_empty()
+    }
+
+    pub fn poll_verification(&mut self, runtime: &tokio::runtime::Runtime) {
+        let outcome = self.verify_task.as_ref().map(|task| task.poll());
+        match outcome {
+            Some(TaskPoll::Ready((model_id, message))) => {
+                self.verify_task = None;
+                self.verification.insert(model_id, message);
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.verify_task = None;
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+        if self.verify_task.is_some() {
+            return;
+        }
+        let Some(model_id) = self.verify_requested.take() else {
+            return;
+        };
+        let store = ModelStore::new(&self.models_dir);
+        self.verification.insert(
+            model_id.clone(),
+            "Verifying manifest and required checksums…".into(),
+        );
+        let future = async move {
+            let result = run_model_verification(&store, &model_id).await;
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("Verification failed: {error}"),
+            };
+            (model_id, message)
+        };
+        self.verify_task = Some(BackgroundTask::from_runtime(runtime, future));
+    }
+
     pub fn download_bundled_model(
         &mut self,
         paths: &MeaisPaths,
-        jobs: &mut JobsState,
+        _jobs: &mut JobsState,
         model_id: &str,
     ) {
-        let result =
-            meais_core::setup::catalog_model_download_plan(paths, model_id, "Model Manager")
-                .and_then(|plan| {
-                    if !plan.download_available {
-                        return Err(plan.download_error.unwrap_or_else(|| {
-                            format!("No verified download source is available for {model_id}")
-                        }));
-                    }
-                    let mut count = 0;
-                    for file in plan.files {
-                        jobs.queue_download(DownloadJob::new(
-                            plan.id.clone(),
-                            file.url,
-                            file.destination,
-                            file.sha256,
-                            Some(file.size_bytes),
-                        ))?;
-                        count += 1;
-                    }
-                    Ok(count)
-                });
-        self.notice = Some(match result {
-            Ok(count) => format!("Queued {count} verified files for {model_id}"),
-            Err(error) => error,
-        });
+        let paths = paths.clone();
+        let id = model_id.to_owned();
+        self.bundled_download_tasks.push((
+            id.clone(),
+            BackgroundTask::spawn(move || {
+                meais_core::setup::catalog_model_download_plan(&paths, &id, "Model Manager")
+            }),
+        ));
+        self.notice = Some(format!("Resolving verified sources for {model_id}…"));
     }
+
+    pub fn poll_bundled_downloads(&mut self, jobs: &mut JobsState) {
+        let mut i = 0;
+        while i < self.bundled_download_tasks.len() {
+            let outcome = self.bundled_download_tasks[i].1.poll();
+            match outcome {
+                TaskPoll::Ready(result) => {
+                    let (model_id, _) = self.bundled_download_tasks.remove(i);
+                    let result = result.and_then(|plan| {
+                        if !plan.download_available {
+                            return Err(plan.download_error.unwrap_or_else(|| {
+                                format!(
+                                    "No verified download source is available for {model_id}"
+                                )
+                            }));
+                        }
+                        let mut count = 0;
+                        for file in plan.files {
+                            jobs.queue_download(DownloadJob::new(
+                                plan.id.clone(),
+                                file.url,
+                                file.destination,
+                                file.sha256,
+                                Some(file.size_bytes),
+                            ))?;
+                            count += 1;
+                        }
+                        Ok(count)
+                    });
+                    self.notice = Some(match result {
+                        Ok(count) => format!("Queued {count} verified files for {model_id}"),
+                        Err(error) => error,
+                    });
+                }
+                TaskPoll::Disconnected => {
+                    let (model_id, _) = self.bundled_download_tasks.remove(i);
+                    self.notice = Some(format!(
+                        "Resolving download sources for {model_id} failed unexpectedly"
+                    ));
+                }
+                TaskPoll::Pending => i += 1,
+            }
+        }
+    }
+}
+
+async fn run_model_verification(
+    store: &ModelStore,
+    model_id: &str,
+) -> Result<String, String> {
+    let descriptor = store
+        .read_model(model_id)
+        .map_err(|error| error.to_string())?;
+    descriptor.validate().map_err(|error| error.to_string())?;
+    let root = store
+        .resolve_model_path(model_id)
+        .map_err(|error| error.to_string())?;
+    let required = descriptor.required_files().cloned().collect::<Vec<_>>();
+    let mut verified = 0_usize;
+    for file in required {
+        let path = root.join(&file.path);
+        if verify_file_sha256(&path, &file.sha256)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            verified += 1;
+        } else {
+            return Err(format!("Checksum mismatch: {}", path.display()));
+        }
+    }
+    Ok(format!(
+        "Manifest valid · {verified} required checksums verified"
+    ))
 }
 
 pub struct SettingsViewState {
@@ -2336,5 +2650,184 @@ mod tests {
         state.gallery_input = format!("\"{}\"", missing.display());
         state.add_gallery_output();
         assert_eq!(state.gallery.len(), 1);
+    }
+
+    #[test]
+    fn background_task_reports_pending_ready_and_disconnected_transitions() {
+        use super::{BackgroundTask, TaskPoll};
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let task = BackgroundTask { receiver };
+        assert_eq!(task.poll(), TaskPoll::Pending);
+        sender.send(42).expect("send value");
+        assert_eq!(task.poll(), TaskPoll::Ready(42));
+        assert_eq!(task.poll(), TaskPoll::Pending);
+        drop(sender);
+        assert_eq!(task.poll(), TaskPoll::Disconnected);
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let runtime_task = BackgroundTask::from_runtime(&runtime, async { "done".to_owned() });
+        for _ in 0..1_000 {
+            if let TaskPoll::Ready(value) = runtime_task.poll() {
+                assert_eq!(value, "done");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("runtime background task did not complete");
+    }
+
+    #[test]
+    fn viewer_scan_and_inspection_decode_off_the_calling_thread() {
+        use super::ViewerViewState;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        for index in 0..3u8 {
+            let image = image::RgbaImage::from_pixel(
+                64,
+                48,
+                image::Rgba([40 + index * 50, 100, 180, 255]),
+            );
+            image
+                .save(directory.path().join(format!("photo-{index}.png")))
+                .expect("save png");
+        }
+        std::fs::write(directory.path().join("notes.txt"), b"not an image").expect("txt");
+
+        let mut viewer = ViewerViewState::default();
+        let started = std::time::Instant::now();
+        viewer.open_folder(directory.path().to_path_buf());
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(viewer.scanning);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while viewer.poll_background() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!viewer.scanning);
+        assert!(!viewer.inspecting);
+        let index = viewer.index.as_ref().expect("folder index");
+        assert_eq!(index.visible_len(), 3);
+        assert!(viewer.metadata.is_some());
+        assert_eq!(
+            viewer.histogram.as_ref().map(|h| h.total_pixels),
+            Some(64 * 48)
+        );
+
+        let target = directory.path().join("photo-2.png");
+        viewer.open_asset(&target);
+        assert_eq!(viewer.selected_path().as_deref(), Some(target.as_path()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while viewer.poll_background() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            viewer.histogram.as_ref().map(|h| h.total_pixels),
+            Some(64 * 48)
+        );
+        assert!(viewer
+            .metadata
+            .as_ref()
+            .and_then(|m| m.format)
+            .is_some());
+    }
+
+    #[test]
+    fn forge_dataset_scan_updates_state_after_background_completion() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        for index in 0..5u8 {
+            let image = image::RgbaImage::from_pixel(
+                96,
+                96,
+                image::Rgba([index * 40, 120, 200, 255]),
+            );
+            image
+                .save(directory.path().join(format!("img-{index}.png")))
+                .expect("save png");
+        }
+
+        let mut images = ImagesViewState::default();
+        images.training.dataset_mode = meais_images::forge::DatasetMode::Expert;
+        images.set_forge_dataset_root(directory.path().to_path_buf());
+        images.scan_forge_dataset();
+        assert!(images.dataset_scanning);
+        assert!(images.dataset.is_none());
+
+        for _ in 0..5_000 {
+            images.poll_dataset_scan();
+            if !images.dataset_scanning {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!images.dataset_scanning);
+        assert_eq!(
+            images.dataset.as_ref().map(|d| d.entries.len()),
+            Some(5),
+            "notice: {:?}",
+            images.notice
+        );
+        assert_eq!(images.notice.as_deref(), Some("Scanned 5 dataset images"));
+        assert!(images.captions.is_some());
+    }
+
+    #[test]
+    fn model_checksum_verification_runs_via_background_polling() {
+        use super::{ModelsViewState, MeaisPaths};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let paths = MeaisPaths::from_home(directory.path().join("home"));
+        let model_dir = paths.models().join("test-model");
+        std::fs::create_dir_all(&model_dir).expect("model dir");
+        std::fs::write(model_dir.join("weights.gguf"), b"hello world").expect("weights");
+        std::fs::write(
+            model_dir.join("meais-model.json"),
+            serde_json::json!({
+                "schema": "meais-model/1",
+                "id": "test-model",
+                "name": "Test model",
+                "version": "1",
+                "kind": "llm",
+                "license": {"spdx": "MIT"},
+                "files": [{
+                    "path": "weights.gguf",
+                    "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+                    "size_bytes": 11,
+                    "required": true
+                }]
+            })
+            .to_string(),
+        )
+        .expect("descriptor");
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut models = ModelsViewState::new(&paths);
+        models.verify_requested = Some("test-model".into());
+        models.poll_verification(&runtime);
+        assert!(models.verify_requested.is_none());
+        let wait_for_message = |models: &mut ModelsViewState| {
+            for _ in 0..5_000 {
+                models.poll_verification(&runtime);
+                if !models.verification_running() {
+                    return models.verification.get("test-model").cloned();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            None
+        };
+        assert_eq!(
+            wait_for_message(&mut models).as_deref(),
+            Some("Manifest valid · 1 required checksums verified")
+        );
+
+        std::fs::write(model_dir.join("weights.gguf"), b"tampered").expect("tamper weights");
+        models.verify_requested = Some("test-model".into());
+        let result = wait_for_message(&mut models);
+        assert!(
+            result
+                .as_deref()
+                .is_some_and(|message| message.starts_with("Verification failed: Checksum mismatch")),
+            "unexpected verification result: {result:?}"
+        );
     }
 }

@@ -101,6 +101,7 @@ impl LlamaSidecar {
         match self.start_inner(model_id).await {
             Ok(()) => {
                 self.status = SidecarStatus::Ready;
+                self.release_idle_gpu_lock();
                 Ok(())
             }
             Err(error) => {
@@ -240,6 +241,30 @@ impl LlamaSidecar {
         }
     }
 
+    pub fn holds_gpu_lock(&self) -> bool {
+        self.gpu_lock.is_some()
+    }
+
+    pub fn release_idle_gpu_lock(&mut self) {
+        self.gpu_lock = None;
+    }
+
+    pub async fn acquire_inference_lock(
+        paths: &MeaisPaths,
+        config: &SidecarConfig,
+        model_id: &str,
+        timeout: Duration,
+    ) -> Result<GpuLockGuard> {
+        let metadata = GpuLockMetadata::new(
+            "meais-chat",
+            "chat",
+            model_id,
+            config.vram_estimate_mb,
+            50,
+        );
+        Ok(GpuLockGuard::acquire(paths.gpu_lock_file(), metadata, timeout).await?)
+    }
+
     pub async fn stop(&mut self) -> Result<()> {
         let stop_error = match self.child.take() {
             Some(mut child) => child.kill().await.err(),
@@ -305,4 +330,90 @@ fn is_gguf(path: &str) -> bool {
     PathBuf::from(path)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meais_core::gpu_lock::GpuLock;
+
+    struct TempHome(PathBuf);
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_sidecar_releases_gpu_lock_and_inference_reacquires_it() {
+        let dir = TempHome(std::env::temp_dir().join(format!(
+            "meais-sidecar-lock-test-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&dir.0).expect("create temp home");
+        let paths = MeaisPaths::from_home(dir.0.join("data"));
+        let config = SidecarConfig::default();
+        let mut sidecar = LlamaSidecar::new(paths.clone(), config.clone());
+
+        let startup_lock = GpuLock::from_paths(&paths);
+        sidecar.gpu_lock = Some(
+            startup_lock
+                .acquire(
+                    GpuLockMetadata::new(
+                        "meais-chat",
+                        "chat",
+                        "chat-model",
+                        config.vram_estimate_mb,
+                        50,
+                    ),
+                    Duration::from_millis(100),
+                )
+                .await
+                .expect("startup lock"),
+        );
+        assert!(sidecar.holds_gpu_lock());
+
+        let busy = GpuLock::from_paths(&paths)
+            .acquire(
+                GpuLockMetadata::new("meais-images", "images", "img-model", 8192, 80),
+                Duration::from_millis(60),
+            )
+            .await;
+        assert!(busy.is_err(), "lock held by startup should exclude others");
+
+        sidecar.release_idle_gpu_lock();
+        assert!(!sidecar.holds_gpu_lock());
+        let other_job_guard = GpuLock::from_paths(&paths)
+            .acquire(
+                GpuLockMetadata::new("meais-images", "images", "img-model", 8192, 80),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("idle sidecar must not starve another GPU lock acquirer");
+
+        let timed_out = LlamaSidecar::acquire_inference_lock(
+            &paths,
+            &config,
+            "chat-model",
+            Duration::from_millis(60),
+        )
+        .await;
+        assert!(timed_out.is_err(), "active image job holds exclusive lock");
+
+        drop(other_job_guard);
+        let inference_guard = LlamaSidecar::acquire_inference_lock(
+            &paths,
+            &config,
+            "chat-model",
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("inference acquires lock once free");
+        assert_eq!(inference_guard.metadata().app, "meais-chat");
+        drop(inference_guard);
+
+        assert!(startup_lock.state().expect("state").is_none());
+        assert_eq!(sidecar.status(), SidecarStatus::Stopped);
+    }
 }

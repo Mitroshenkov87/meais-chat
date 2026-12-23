@@ -481,7 +481,7 @@ impl AppState {
                     .unwrap_or_default();
                 self.images.sync_model_age_input();
                 if !self.images.training.dataset_root.as_os_str().is_empty() {
-                    self.images.scan_forge_dataset();
+                    self.images.scan_forge_dataset_blocking();
                 }
                 let id = self.start_lora_training()?.to_string();
                 self.active_tab = StudioTab::ModelForge;

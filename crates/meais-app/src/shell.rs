@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Align, Key, Layout, RichText, Vec2};
 use meais_chat_engine::{LlamaSidecar, LocalChatClient, SidecarStatus, DEFAULT_MODEL_ID};
-use meais_core::mdl::{verify_file_sha256, ModelStore};
 use meais_core::MeaisPaths;
 use tokio::runtime::Runtime;
 
@@ -13,8 +12,11 @@ use crate::i18n::{message, t};
 use crate::icons::{icon_button, icon_button_with_shortcut, paint_icon, OrbIcon};
 use crate::job_runtime::JobRuntime;
 use crate::session::SessionManager;
+use crate::setup_wizard::WizardNotice;
 use crate::shortcuts::{shortcut_tooltip, ShortcutId, SHORTCUTS};
-use crate::state::{AppState, ChatControl, ChatSendRequest, Overlay, StudioTab};
+use crate::state::{
+    AppState, BackgroundTask, ChatControl, ChatSendRequest, Overlay, StudioTab, TaskPoll,
+};
 use crate::theme::{
     apply_theme, nested_panel_frame, paint_focus_ring, pill, show_card, TypeRole, CANVAS, ELEVATED,
     PANEL, RIGHT_PANEL_COLLAPSED_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH,
@@ -28,6 +30,7 @@ pub struct MeaisApp {
     pub state: AppState,
     runtime: Runtime,
     sidecar: Option<LlamaSidecar>,
+    sidecar_op: Option<SidecarOperation>,
     active_chat: Option<ActiveChat>,
     job_runtime: JobRuntime,
     pub(crate) session: SessionManager,
@@ -37,6 +40,16 @@ pub struct MeaisApp {
     overlay_fade: OverlayFade<Overlay>,
     control_receiver: Receiver<PendingControl>,
     _control_server: ControlServer,
+}
+
+enum SidecarOperation {
+    Starting {
+        task: Box<BackgroundTask<Result<LlamaSidecar, String>>>,
+        stop_after_start: bool,
+    },
+    Stopping {
+        task: BackgroundTask<Result<(), String>>,
+    },
 }
 
 struct ActiveChat {
@@ -92,6 +105,7 @@ impl MeaisApp {
             state,
             runtime,
             sidecar: None,
+            sidecar_op: None,
             active_chat: None,
             job_runtime: JobRuntime::default(),
             session,
@@ -765,46 +779,119 @@ impl MeaisApp {
         }
     }
 
+    fn begin_sidecar_stop(&mut self, mut sidecar: LlamaSidecar) {
+        let task = BackgroundTask::from_runtime(&self.runtime, async move {
+            sidecar.stop().await.map_err(|error| error.to_string())
+        });
+        self.sidecar_op = Some(SidecarOperation::Stopping { task });
+    }
+
+    fn poll_sidecar_operation(&mut self) {
+        let mut finished_start: Option<(Result<LlamaSidecar, String>, bool)> = None;
+        let mut finished_stop: Option<Result<(), String>> = None;
+        match &self.sidecar_op {
+            Some(SidecarOperation::Starting {
+                task,
+                stop_after_start,
+            }) => match task.poll() {
+                TaskPoll::Ready(result) => finished_start = Some((result, *stop_after_start)),
+                TaskPoll::Disconnected => {
+                    finished_start = Some((
+                        Err("The sidecar start task disconnected".into()),
+                        false,
+                    ))
+                }
+                TaskPoll::Pending => {}
+            },
+            Some(SidecarOperation::Stopping { task }) => match task.poll() {
+                TaskPoll::Ready(result) => finished_stop = Some(result),
+                TaskPoll::Disconnected => {
+                    finished_stop = Some(Err("The sidecar stop task disconnected".into()))
+                }
+                TaskPoll::Pending => {}
+            },
+            None => {}
+        }
+
+        if let Some((result, stop_after_start)) = finished_start {
+            self.sidecar_op = None;
+            match result {
+                Ok(sidecar) if stop_after_start => {
+                    self.state.chat.sidecar_status = SidecarStatus::Stopped;
+                    self.begin_sidecar_stop(sidecar);
+                }
+                Ok(sidecar) => {
+                    self.state.chat.sidecar_status = SidecarStatus::Ready;
+                    self.sidecar = Some(sidecar);
+                    self.state.toast("Local chat sidecar is ready");
+                }
+                Err(error) => {
+                    self.state.chat.sidecar_status = SidecarStatus::Failed;
+                    self.state.chat.sidecar_error = Some(error.clone());
+                    self.state
+                        .error_toast(format!("Sidecar start failed: {error}"));
+                }
+            }
+        } else if let Some(result) = finished_stop {
+            self.sidecar_op = None;
+            self.sidecar = None;
+            self.state.chat.sidecar_status = SidecarStatus::Stopped;
+            match result {
+                Ok(()) => self.state.toast("Local chat sidecar stopped"),
+                Err(error) => {
+                    self.state.chat.sidecar_error = Some(error.clone());
+                    self.state
+                        .error_toast(format!("Sidecar stop failed: {error}"));
+                }
+            }
+        }
+    }
+
     fn process_chat(&mut self) {
         if let Some(control) = self.state.chat.pending_control.take() {
             match control {
                 ChatControl::StartSidecar => {
-                    self.state.chat.sidecar_status = SidecarStatus::Starting;
-                    self.state.chat.sidecar_error = None;
-                    let mut sidecar = LlamaSidecar::new(
-                        self.state.paths.clone(),
-                        self.state.chat.sidecar_config.clone(),
-                    );
-                    let result = self.runtime.block_on(sidecar.start(DEFAULT_MODEL_ID));
-                    match result {
-                        Ok(()) => {
-                            self.state.chat.sidecar_status = SidecarStatus::Ready;
-                            self.sidecar = Some(sidecar);
-                            self.state.toast("Local chat sidecar is ready");
-                        }
-                        Err(error) => {
-                            self.state.chat.sidecar_status = SidecarStatus::Failed;
-                            self.state.chat.sidecar_error = Some(error.to_string());
-                            self.state
-                                .error_toast(format!("Sidecar start failed: {error}"));
-                        }
+                    if self.sidecar_op.is_none() {
+                        self.state.chat.sidecar_status = SidecarStatus::Starting;
+                        self.state.chat.sidecar_error = None;
+                        let paths = self.state.paths.clone();
+                        let config = self.state.chat.sidecar_config.clone();
+                        let mut sidecar = self
+                            .sidecar
+                            .take()
+                            .unwrap_or_else(|| LlamaSidecar::new(paths, config));
+                        let task = BackgroundTask::from_runtime(&self.runtime, async move {
+                            sidecar
+                                .start(DEFAULT_MODEL_ID)
+                                .await
+                                .map(|()| sidecar)
+                                .map_err(|error| error.to_string())
+                        });
+                        self.sidecar_op = Some(SidecarOperation::Starting {
+                            task: Box::new(task),
+                            stop_after_start: false,
+                        });
                     }
                 }
-                ChatControl::StopSidecar => {
-                    let result = match &mut self.sidecar {
-                        Some(sidecar) => self.runtime.block_on(sidecar.stop()),
-                        None => Ok(()),
-                    };
-                    self.sidecar = None;
-                    self.state.chat.sidecar_status = SidecarStatus::Stopped;
-                    if let Err(error) = result {
-                        self.state.chat.sidecar_error = Some(error.to_string());
-                    } else {
-                        self.state.toast("Local chat sidecar stopped");
+                ChatControl::StopSidecar => match &mut self.sidecar_op {
+                    Some(SidecarOperation::Starting {
+                        stop_after_start, ..
+                    }) => {
+                        *stop_after_start = true;
                     }
-                }
+                    Some(SidecarOperation::Stopping { .. }) => {}
+                    None => {
+                        if let Some(sidecar) = self.sidecar.take() {
+                            self.begin_sidecar_stop(sidecar);
+                        } else {
+                            self.state.chat.sidecar_status = SidecarStatus::Stopped;
+                            self.state.toast("Local chat sidecar stopped");
+                        }
+                    }
+                },
             }
         }
+        self.poll_sidecar_operation();
 
         if let Some(request) = self.state.chat.pending_send.take() {
             if self.active_chat.is_none() {
@@ -815,10 +902,23 @@ impl MeaisApp {
                     ),
                     request.model_id.clone(),
                 );
+                let paths = self.state.paths.clone();
+                let sidecar_config = self.state.chat.sidecar_config.clone();
                 let task_request = request.clone();
                 let (sender, receiver) = mpsc::channel();
                 self.runtime.spawn(async move {
                     let result = async {
+                        let gpu_guard = tokio::select! {
+                            _ = task_request.cancellation.cancelled() => {
+                                return Err("chat request was cancelled".to_owned());
+                            }
+                            result = LlamaSidecar::acquire_inference_lock(
+                                &paths,
+                                &sidecar_config,
+                                &task_request.model_id,
+                                Duration::from_secs(30),
+                            ) => result.map_err(|error| error.to_string())?,
+                        };
                         let mut stream = client
                             .stream_chat_with_cancellation(
                                 task_request.messages.clone(),
@@ -835,6 +935,7 @@ impl MeaisApp {
                                 break;
                             }
                         }
+                        drop(gpu_guard);
                         Ok(content)
                     }
                     .await;
@@ -875,47 +976,6 @@ impl MeaisApp {
             }
         }
     }
-
-    fn process_model_verification(&mut self) {
-        let Some(model_id) = self.state.models.verify_requested.take() else {
-            return;
-        };
-        let store = ModelStore::new(self.state.paths.models());
-        let result = (|| {
-            let descriptor = store
-                .read_model(&model_id)
-                .map_err(|error| error.to_string())?;
-            descriptor.validate().map_err(|error| error.to_string())?;
-            let root = store
-                .resolve_model_path(&model_id)
-                .map_err(|error| error.to_string())?;
-            let required = descriptor.required_files().cloned().collect::<Vec<_>>();
-            self.runtime.block_on(async move {
-                let mut verified = 0_usize;
-                for file in required {
-                    let path = root.join(&file.path);
-                    if verify_file_sha256(&path, &file.sha256)
-                        .await
-                        .map_err(|error| error.to_string())?
-                    {
-                        verified += 1;
-                    } else {
-                        return Err(format!("Checksum mismatch: {}", path.display()));
-                    }
-                }
-                Ok(format!(
-                    "Manifest valid · {verified} required checksums verified"
-                ))
-            })
-        })();
-        self.state.models.verification.insert(
-            model_id,
-            match result {
-                Ok(message) => message,
-                Err(error) => format!("Verification failed: {error}"),
-            },
-        );
-    }
 }
 
 impl eframe::App for MeaisApp {
@@ -925,7 +985,13 @@ impl eframe::App for MeaisApp {
         self.process_control(&ctx);
         self.state.poll_cross_tab();
         self.process_chat();
-        self.process_model_verification();
+        let background_busy = self.state.poll_background_tasks(&self.runtime);
+        for notice in std::mem::take(&mut self.state.wizard.notices) {
+            match notice {
+                WizardNotice::Success(message) => self.state.success_toast(message),
+                WizardNotice::Error(message) => self.state.error_toast(message),
+            }
+        }
         self.job_runtime.poll(&mut self.state, &self.runtime);
         self.state.apply_automatic_mode();
         if self.last_status_refresh.elapsed() >= Duration::from_secs(2) {
@@ -946,6 +1012,8 @@ impl eframe::App for MeaisApp {
         paint_focus_ring(&ctx);
         ctx.request_repaint_after(
             if self.active_chat.is_some()
+                || self.sidecar_op.is_some()
+                || background_busy
                 || self.job_runtime.is_active()
                 || self.state.thumbnails.has_pending()
             {

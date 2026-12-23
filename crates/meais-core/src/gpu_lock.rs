@@ -1,11 +1,12 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessesToUpdate, System};
+use uuid::Uuid;
 
 use crate::{MeaisError, MeaisPaths, Result};
 
@@ -147,24 +148,14 @@ impl GpuLock {
                     MeaisError::io(format!("creating {}", parent.display()), error)
                 })?;
             }
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&self.path)
-            {
-                Ok(mut file) => {
-                    let lock_file = GpuLockFile {
-                        schema: GPU_LOCK_SCHEMA.into(),
-                        metadata: metadata.clone(),
-                        waiting: Vec::new(),
-                    };
-                    let bytes = serde_json::to_vec_pretty(&lock_file)?;
-                    file.write_all(&bytes).map_err(|error| {
-                        MeaisError::io(format!("writing {}", self.path.display()), error)
-                    })?;
-                    file.sync_all().map_err(|error| {
-                        MeaisError::io(format!("syncing {}", self.path.display()), error)
-                    })?;
+            let lock_file = GpuLockFile {
+                schema: GPU_LOCK_SCHEMA.into(),
+                metadata: metadata.clone(),
+                waiting: Vec::new(),
+            };
+            let bytes = serde_json::to_vec_pretty(&lock_file)?;
+            match write_new_file_atomically(&self.path, &bytes) {
+                Ok(()) => {
                     return Ok(GpuLockGuard {
                         path: self.path.clone(),
                         metadata,
@@ -238,21 +229,39 @@ impl GpuLock {
     }
 
     fn remove_if_unchanged(&self, expected: &[u8]) -> Result<()> {
-        match fs::read(&self.path) {
-            Ok(current) if current == expected => {
-                fs::remove_file(&self.path).map_err(|error| {
-                    MeaisError::io(format!("removing {}", self.path.display()), error)
-                })?;
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let quarantine = sidecar_temp_path(&self.path, "removing");
+        match fs::rename(&self.path, &quarantine) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(MeaisError::io(
-                    format!("checking {}", self.path.display()),
+                    format!("quarantining {}", self.path.display()),
                     error,
                 ))
             }
         }
+        let unchanged = fs::read(&quarantine)
+            .map(|current| current == expected)
+            .unwrap_or(false);
+        if unchanged {
+            let removed = fs::remove_file(&quarantine).map_err(|error| {
+                MeaisError::io(format!("removing {}", quarantine.display()), error)
+            });
+            if let Err(error) = removed {
+                let _ = fs::hard_link(&quarantine, &self.path);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        if let Err(error) = fs::hard_link(&quarantine, &self.path) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(MeaisError::io(
+                    format!("restoring {}", self.path.display()),
+                    error,
+                ));
+            }
+        }
+        let _ = fs::remove_file(&quarantine);
         Ok(())
     }
 }
@@ -293,15 +302,10 @@ impl GpuLockGuard {
         }
         lock_file.metadata.heartbeat_at = self.metadata.heartbeat_at;
         let bytes = serde_json::to_vec_pretty(&lock_file)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-            .map_err(|error| MeaisError::io(format!("opening {}", self.path.display()), error))?;
-        file.write_all(&bytes)
+        write_file_atomically_replace(&self.path, &bytes)
             .map_err(|error| MeaisError::io(format!("writing {}", self.path.display()), error))?;
-        file.sync_all()
-            .map_err(|error| MeaisError::io(format!("syncing {}", self.path.display()), error))
+        self.metadata.heartbeat_at = lock_file.metadata.heartbeat_at;
+        Ok(())
     }
 
     pub fn release(&mut self) -> Result<()> {
@@ -310,11 +314,10 @@ impl GpuLockGuard {
         }
         match fs::read(&self.path) {
             Ok(bytes) => {
-                let lock_file: GpuLockFile = serde_json::from_slice(&bytes)?;
-                if same_holder(&lock_file.metadata, &self.metadata) {
-                    fs::remove_file(&self.path).map_err(|error| {
-                        MeaisError::io(format!("removing {}", self.path.display()), error)
-                    })?;
+                if let Ok(lock_file) = serde_json::from_slice::<GpuLockFile>(&bytes) {
+                    if same_holder(&lock_file.metadata, &self.metadata) {
+                        GpuLock::new(&self.path).remove_if_unchanged(&bytes)?;
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -340,10 +343,217 @@ fn same_holder(left: &GpuLockMetadata, right: &GpuLockMetadata) -> bool {
     left.pid == right.pid && left.acquired_at == right.acquired_at
 }
 
+fn write_new_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = sidecar_temp_path(path, "lock");
+    let result = write_temp_and_link(&temp, path, bytes);
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+fn write_temp_and_link(temp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file: File = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::hard_link(temp, target)
+}
+
+fn write_file_atomically_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = sidecar_temp_path(path, "heartbeat");
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn sidecar_temp_path(path: &Path, kind: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "gpu-lock".into());
+    path.with_file_name(format!(
+        ".{name}.{kind}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ))
+}
+
 fn process_is_alive(pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
     }
-    let system = System::new_all();
-    system.process(Pid::from_u32(pid)).is_some()
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn metadata_for(app: &str) -> GpuLockMetadata {
+        GpuLockMetadata::new(app, "test", "test-model", 1024, 50)
+    }
+
+    #[tokio::test]
+    async fn concurrent_contenders_never_see_or_delete_a_partial_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock_path = dir.path().join("gpu.lock");
+        let holders = Arc::new(AtomicUsize::new(0));
+        let max_holders = Arc::new(AtomicUsize::new(0));
+
+        let mut tasks = Vec::new();
+        for index in 0..12 {
+            let lock_path = lock_path.clone();
+            let holders = holders.clone();
+            let max_holders = max_holders.clone();
+            tasks.push(tokio::spawn(async move {
+                let lock = GpuLock::new(&lock_path)
+                    .with_poll_interval(Duration::from_millis(5));
+                for _ in 0..5 {
+                    let mut guard = lock
+                        .acquire(
+                            metadata_for(&format!("worker-{index}")),
+                            Duration::from_secs(20),
+                        )
+                        .await
+                        .expect("acquire lock");
+                    let now = holders.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_holders.fetch_max(now, Ordering::SeqCst);
+                    guard.heartbeat().expect("heartbeat");
+                    assert!(lock.state().expect("state is parseable").is_some());
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    holders.fetch_sub(1, Ordering::SeqCst);
+                    guard.release().expect("release lock");
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("contender task");
+        }
+
+        assert_eq!(max_holders.load(Ordering::SeqCst), 1);
+        assert!(GpuLock::new(&lock_path)
+            .state()
+            .expect("final state")
+            .is_none());
+        let leftovers = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .ok()
+                    .and_then(|entry| entry.file_name().to_str().map(str::to_owned))
+                    .is_some_and(|name| name.ends_with(".tmp"))
+            })
+            .count();
+        assert_eq!(leftovers, 0, "no temporary lock files should remain");
+    }
+
+    #[tokio::test]
+    async fn dead_holder_lock_is_recovered_while_live_holder_is_not_stolen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock_path = dir.path().join("gpu.lock");
+        let lock = GpuLock::new(&lock_path).with_poll_interval(Duration::from_millis(10));
+
+        let mut live_guard = lock
+            .acquire(metadata_for("live"), Duration::from_secs(1))
+            .await
+            .expect("first acquire");
+        let err = lock
+            .acquire(metadata_for("contender"), Duration::from_millis(80))
+            .await
+            .expect_err("live lock must not be stolen");
+        assert!(matches!(err, MeaisError::GpuLockTimeout(_)));
+        live_guard.release().expect("release live lock");
+
+        let mut dead_meta = metadata_for("dead");
+        let mut child = spawn_exited_child();
+        dead_meta.pid = child.id();
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+        let lock_file = GpuLockFile {
+            schema: GPU_LOCK_SCHEMA.into(),
+            metadata: dead_meta,
+            waiting: Vec::new(),
+        };
+        write_new_file_atomically(&lock_path, &serde_json::to_vec_pretty(&lock_file).unwrap())
+            .expect("seed dead pid lock");
+
+        let mut recovered = lock
+            .acquire(metadata_for("next"), Duration::from_secs(2))
+            .await
+            .expect("dead pid lock should be recovered");
+        recovered.release().expect("release recovered lock");
+    }
+
+    #[test]
+    fn legacy_partial_file_is_cleaned_up_and_atomic_writes_survive_concurrent_reads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock_path = dir.path().join("gpu.lock");
+        fs::write(&lock_path, b"{\"schema\":\"meais-gpu").expect("seed partial");
+
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let mut guard = rt
+            .block_on(GpuLock::new(&lock_path).acquire(
+                metadata_for("reader-writer"),
+                Duration::from_secs(2),
+            ))
+            .expect("acquire over partial stale file");
+
+        let stop = Arc::new(AtomicUsize::new(0));
+        let reader_path = lock_path.clone();
+        let reader_stop = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let lock = GpuLock::new(&reader_path);
+            while reader_stop.load(Ordering::Relaxed) == 0 {
+                let state = lock.state().expect("lock file must never be partially readable");
+                assert!(state.is_some());
+            }
+        });
+        for _ in 0..50 {
+            guard.heartbeat().expect("heartbeat");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stop.store(1, Ordering::Relaxed);
+        reader.join().expect("reader thread");
+        guard.release().expect("release");
+    }
+
+    fn spawn_exited_child() -> std::process::Child {
+        #[cfg(windows)]
+        let command = {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "exit", "0"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            command
+        };
+        let mut command = command;
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command.spawn().expect("spawn helper child")
+    }
 }

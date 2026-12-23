@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 
-use meais_core::mdl::DownloadJob;
+use meais_core::automode::{FULL_PRECISION_TURBO_MODEL, TURBO_16GB_MODEL};
+use meais_core::mdl::{DownloadJob, SuiteCatalog};
 #[cfg(not(test))]
 use meais_core::setup::model_download_plan;
 #[cfg(test)]
@@ -16,8 +17,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::i18n::{t, Language};
+use crate::jobs::JobsState;
 use crate::python_setup::PythonWizardState;
-use crate::state::{AppState, HardwareSnapshot, ModelForgeTab, Overlay, StudioTab};
+use crate::state::{
+    AppState, BackgroundTask, HardwareSnapshot, ModelForgeTab, Overlay, StudioTab, TaskPoll,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,7 +146,13 @@ fn wizard_model_download_plan(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WizardNotice {
+    Success(String),
+    Error(String),
+}
+
+#[derive(Debug)]
 pub struct SetupWizardState {
     pub step: WizardStep,
     pub marker: Option<SetupMarker>,
@@ -151,7 +161,11 @@ pub struct SetupWizardState {
     pub models: Vec<SetupModelPlan>,
     pub ffmpeg_path: Option<PathBuf>,
     pub python: PythonWizardState,
+    pub plan_loading: bool,
+    pub notices: Vec<WizardNotice>,
     confirmations: BTreeSet<String>,
+    plan_task: Option<BackgroundTask<(Vec<SetupModelPlan>, Option<PathBuf>)>>,
+    pending_model_downloads: Vec<(String, BackgroundTask<Result<SetupModelPlan, String>>)>,
 }
 
 impl SetupWizardState {
@@ -162,17 +176,21 @@ impl SetupWizardState {
             Err(error) => (None, Some(error.to_string())),
         };
         let recommendation = recommendation_for_profile(hardware.profile.as_ref());
-        let models = wizard_model_download_plan(paths, &recommendation);
         let mut wizard = Self {
             step: WizardStep::Gpu,
             marker,
             load_error,
             recommendation,
-            models,
+            models: Vec::new(),
             ffmpeg_path: meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools()),
             python: PythonWizardState::default(),
+            plan_loading: false,
+            notices: Vec::new(),
             confirmations: BTreeSet::new(),
+            plan_task: None,
+            pending_model_downloads: Vec::new(),
         };
+        wizard.refresh_installed(paths);
         wizard.python.start_probe();
         wizard
     }
@@ -190,8 +208,62 @@ impl SetupWizardState {
     }
 
     pub fn refresh_installed(&mut self, paths: &MeaisPaths) {
-        self.models = wizard_model_download_plan(paths, &self.recommendation);
-        self.ffmpeg_path = meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools());
+        let paths = paths.clone();
+        let recommendation = self.recommendation.clone();
+        self.plan_loading = true;
+        self.plan_task = Some(BackgroundTask::spawn(move || {
+            let models = wizard_model_download_plan(&paths, &recommendation);
+            let ffmpeg_path = meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools());
+            (models, ffmpeg_path)
+        }));
+    }
+
+    pub fn has_pending_downloads(&self) -> bool {
+        !self.pending_model_downloads.is_empty()
+    }
+
+    pub fn poll_background(&mut self, jobs: &mut JobsState) {
+        let plan_outcome = self.plan_task.as_ref().map(|task| task.poll());
+        match plan_outcome {
+            Some(TaskPoll::Ready((models, ffmpeg_path))) => {
+                self.models = models;
+                self.ffmpeg_path = ffmpeg_path;
+                self.plan_task = None;
+                self.plan_loading = false;
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.plan_task = None;
+                self.plan_loading = false;
+                self.notices.push(WizardNotice::Error(
+                    "The setup download plan worker disconnected".into(),
+                ));
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+
+        let mut index = 0;
+        while index < self.pending_model_downloads.len() {
+            let outcome = self.pending_model_downloads[index].1.poll();
+            match outcome {
+                TaskPoll::Ready(result) => {
+                    let (model_id, _) = self.pending_model_downloads.remove(index);
+                    match result.and_then(|plan| queue_model_plan(plan, jobs)) {
+                        Ok(ids) => self.notices.push(WizardNotice::Success(format!(
+                            "Queued {} verified files for {model_id}",
+                            ids.len()
+                        ))),
+                        Err(error) => self.notices.push(WizardNotice::Error(error)),
+                    }
+                }
+                TaskPoll::Disconnected => {
+                    let (model_id, _) = self.pending_model_downloads.remove(index);
+                    self.notices.push(WizardNotice::Error(format!(
+                        "Resolving download sources for {model_id} failed unexpectedly"
+                    )));
+                }
+                TaskPoll::Pending => index += 1,
+            }
+        }
     }
 
     pub fn next(&mut self) {
@@ -251,12 +323,31 @@ impl AppState {
         &mut self,
         model_id: &str,
     ) -> Result<Vec<Uuid>, String> {
+        if !self.wizard.consume_download_confirmation(model_id) {
+            return Err("Download requires explicit confirmation".into());
+        }
+        if let Some(model) = self
+            .wizard
+            .models
+            .iter()
+            .find(|model| model.id == model_id)
+            .cloned()
+        {
+            return queue_model_plan(model, &mut self.jobs);
+        }
+        validate_uncached_model_request(model_id)?;
         let paths = self.paths.clone();
-        self.start_confirmed_wizard_model_download_with(model_id, || {
-            catalog_model_download_plan(&paths, model_id, "Explicit")
-        })
+        let id = model_id.to_owned();
+        self.wizard.pending_model_downloads.push((
+            model_id.to_owned(),
+            BackgroundTask::spawn(move || {
+                catalog_model_download_plan(&paths, &id, "Explicit")
+            }),
+        ));
+        Ok(Vec::new())
     }
 
+    #[cfg(test)]
     fn start_confirmed_wizard_model_download_with<F>(
         &mut self,
         model_id: &str,
@@ -278,26 +369,7 @@ impl AppState {
             Some(model) => model,
             None => build_plan()?,
         };
-        if model.installed {
-            return Err(format!("Model is already installed: {model_id}"));
-        }
-        if !model.download_available {
-            return Err(model.download_error.unwrap_or_else(|| {
-                format!("No verified download source is available for {model_id}")
-            }));
-        }
-        let mut ids = Vec::new();
-        for file in model.files {
-            let job = DownloadJob::new(
-                model.id.clone(),
-                file.url,
-                file.destination,
-                file.sha256,
-                Some(file.size_bytes),
-            );
-            ids.push(self.jobs.queue_download(job)?);
-        }
-        Ok(ids)
+        queue_model_plan(model, &mut self.jobs)
     }
 
     pub fn confirm_wizard_ffmpeg_download(&mut self) -> Result<Uuid, String> {
@@ -415,6 +487,45 @@ impl AppState {
     }
 }
 
+fn validate_uncached_model_request(model_id: &str) -> Result<(), String> {
+    if model_id == FULL_PRECISION_TURBO_MODEL {
+        return Err(format!(
+            "The full-precision {FULL_PRECISION_TURBO_MODEL} package is not available for download; use {TURBO_16GB_MODEL} instead"
+        ));
+    }
+    let catalog = SuiteCatalog::bundled().map_err(|error| error.to_string())?;
+    if catalog.model(model_id).is_none() {
+        return Err(format!("Model is not in the bundled suite catalog: {model_id}"));
+    }
+    Ok(())
+}
+
+fn queue_model_plan(model: SetupModelPlan, jobs: &mut JobsState) -> Result<Vec<Uuid>, String> {
+    if model.installed {
+        return Err(format!("Model is already installed: {}", model.id));
+    }
+    if !model.download_available {
+        return Err(model.download_error.unwrap_or_else(|| {
+            format!(
+                "No verified download source is available for {}",
+                model.id
+            )
+        }));
+    }
+    let mut ids = Vec::new();
+    for file in model.files {
+        let job = DownloadJob::new(
+            model.id.clone(),
+            file.url,
+            file.destination,
+            file.sha256,
+            Some(file.size_bytes),
+        );
+        ids.push(jobs.queue_download(job)?);
+    }
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +600,18 @@ mod tests {
     fn navigation_and_unconfirmed_requests_never_queue_downloads() {
         let (_directory, paths) = paths();
         let mut state = AppState::new(paths);
+        assert!(state.wizard.plan_loading);
+        assert!(state.wizard.models.is_empty());
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        for _ in 0..1_000 {
+            state.poll_background_tasks(&runtime);
+            if !state.wizard.plan_loading {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!state.wizard.plan_loading);
+        assert!(!state.wizard.models.is_empty());
         state.wizard_next();
         state.wizard_next();
         assert!(state.jobs.pending_downloads.is_empty());
