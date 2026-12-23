@@ -184,6 +184,10 @@ impl NarrationQueue {
         self.jobs.iter()
     }
 
+    pub fn jobs_mut(&mut self) -> impl Iterator<Item = &mut NarrationJob> {
+        self.jobs.iter_mut()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
     }

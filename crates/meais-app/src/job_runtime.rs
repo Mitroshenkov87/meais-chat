@@ -1,3 +1,5 @@
+mod books;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -36,6 +38,8 @@ pub struct JobRuntime {
     voice: Option<ActiveJob<VoiceEvent>>,
     dubbing: Option<ActiveJob<DubbingEvent>>,
     viewer: Option<ActiveJob<ViewerEvent>>,
+    books: Option<ActiveJob<books::BooksEvent>>,
+    playback: Option<books::ActivePlayback>,
     export: Option<ActiveJob<ExportEvent>>,
     ffmpeg: Option<ActiveJob<FfmpegEvent>>,
     downloads: BTreeMap<Uuid, ActiveJob<DownloadEvent>>,
@@ -119,6 +123,8 @@ impl JobRuntime {
         self.start_voice(state, runtime);
         self.start_dubbing(state, runtime);
         self.start_viewer(state, runtime);
+        self.start_books(state, runtime);
+        self.start_playback(state, runtime);
         self.start_export(state);
         self.start_ffmpeg(state, runtime);
         self.start_downloads(state, runtime);
@@ -127,6 +133,11 @@ impl JobRuntime {
         self.poll_voice(state);
         self.poll_dubbing(state);
         self.poll_viewer(state);
+        self.poll_books(state);
+        self.poll_playback(state);
+        if state.jobs.playback_pending.is_some() {
+            self.start_playback(state, runtime);
+        }
         self.poll_export(state);
         self.poll_ffmpeg(state);
         self.poll_downloads(state, runtime);
@@ -137,6 +148,9 @@ impl JobRuntime {
             || self.lora.is_some()
             || self.voice.is_some()
             || self.dubbing.is_some()
+            || self.viewer.is_some()
+            || self.books.is_some()
+            || self.playback.is_some()
             || self.export.is_some()
             || self.ffmpeg.is_some()
             || !self.downloads.is_empty()

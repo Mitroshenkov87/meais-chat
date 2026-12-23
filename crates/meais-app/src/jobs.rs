@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use meais_books::audiobook::assembly::AssemblyPlan;
+use meais_books::audiobook::tts_worker::NarrationQueue;
 use meais_books::audiobook::voice_training::{voice_id, VoiceTrainingConfig};
 use meais_chat_engine::CancellationToken as DubbingCancellationToken;
 use meais_core::export::ExportProjectRequest;
@@ -63,6 +65,45 @@ pub struct ViewerJobState {
     pub progress: Option<JobProgress>,
     pub cancellation: Option<DubbingCancellationToken>,
     pub(crate) pending: Option<ViewerJobRequest>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BooksJobRequest {
+    Narration {
+        queue: NarrationQueue,
+        model_id: String,
+        chapter: meais_books::audiobook::model::Chapter,
+    },
+    Assemble(AssemblyPlan),
+}
+
+#[derive(Default)]
+pub struct BooksJobState {
+    pub progress: Option<JobProgress>,
+    pub cancellation: Option<DubbingCancellationToken>,
+    pub(crate) pending: Option<BooksJobRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackCommand {
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlaybackParameters {
+    pub path: PathBuf,
+    pub chapter_id: uuid::Uuid,
+    pub start_ms: u64,
+    pub speed: f32,
+    pub volume: f32,
+}
+
+impl BooksJobState {
+    pub fn is_running(&self) -> bool {
+        self.progress.as_ref().is_some_and(JobProgress::is_running)
+    }
 }
 
 #[derive(Default)]
@@ -180,6 +221,8 @@ pub struct JobsState {
     pub voice: VoiceJobState,
     pub dubbing: DubbingRuntimeState,
     pub viewer: ViewerJobState,
+    pub books: BooksJobState,
+    pub playback_pending: Option<PlaybackParameters>,
     pub export: ExportJobState,
     pub ffmpeg: FfmpegJobState,
     pub downloads: BTreeMap<Uuid, DownloadViewState>,
@@ -199,6 +242,8 @@ impl Default for JobsState {
             voice: VoiceJobState::default(),
             dubbing: DubbingRuntimeState::default(),
             viewer: ViewerJobState::default(),
+            books: BooksJobState::default(),
+            playback_pending: None,
             export: ExportJobState::default(),
             ffmpeg: FfmpegJobState::default(),
             downloads: BTreeMap::new(),
@@ -428,6 +473,56 @@ impl JobsState {
         }
     }
 
+    pub fn start_books(&mut self, request: BooksJobRequest) -> Result<String, String> {
+        if self
+            .books
+            .progress
+            .as_ref()
+            .is_some_and(JobProgress::is_running)
+        {
+            return Err("A BookCraft narration or assembly job is already running".into());
+        }
+        let (title, step) = match &request {
+            BooksJobRequest::Narration { queue, .. } => {
+                if queue.is_empty() {
+                    return Err("The narration queue is empty".into());
+                }
+                ("BookCraft narration", "Waiting for the narration worker")
+            }
+            BooksJobRequest::Assemble(plan) => {
+                if plan.items.is_empty() {
+                    return Err("Narrated audio is required before assembly".into());
+                }
+                if self
+                    .viewer
+                    .progress
+                    .as_ref()
+                    .is_some_and(JobProgress::is_running)
+                {
+                    return Err("Wait for the ViewCraft GPU job to finish".into());
+                }
+                (
+                    "BookCraft audiobook assembly",
+                    "Waiting for the audio runtime",
+                )
+            }
+        };
+        let id = Uuid::new_v4().to_string();
+        self.books.cancellation = Some(DubbingCancellationToken::new());
+        self.books.progress = Some(JobProgress::start_with_id(&id, title, step, Instant::now()));
+        self.books.pending = Some(request);
+        Ok(id)
+    }
+
+    pub fn cancel_books(&mut self) {
+        if let Some(cancellation) = &self.books.cancellation {
+            cancellation.cancel();
+        }
+        if let Some(progress) = &mut self.books.progress {
+            progress.set_step("Cancellation requested");
+        }
+    }
+
     pub fn start_dubbing(&mut self, checkpoint: PathBuf, job_id: Uuid) {
         if self
             .dubbing
@@ -589,6 +684,7 @@ impl JobsState {
             ("voice", self.voice.progress.as_ref()),
             ("dubbing", self.dubbing.progress.as_ref()),
             ("viewer", self.viewer.progress.as_ref()),
+            ("books", self.books.progress.as_ref()),
             ("export", self.export.progress.as_ref()),
             ("ffmpeg", self.ffmpeg.progress.as_ref()),
         ] {
@@ -621,6 +717,7 @@ impl JobsState {
             "voice" => self.cancel_voice(),
             "dubbing" => self.cancel_dubbing(),
             "viewer" => self.cancel_viewer(),
+            "books" => self.cancel_books(),
             "export" => self.cancel_export(),
             "ffmpeg" => self.cancel_ffmpeg(),
             "download" => {

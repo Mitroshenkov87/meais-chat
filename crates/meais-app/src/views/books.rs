@@ -5,14 +5,21 @@ use meais_books::plotweaver::export::ManuscriptFormat;
 
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
+use crate::jobs::JobsState;
 use crate::state::{BooksMode, BooksViewState};
 use crate::theme::{
     page_header, pill, section_header, show_card, ERROR, HONEY, SPACE_2, SPACE_3, SUCCESS,
     TEXT_SECONDARY, WARNING,
 };
-use crate::views::{format_duration, notice, plan_preview_banner};
+use crate::views::{format_duration, notice};
 
-pub fn show(ui: &mut egui::Ui, language: Language, state: &mut BooksViewState) {
+pub fn show(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut BooksViewState,
+    jobs: &mut JobsState,
+    reduced_motion: bool,
+) {
     let tr = |text| t(language, text);
     let mut action = None;
     ui.horizontal(|ui| {
@@ -35,17 +42,48 @@ pub fn show(ui: &mut egui::Ui, language: Language, state: &mut BooksViewState) {
         });
     });
     ui.separator();
+    let mut cancel_books = false;
     match state.mode {
-        BooksMode::Audiobook => audiobook(ui, language, state, &mut action),
+        BooksMode::Audiobook => audiobook(
+            ui,
+            language,
+            state,
+            &mut action,
+            &mut cancel_books,
+            reduced_motion,
+            jobs.books.progress.as_ref(),
+        ),
         BooksMode::Plotweaver => plotweaver(ui, language, state, &mut action),
     }
     notice(ui, language, &state.notice);
+    if cancel_books {
+        jobs.cancel_books();
+    }
     if let Some(action) = action {
         match action {
             Action::LoadBook => state.load_book(),
-            Action::Queue => state.queue_chapter(),
-            Action::Assemble => state.plan_assembly(),
-            Action::Playback => state.toggle_playback(),
+            Action::Queue => state.start_queue_chapter(jobs),
+            Action::ResumeQueue => state.resume_queue(jobs),
+            Action::Assemble => state.start_assembly(jobs),
+            Action::StopPlayback => state.stop_playback(),
+            Action::Playback => {
+                let start = state.playback.as_ref().is_some_and(|playback| {
+                    matches!(
+                        playback.status,
+                        meais_books::audiobook::playback::PlaybackStatus::Stopped
+                            | meais_books::audiobook::playback::PlaybackStatus::Ended
+                    )
+                });
+                state.playback_pending = state.toggle_playback();
+                if start {
+                    if let Some(parameters) = state.playback_parameters() {
+                        jobs.playback_pending = Some(parameters);
+                        if let Some(playback) = state.playback.as_mut() {
+                            playback.set_buffering(true);
+                        }
+                    }
+                }
+            }
             Action::CreatePlot => state.create_plot(),
             Action::LoadPlot => state.load_plot(),
             Action::SavePlot => state.save_plot(),
@@ -62,6 +100,9 @@ fn audiobook(
     language: Language,
     state: &mut BooksViewState,
     action: &mut Option<Action>,
+    cancel_books: &mut bool,
+    reduced_motion: bool,
+    progress: Option<&crate::ui::JobProgress>,
 ) {
     let tr = |text| t(language, text);
     show_card(ui, |ui| {
@@ -109,7 +150,7 @@ fn audiobook(
         });
         let normalized_preview = state.normalized_preview();
         let queued_jobs = state.narration_queue.len();
-        let selected_chapter = &mut state.selected_chapter;
+        let mut chapter_selection = None;
         ui.columns(2, |columns| {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -118,12 +159,12 @@ fn audiobook(
                     for (index, chapter) in book.chapters.iter().enumerate() {
                         if ui
                             .selectable_label(
-                                *selected_chapter == index,
+                                state.selected_chapter == index,
                                 format!("{:02}. {}", index + 1, chapter.title),
                             )
                             .clicked()
                         {
-                            *selected_chapter = index;
+                            chapter_selection = Some(index);
                         }
                         ui.label(
                             RichText::new(format!(
@@ -143,7 +184,6 @@ fn audiobook(
                     tr("Segment preview"),
                     Some(tr("Normalization and stress are applied before synthesis")),
                 );
-                plan_preview_banner(ui, language);
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .max_height((ui.available_height() - 64.0).max(160.0))
@@ -151,7 +191,11 @@ fn audiobook(
                         ui.label(normalized_preview);
                     });
                 ui.horizontal(|ui| {
-                    if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: narration queue"))
+                    if queued_jobs > 0 {
+                        if icon_text_button(ui, OrbIcon::Play, tr("Resume narration")).clicked() {
+                            *action = Some(Action::ResumeQueue);
+                        }
+                    } else if icon_text_button(ui, OrbIcon::Check, tr("Narrate selected chapter"))
                         .clicked()
                     {
                         *action = Some(Action::Queue);
@@ -160,17 +204,27 @@ fn audiobook(
                 });
             });
         });
+        if let Some(index) = chapter_selection {
+            state.select_chapter(index);
+        }
 
-        plan_preview_banner(ui, language);
+        if let Some(progress) = progress {
+            *cancel_books |=
+                crate::ui::job_progress::job_progress_card(ui, language, progress, reduced_motion);
+        }
         crate::views::text_edit_row(
             ui,
             &mut state.audiobook_output,
             tr("Audiobook output path"),
             |ui| {
-                if icon_text_button(ui, OrbIcon::Play, tr("Preview playback")).clicked() {
+                if icon_text_button(ui, OrbIcon::Play, tr("Play / pause preview")).clicked() {
                     *action = Some(Action::Playback);
                 }
-                if icon_text_button(ui, OrbIcon::Check, tr("Preview plan: assembly")).clicked() {
+                if icon_text_button(ui, OrbIcon::Stop, tr("Stop preview")).clicked() {
+                    *action = Some(Action::StopPlayback);
+                }
+                if primary_icon_text_button(ui, OrbIcon::Check, tr("Assemble audiobook")).clicked()
+                {
                     *action = Some(Action::Assemble);
                 }
                 ComboBox::from_id_salt("audiobook-format")
@@ -460,8 +514,10 @@ impl PathBufExt {
 enum Action {
     LoadBook,
     Queue,
+    ResumeQueue,
     Assemble,
     Playback,
+    StopPlayback,
     CreatePlot,
     LoadPlot,
     SavePlot,

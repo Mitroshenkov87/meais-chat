@@ -244,7 +244,7 @@ fn viewer_actions_queue_live_jobs() {
 }
 
 #[test]
-fn books_narration_and_assembly_previews_only_report_plans() {
+fn books_narration_and_assembly_queue_live_jobs() {
     use meais_books::audiobook::model::AudioSegmentRef;
 
     let directory = tempfile::tempdir().expect("temp dir");
@@ -268,22 +268,30 @@ fn books_narration_and_assembly_previews_only_report_plans() {
     state.selected_voice = Some(uuid::Uuid::new_v4());
     state.selected_chapter = 0;
 
-    state.queue_chapter();
-    let queued = state.narration_queue.len();
-    assert!(queued > 0);
-    assert_eq!(
-        state.notice,
-        Some(format!(
-            "Narration plan preview only (no audio generated): {queued} segments"
-        ))
-    );
+    let mut jobs = crate::jobs::JobsState::default();
+    state.start_queue_chapter(&mut jobs);
+    assert!(!state.narration_queue.is_empty());
+    assert!(jobs.books.is_running());
+    assert!(matches!(
+        jobs.books.pending,
+        Some(crate::jobs::BooksJobRequest::Narration { .. })
+    ));
+    jobs.books.pending = None;
+    jobs.books
+        .progress
+        .as_mut()
+        .expect("narration progress")
+        .complete(std::time::Instant::now());
+    state.book.as_mut().expect("book ingested").chapters[0].audio =
+        Some(AudioSegmentRef::new("chapter.wav", 2000, 24_000, 1));
 
-    state.plan_assembly();
+    state.start_assembly(&mut jobs);
     assert!(state.assembly.is_some());
-    assert_eq!(
-        state.notice.as_deref(),
-        Some("Assembly plan preview only (no audiobook file written): 0.0 minutes")
-    );
+    assert!(matches!(
+        jobs.books.pending,
+        Some(crate::jobs::BooksJobRequest::Assemble(_))
+    ));
+    assert!(jobs.books.is_running());
     assert!(!output.exists());
     assert!(!directory.path().join("segments").exists());
 }

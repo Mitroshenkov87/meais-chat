@@ -553,9 +553,13 @@ impl MeaisApp {
                             self.state.dispatch(command);
                         }
                     }
-                    StudioTab::Books => {
-                        views::books::show(ui, self.state.settings.language, &mut self.state.books)
-                    }
+                    StudioTab::Books => views::books::show(
+                        ui,
+                        self.state.settings.language,
+                        &mut self.state.books,
+                        &mut self.state.jobs,
+                        reduced,
+                    ),
                     StudioTab::CanvasStudio => {
                         if let Some(command) = views::images::show_canvas(
                             ui,

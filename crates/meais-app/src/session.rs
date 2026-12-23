@@ -338,6 +338,7 @@ impl SessionSnapshot {
         state.books.audiobook_output = self.books.audiobook_output;
         state.books.audiobook_format = self.books.audiobook_format;
         state.books.assembly = self.books.assembly;
+        state.books.refresh_playback();
         state.books.plot = self.books.plot;
         state.books.plot_path = self.books.plot_path;
         state.books.plot_title = self.books.plot_title;

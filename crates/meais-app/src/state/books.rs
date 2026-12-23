@@ -44,6 +44,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+const TTS_MODEL_ID: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BooksMode {
@@ -63,8 +65,10 @@ pub struct BooksViewState {
     pub normalize_text: bool,
     pub narration_queue: NarrationQueue,
     pub playback: Option<PlaybackState>,
+    pub playback_pending: Option<crate::jobs::PlaybackCommand>,
     pub audiobook_output: String,
     pub audiobook_format: ExportFormat,
+    pub playback_path: Option<PathBuf>,
     pub assembly: Option<AssemblyPlan>,
     pub plot: Option<PlotProject>,
     pub plot_path: String,
@@ -100,8 +104,10 @@ impl BooksViewState {
             normalize_text: true,
             narration_queue: NarrationQueue::new(),
             playback: None,
+            playback_pending: None,
             audiobook_output: "audiobook.m4b".into(),
             audiobook_format: ExportFormat::M4b,
+            playback_path: None,
             assembly: None,
             plot: None,
             plot_path: String::new(),
@@ -123,9 +129,10 @@ impl BooksViewState {
     pub fn load_book(&mut self) {
         match ingest_book(self.source_path.trim()) {
             Ok(book) => {
-                self.playback = PlaybackState::new(&book).ok();
+                self.clear_playback();
                 self.book = Some(book);
                 self.selected_chapter = 0;
+                self.refresh_playback();
                 self.narration_queue = NarrationQueue::new();
                 self.assembly = None;
                 self.notice = Some("Book ingested".into());
@@ -160,62 +167,246 @@ impl BooksViewState {
         }
     }
 
-    pub fn queue_chapter(&mut self) {
-        let Some(voice_id) = self.selected_voice else {
+    pub fn start_queue_chapter(&mut self, jobs: &mut crate::jobs::JobsState) {
+        self.start_narration(jobs, false);
+    }
+
+    pub fn resume_queue(&mut self, jobs: &mut crate::jobs::JobsState) {
+        self.start_narration(jobs, true);
+    }
+
+    fn start_narration(&mut self, jobs: &mut crate::jobs::JobsState, resume: bool) {
+        if jobs.books.is_running() {
+            self.notice = Some("A BookCraft narration or assembly job is already running".into());
+            return;
+        }
+        if self.selected_voice.is_none() {
             self.notice = Some("Create a voice profile before queuing narration".into());
             return;
-        };
-        let Some(book) = &self.book else {
+        }
+        let Some(chapter) = self.selected_chapter().cloned() else {
+            self.notice = Some("Load a book and select a chapter before narration".into());
             return;
         };
-        let Some(chapter) = book.chapters.get(self.selected_chapter) else {
+        if resume
+            && self
+                .narration_queue
+                .jobs()
+                .any(|job| job.request.chapter_id != chapter.id)
+        {
+            self.notice = Some(
+                "Select the chapter whose narration was cancelled, or start a new narration".into(),
+            );
             return;
-        };
-        let output = PathBuf::from(&self.audiobook_output)
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("segments");
-        match self.narration_queue.enqueue_chapter(
-            chapter,
-            voice_id,
-            &book.metadata.language,
-            output,
-        ) {
-            Ok(count) => {
-                self.notice = Some(format!(
-                    "Narration plan preview only (no audio generated): {count} segments"
-                ))
+        }
+        let mut queue = NarrationQueue::new();
+        let count = if resume {
+            for job in self.narration_queue.jobs() {
+                if job.status == meais_books::audiobook::model::NarrationStatus::Completed
+                    && job.result.is_some()
+                {
+                    continue;
+                }
+                if let Err(error) = queue.enqueue(job.request.clone()) {
+                    self.notice = Some(error.to_string());
+                    return;
+                }
             }
-            Err(error) => self.notice = Some(error.to_string()),
+            queue.len()
+        } else {
+            let Some(book) = &self.book else {
+                return;
+            };
+            let output = PathBuf::from(&self.audiobook_output)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("segments");
+            match queue.enqueue_chapter(
+                &chapter,
+                self.selected_voice.expect("voice checked above"),
+                &book.metadata.language,
+                output,
+            ) {
+                Ok(count) => count,
+                Err(error) => {
+                    self.notice = Some(error.to_string());
+                    return;
+                }
+            }
+        };
+        if count == 0 {
+            self.notice = Some("No unfinished text to narrate".into());
+            return;
+        }
+        let chapter_id = chapter.id;
+        match jobs.start_books(crate::jobs::BooksJobRequest::Narration {
+            queue: queue.clone(),
+            model_id: TTS_MODEL_ID.into(),
+            chapter,
+        }) {
+            Ok(_) => {
+                if !resume {
+                    self.stop_playback();
+                    if let Some(stored) = self.book.as_mut().and_then(|book| {
+                        book.chapters.iter_mut().find(|item| item.id == chapter_id)
+                    }) {
+                        stored.audio = None;
+                        stored.narration = meais_books::audiobook::model::NarrationStatus::Queued;
+                        for paragraph in &mut stored.paragraphs {
+                            paragraph.audio_segments.clear();
+                            if !paragraph.text.trim().is_empty() {
+                                paragraph.narration =
+                                    meais_books::audiobook::model::NarrationStatus::Queued;
+                            }
+                        }
+                    }
+                    self.refresh_playback();
+                }
+                self.narration_queue = queue;
+                self.notice = Some(format!("Narration queued · {count} segments"));
+            }
+            Err(error) => self.notice = Some(error),
         }
     }
 
-    pub fn plan_assembly(&mut self) {
+    pub fn start_assembly(&mut self, jobs: &mut crate::jobs::JobsState) {
+        if jobs.books.is_running() {
+            self.notice = Some("A BookCraft narration or assembly job is already running".into());
+            return;
+        }
         let Some(book) = &self.book else {
+            self.notice = Some("Load a book before assembly".into());
             return;
         };
+        if book.chapters.is_empty() {
+            self.notice = Some("The book has no chapters".into());
+            return;
+        }
+        if book.chapters.iter().any(|chapter| chapter.audio.is_none()) {
+            self.notice = Some("Narrate every chapter before assembling the audiobook".into());
+            return;
+        }
         let spec =
             AssemblySpec::from_project(book, self.audiobook_output.clone(), self.audiobook_format);
         match AssemblyPlanner::plan(spec) {
             Ok(plan) => {
-                self.notice = Some(format!(
-                    "Assembly plan preview only (no audiobook file written): {:.1} minutes",
-                    plan.total_duration_ms as f64 / 60_000.0
-                ));
-                self.assembly = Some(plan);
+                match jobs.start_books(crate::jobs::BooksJobRequest::Assemble(plan.clone())) {
+                    Ok(_) => {
+                        self.notice = Some(format!(
+                            "Audiobook assembly queued · {}",
+                            self.audiobook_output
+                        ));
+                        self.assembly = Some(plan);
+                    }
+                    Err(error) => self.notice = Some(error),
+                }
             }
             Err(error) => self.notice = Some(error.to_string()),
         }
     }
 
-    pub fn toggle_playback(&mut self) {
-        if let Some(playback) = &mut self.playback {
-            if playback.status == PlaybackStatus::Playing {
-                playback.pause();
-            } else {
-                playback.play();
+    pub fn preview_audio_path(&self) -> Option<PathBuf> {
+        let chapter = self.selected_chapter()?;
+        chapter
+            .audio
+            .as_ref()
+            .map(|audio| audio.path.clone())
+            .or_else(|| {
+                chapter
+                    .paragraphs
+                    .first()?
+                    .audio_segments
+                    .first()
+                    .map(|audio| audio.path.clone())
+            })
+    }
+
+    pub fn refresh_playback(&mut self) -> bool {
+        self.playback_path = self.preview_audio_path();
+        let previous = self.playback.take();
+        let selected = self.selected_chapter().map(|chapter| chapter.id);
+        self.playback = self
+            .book
+            .as_ref()
+            .and_then(|book| PlaybackState::new(book).ok());
+        if let (Some(playback), Some(previous)) = (self.playback.as_mut(), previous) {
+            playback.speed = previous.speed;
+            playback.volume = previous.volume;
+            if previous.project_id == playback.project_id {
+                if let Some(chapter_id) = selected {
+                    let _ = playback.jump_to_chapter(chapter_id);
+                    if previous.position.chapter_id == chapter_id {
+                        playback.position = previous.position;
+                        playback.status = previous.status;
+                    }
+                }
+            } else if let Some(chapter_id) = selected {
+                let _ = playback.jump_to_chapter(chapter_id);
             }
         }
+        self.playback_path.is_some()
+    }
+
+    pub fn select_chapter(&mut self, index: usize) {
+        if self.selected_chapter == index
+            || self
+                .book
+                .as_ref()
+                .is_none_or(|book| index >= book.chapters.len())
+        {
+            return;
+        }
+        self.stop_playback();
+        self.selected_chapter = index;
+        self.refresh_playback();
+    }
+
+    pub fn playback_parameters(&self) -> Option<crate::jobs::PlaybackParameters> {
+        let playback = self.playback.as_ref()?;
+        Some(crate::jobs::PlaybackParameters {
+            path: self.playback_path.clone()?,
+            chapter_id: playback.position.chapter_id,
+            start_ms: playback.position.position_ms,
+            speed: playback.speed,
+            volume: playback.volume,
+        })
+    }
+
+    pub fn toggle_playback(&mut self) -> Option<crate::jobs::PlaybackCommand> {
+        if self.playback_path.is_none() {
+            self.notice = Some("Narrate the selected chapter first to create preview audio".into());
+            return None;
+        }
+        let playback = self.playback.as_mut()?;
+        match playback.status {
+            PlaybackStatus::Playing | PlaybackStatus::Buffering => {
+                playback.pause();
+                Some(crate::jobs::PlaybackCommand::Pause)
+            }
+            PlaybackStatus::Paused => {
+                playback.play();
+                Some(crate::jobs::PlaybackCommand::Resume)
+            }
+            PlaybackStatus::Stopped | PlaybackStatus::Ended => {
+                playback.play();
+                None
+            }
+        }
+    }
+
+    pub fn stop_playback(&mut self) {
+        if let Some(playback) = self.playback.as_mut() {
+            playback.stop();
+        }
+        self.playback_pending = Some(crate::jobs::PlaybackCommand::Stop);
+    }
+
+    pub fn clear_playback(&mut self) {
+        if let Some(playback) = self.playback.as_mut() {
+            playback.stop();
+        }
+        self.playback_path = None;
+        self.playback_pending = Some(crate::jobs::PlaybackCommand::Stop);
     }
 
     pub fn create_plot(&mut self) {
@@ -519,5 +710,99 @@ impl DubbingViewState {
             self.transcript_draft = Some(transcript);
         }
         self.notice = Some("Translation handoff added to the transcript editor".into());
+    }
+}
+
+#[cfg(test)]
+mod live_execution_tests {
+    use super::*;
+    use meais_books::audiobook::model::{BookMetadata, Chapter, Paragraph};
+
+    fn book() -> BookProject {
+        let mut book = BookProject::new(BookMetadata {
+            title: "Live narration".into(),
+            language: "en".into(),
+            ..BookMetadata::default()
+        });
+        book.chapters = vec![Chapter::new(
+            "Chapter 1",
+            vec![Paragraph::new("Hello narration.")],
+        )];
+        book
+    }
+
+    #[test]
+    fn narration_and_assembly_are_live_exclusive_jobs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = MeaisPaths::from_home(directory.path());
+        let mut state = BooksViewState::new(&paths);
+        let mut jobs = crate::jobs::JobsState::default();
+        state.book = Some(book());
+        state.selected_voice = Some(Uuid::new_v4());
+        state.audiobook_output = directory
+            .path()
+            .join("book.m4b")
+            .to_string_lossy()
+            .into_owned();
+        state.start_queue_chapter(&mut jobs);
+        assert!(jobs.books.is_running());
+        assert!(matches!(
+            jobs.books.pending,
+            Some(crate::jobs::BooksJobRequest::Narration { .. })
+        ));
+        state.start_assembly(&mut jobs);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("A BookCraft narration or assembly job is already running")
+        );
+        jobs.cancel_books();
+        assert!(jobs
+            .books
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled()));
+    }
+
+    #[test]
+    fn playback_starts_only_with_generated_or_chapter_audio() {
+        let paths = MeaisPaths::from_home("tests");
+        let mut state = BooksViewState::new(&paths);
+        state.book = Some(book());
+        assert!(!state.refresh_playback());
+        assert_eq!(state.toggle_playback(), None);
+        assert_eq!(
+            state.playback.as_ref().map(|playback| playback.status),
+            Some(PlaybackStatus::Stopped)
+        );
+        let audio =
+            meais_books::audiobook::model::AudioSegmentRef::new("chapter.wav", 100, 24_000, 1);
+        state.book.as_mut().unwrap().chapters[0].audio = Some(audio);
+        assert!(state.refresh_playback());
+        assert_eq!(state.toggle_playback(), None);
+        let parameters = state.playback_parameters().expect("playback request");
+        assert_eq!(parameters.path, PathBuf::from("chapter.wav"));
+        assert_eq!(parameters.start_ms, 0);
+        assert_eq!(
+            state.playback.as_ref().map(|playback| playback.status),
+            Some(PlaybackStatus::Playing)
+        );
+        assert_eq!(
+            state.toggle_playback(),
+            Some(crate::jobs::PlaybackCommand::Pause)
+        );
+        assert_eq!(
+            state.playback.as_ref().map(|playback| playback.status),
+            Some(PlaybackStatus::Paused)
+        );
+        assert_eq!(
+            state.toggle_playback(),
+            Some(crate::jobs::PlaybackCommand::Resume)
+        );
+        state.clear_playback();
+        assert!(state.playback_path.is_none());
+        assert_eq!(
+            state.playback_pending,
+            Some(crate::jobs::PlaybackCommand::Stop)
+        );
     }
 }
