@@ -21,7 +21,7 @@ use meais_images::forge::LoraTrainingMode;
 use meais_images::forge::QualityGateConfig;
 use meais_images::forge::TrainingJob;
 use meais_images::policy::AdultContext;
-use meais_images::policy::FailClosedAgeEstimator;
+use meais_images::policy::WorkerAgeEstimator;
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -345,7 +345,7 @@ impl ImagesViewState {
                 "General policy gate: ready".into()
             }
             _ => {
-                let estimator = FailClosedAgeEstimator;
+                let estimator = WorkerAgeEstimator::default();
                 format!(
                     "Restricted policy gate: {} is required and fails closed when unavailable",
                     estimator.descriptor().name
