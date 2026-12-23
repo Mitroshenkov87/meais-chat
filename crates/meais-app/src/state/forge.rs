@@ -1,0 +1,559 @@
+use meais_books::audiobook::voice_training::voice_id;
+use meais_books::audiobook::voice_training::write_dry_run_manifest;
+use meais_books::audiobook::voice_training::TrainingClip;
+use meais_books::audiobook::voice_training::VoiceTrainingConfig;
+use meais_books::audiobook::voice_training::VoiceTrainingPlan;
+use meais_books::audiobook::voice_training::{
+    dry_run as dry_run_voice, scan_dataset as scan_voice_dataset,
+};
+use meais_books::audiobook::voices::VoiceProfile;
+use meais_books::audiobook::voices::VoiceRegistry;
+use meais_core::MeaisPaths;
+use meais_images::canvas::CanvasJobSpec;
+use meais_images::canvas::DEFAULT_BASE_MODEL_ID;
+use meais_images::forge::scan_dataset;
+use meais_images::forge::BaseModelKind;
+use meais_images::forge::CaptionQueue;
+use meais_images::forge::DatasetManifest;
+use meais_images::forge::LoraRecord;
+use meais_images::forge::LoraTrainingConfig;
+use meais_images::forge::LoraTrainingMode;
+use meais_images::forge::QualityGateConfig;
+use meais_images::forge::TrainingJob;
+use meais_images::policy::AdultContext;
+use meais_images::policy::FailClosedAgeEstimator;
+use serde::Deserialize;
+use serde::Serialize;
+use std::path::PathBuf;
+
+use super::{BackgroundTask, TaskPoll};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelForgeTab {
+    ImageLora,
+    Voices,
+}
+
+pub struct ImagesViewState {
+    pub forge_tab: ModelForgeTab,
+    pub job: CanvasJobSpec,
+    pub seed_input: String,
+    pub last_canvas_plan: Option<CanvasJobSpec>,
+    pub gallery: Vec<PathBuf>,
+    pub gallery_input: String,
+    pub training: LoraTrainingConfig,
+    pub model_age_input: String,
+    model_age_input_value: Option<u8>,
+    pub dataset: Option<DatasetManifest>,
+    pub captions: Option<CaptionQueue>,
+    pub likeness: QualityGateConfig,
+    pub lora_record_path: String,
+    pub lora_file_path: String,
+    pub trusted_public_key: String,
+    pub lora_record: Option<LoraRecord>,
+    pub signature_status: Option<String>,
+    pub incoming_caption: Option<(String, PathBuf)>,
+    pub validation_attempted: bool,
+    pub notice: Option<String>,
+    pub dataset_scanning: bool,
+    dataset_scan_root: PathBuf,
+    dataset_scan_task: Option<BackgroundTask<Result<DatasetManifest, String>>>,
+}
+
+impl Default for ImagesViewState {
+    fn default() -> Self {
+        let job = CanvasJobSpec::default();
+        let seed_input = job.seed_display();
+        let training = LoraTrainingConfig::default();
+        let model_age_input = training
+            .model_age
+            .map(|age| age.to_string())
+            .unwrap_or_default();
+        let model_age_input_value = training.model_age;
+        Self {
+            forge_tab: ModelForgeTab::ImageLora,
+            job,
+            seed_input,
+            last_canvas_plan: None,
+            gallery: Vec::new(),
+            gallery_input: String::new(),
+            training,
+            model_age_input,
+            model_age_input_value,
+            dataset: None,
+            captions: None,
+            likeness: QualityGateConfig::default(),
+            lora_record_path: String::new(),
+            lora_file_path: String::new(),
+            trusted_public_key: String::new(),
+            lora_record: None,
+            signature_status: None,
+            incoming_caption: None,
+            validation_attempted: false,
+            notice: None,
+            dataset_scanning: false,
+            dataset_scan_root: PathBuf::new(),
+            dataset_scan_task: None,
+        }
+    }
+}
+
+impl ImagesViewState {
+    pub fn sync_model_age_input(&mut self) {
+        if self.model_age_input_value != self.training.model_age {
+            self.model_age_input = self
+                .training
+                .model_age
+                .map(|age| age.to_string())
+                .unwrap_or_default();
+            self.model_age_input_value = self.training.model_age;
+        }
+    }
+
+    pub fn update_model_age_from_input(&mut self) {
+        let input = self.model_age_input.trim();
+        self.training.model_age = if input.is_empty() {
+            None
+        } else {
+            input.parse::<u8>().ok()
+        };
+        self.model_age_input_value = self.training.model_age;
+    }
+
+    pub fn prepare_canvas_job(&mut self) -> Option<CanvasJobSpec> {
+        match self.seed_input.trim().parse::<u64>() {
+            Ok(seed) => self.job.seed = seed,
+            Err(error) => {
+                self.notice = Some(format!("Invalid seed: {error}"));
+                return None;
+            }
+        }
+        match self.job.validate() {
+            Ok(()) => Some(self.job.clone()),
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                None
+            }
+        }
+    }
+
+    pub fn plan_canvas(&mut self) {
+        if let Some(job) = self.prepare_canvas_job() {
+            self.notice = Some(format!(
+                "Canvas plan preview only (job {} valid, no image generated)",
+                job.id
+            ));
+            self.last_canvas_plan = Some(job);
+        }
+    }
+
+    pub fn set_aspect_ratio(&mut self, width: u32, height: u32) {
+        self.job.width = width;
+        self.job.height = height;
+    }
+
+    pub fn use_canvas_source(&mut self, path: PathBuf) {
+        self.job.source_image = Some(path.clone());
+        self.notice = Some(format!("Canvas source set to {}", path.display()));
+    }
+
+    pub fn set_forge_dataset_root(&mut self, root: PathBuf) {
+        if self.training.dataset_root != root {
+            self.dataset = None;
+            self.captions = None;
+            self.dataset_scan_task = None;
+            self.dataset_scanning = false;
+        }
+        self.training.dataset_root = root;
+    }
+
+    pub fn add_gallery_output(&mut self) {
+        let path = gallery_path_from_input(&self.gallery_input);
+        if path.is_file() {
+            self.gallery.push(path.clone());
+            self.notice = Some(format!("Added {}", path.display()));
+            self.gallery_input.clear();
+        } else {
+            self.notice = Some("Choose an existing image output".into());
+        }
+    }
+
+    pub fn scan_forge_dataset(&mut self) {
+        let root = self.training.dataset_root.clone();
+        let mode = self.training.dataset_mode;
+        self.dataset_scan_root = root.clone();
+        self.dataset_scanning = true;
+        self.dataset_scan_task = Some(BackgroundTask::spawn(move || {
+            scan_dataset(&root, mode).map_err(|error| error.to_string())
+        }));
+    }
+
+    pub fn scan_forge_dataset_blocking(&mut self) {
+        self.dataset_scan_task = None;
+        self.dataset_scanning = false;
+        let result = scan_dataset(&self.training.dataset_root, self.training.dataset_mode)
+            .map_err(|error| error.to_string());
+        self.apply_dataset_scan(result);
+    }
+
+    pub fn poll_dataset_scan(&mut self) {
+        let outcome = self.dataset_scan_task.as_ref().map(|task| task.poll());
+        match outcome {
+            Some(TaskPoll::Ready(result)) => {
+                let current = self.training.dataset_root == self.dataset_scan_root;
+                self.dataset_scan_task = None;
+                self.dataset_scanning = false;
+                if current {
+                    self.apply_dataset_scan(result);
+                }
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.dataset_scan_task = None;
+                self.dataset_scanning = false;
+                self.notice = Some("The dataset scan worker disconnected".into());
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+    }
+
+    fn apply_dataset_scan(&mut self, result: Result<DatasetManifest, String>) {
+        match result {
+            Ok(dataset) => {
+                self.captions = Some(CaptionQueue::from_dataset(&dataset));
+                self.notice = Some(format!("Scanned {} dataset images", dataset.entries.len()));
+                self.dataset = Some(dataset);
+            }
+            Err(error) => {
+                self.dataset = None;
+                self.captions = None;
+                self.notice = Some(error);
+            }
+        }
+    }
+
+    pub fn has_forge_dataset(&self) -> bool {
+        self.dataset.as_ref().is_some_and(|dataset| {
+            dataset.root == self.training.dataset_root && !dataset.entries.is_empty()
+        })
+    }
+
+    pub fn inspect_training_source(&mut self) {
+        match self.training.inspect_source_lora() {
+            Ok(source) => {
+                self.training.rank = source.rank;
+                match BaseModelKind::custom(source.base_model_id.clone()) {
+                    Ok(base_model) => self.training.base_model = base_model,
+                    Err(error) => {
+                        self.notice = Some(error.to_string());
+                        return;
+                    }
+                }
+                self.notice = Some(format!(
+                    "Source LoRA: {} tensors · rank {} · base {}",
+                    source.tensor_count, source.rank, source.base_model_id
+                ));
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn training_validation_error(&self) -> Option<String> {
+        if self.training.mode == LoraTrainingMode::MakeUncensored && !self.has_forge_dataset() {
+            return Some("Make uncensored requires a scanned dataset containing images".into());
+        }
+        self.training
+            .validate()
+            .and_then(|()| self.likeness.validate())
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    pub fn validate_training(&mut self) {
+        self.validation_attempted = true;
+        self.notice = Some(match self.training_validation_error() {
+            Some(error) => error,
+            None => "LoRA v2 training configuration is valid".into(),
+        });
+    }
+
+    pub fn prepare_training_job(&mut self) -> Option<TrainingJob> {
+        self.validation_attempted = true;
+        match self.training_validation_error() {
+            Some(error) => {
+                self.notice = Some(error);
+                None
+            }
+            None => Some(TrainingJob::new(self.training.clone())),
+        }
+    }
+
+    pub fn load_lora_record(&mut self) {
+        match LoraRecord::read_from(self.lora_record_path.trim()) {
+            Ok(record) => {
+                self.signature_status = Some(if record.schema == "meais-lora-verify/2" {
+                    "LoRA v2 record is structurally valid; supply a trusted key to authenticate it"
+                        .into()
+                } else {
+                    "Legacy LoRA record loaded".into()
+                });
+                self.lora_record = Some(record);
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn verify_lora_signature(&mut self) {
+        let Some(record) = &self.lora_record else {
+            return;
+        };
+        let result = (|| {
+            let bytes =
+                hex::decode(self.trusted_public_key.trim()).map_err(|error| error.to_string())?;
+            let bytes: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "Ed25519 public key must contain 32 bytes".to_owned())?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                .map_err(|error| error.to_string())?;
+            record.verify(&key).map_err(|error| error.to_string())
+        })();
+        self.signature_status = Some(match result {
+            Ok(()) => "Ed25519 signature verified with the trusted key".into(),
+            Err(error) => format!("Signature verification failed: {error}"),
+        });
+    }
+
+    pub fn verify_lora_hash(&mut self) {
+        let Some(record) = &self.lora_record else {
+            return;
+        };
+        match meais_images::forge::lora_record::verify_lora_file_hash(
+            record,
+            self.lora_file_path.trim(),
+        ) {
+            Ok(true) => {
+                self.signature_status = Some("LoRA file hash matches the signed record".into())
+            }
+            Ok(false) => self.signature_status = Some("LoRA file hash mismatch".into()),
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    pub fn policy_summary(&self) -> String {
+        match self.training.adult_context {
+            AdultContext::General if self.training.mode != LoraTrainingMode::MakeUncensored => {
+                "General policy gate: ready".into()
+            }
+            _ => {
+                let estimator = FailClosedAgeEstimator;
+                format!(
+                    "Restricted policy gate: {} is required and fails closed when unavailable",
+                    estimator.descriptor().name
+                )
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct VoiceTrainingState {
+    pub config: VoiceTrainingConfig,
+    pub clips: Vec<TrainingClip>,
+    pub plan: Option<VoiceTrainingPlan>,
+    pub manifest_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub scanning: bool,
+    scan_task: Option<BackgroundTask<Result<Vec<TrainingClip>, String>>>,
+}
+
+impl VoiceTrainingState {
+    pub fn scan(&mut self) {
+        self.error = None;
+        self.notice = None;
+        let dir = self.config.dataset_dir.clone();
+        self.scanning = true;
+        self.scan_task = Some(BackgroundTask::spawn(move || {
+            scan_voice_dataset(&dir).map_err(|error| error.to_string())
+        }));
+    }
+
+    pub fn poll_scan(&mut self) {
+        let outcome = self.scan_task.as_ref().map(|task| task.poll());
+        match outcome {
+            Some(TaskPoll::Ready(result)) => {
+                self.scan_task = None;
+                self.scanning = false;
+                match result {
+                    Ok(clips) => {
+                        self.notice = Some(format!("Scanned {} voice clips", clips.len()));
+                        self.clips = clips;
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.scan_task = None;
+                self.scanning = false;
+                self.error = Some("The voice dataset scan worker disconnected".into());
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+    }
+
+    pub fn dry_run(&mut self) {
+        self.error = None;
+        self.notice = None;
+        match dry_run_voice(&self.config) {
+            Ok(plan) => {
+                self.clips = plan.clips.clone();
+                self.notice = Some(format!(
+                    "Dry run ready: {} optimizer steps · {:.1} GiB VRAM estimated",
+                    plan.optimizer_steps, plan.vram_estimate_gb
+                ));
+                self.plan = Some(plan);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn save_manifest(&mut self, paths: &MeaisPaths) {
+        self.error = None;
+        self.notice = None;
+        let id = voice_id(&self.config.voice_name);
+        if id.is_empty() {
+            self.error = Some("Voice name must contain a letter or number".into());
+            return;
+        }
+        let output = paths
+            .state()
+            .join("voice-training")
+            .join(format!("{id}-dry-run.json"));
+        match write_dry_run_manifest(&self.config, &output) {
+            Ok(plan) => {
+                self.clips = plan.clips.clone();
+                self.plan = Some(plan);
+                self.manifest_path = Some(output.clone());
+                self.notice = Some(format!("Saved dry-run manifest to {}", output.display()));
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn register_voice(&mut self, paths: &MeaisPaths) -> Option<VoiceProfile> {
+        self.error = None;
+        self.notice = None;
+        let id = voice_id(&self.config.voice_name);
+        if id.is_empty() {
+            self.error = Some("Voice name must contain a letter or number".into());
+            return None;
+        }
+        let result = (|| {
+            let mut registry = VoiceRegistry::load(paths).map_err(|error| error.to_string())?;
+            let mut profile = VoiceProfile::new(self.config.voice_name.trim(), "und");
+            profile.description = "Voice trained in Model Forge".into();
+            profile.engine_voice = Some(id);
+            registry
+                .create(profile.clone())
+                .map_err(|error| error.to_string())?;
+            registry.save().map_err(|error| error.to_string())?;
+            Ok(profile)
+        })();
+        match result {
+            Ok(profile) => {
+                self.notice = Some(format!("Registered {} for Books narration", profile.name));
+                Some(profile)
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+}
+
+pub fn default_base_model_id() -> &'static str {
+    DEFAULT_BASE_MODEL_ID
+}
+
+fn strip_wrapping_quotes(value: &str) -> &str {
+    let trimmed = value.trim();
+    for quote in ['"', '\''] {
+        if trimmed.len() >= 2 && trimmed.starts_with(quote) && trimmed.ends_with(quote) {
+            return trimmed[1..trimmed.len() - 1].trim();
+        }
+    }
+    trimmed
+}
+
+fn gallery_path_from_input(input: &str) -> PathBuf {
+    let mut value = strip_wrapping_quotes(input);
+    if value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        value = &value[7..];
+        #[cfg(windows)]
+        {
+            let bytes = value.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                value = &value[1..];
+            }
+        }
+    }
+    PathBuf::from(strip_wrapping_quotes(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gallery_path_from_input, ImagesViewState};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn gallery_path_input_strips_quotes_and_file_urls() {
+        assert_eq!(
+            gallery_path_from_input(r#"  "file:///tmp/out.png" "#),
+            PathBuf::from("/tmp/out.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("'/tmp/quoted image.png'"),
+            PathBuf::from("/tmp/quoted image.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("FILE:///tmp/upper.png"),
+            PathBuf::from("/tmp/upper.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("plain.png"),
+            PathBuf::from("plain.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("日本語のファイル.png"),
+            PathBuf::from("日本語のファイル.png")
+        );
+    }
+
+    #[test]
+    fn add_gallery_output_registers_cleaned_existing_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let image = directory.path().join("gallery image.png");
+        std::fs::write(&image, b"png-bytes").unwrap();
+
+        let mut state = ImagesViewState {
+            gallery_input: format!("\"file://{}\"", image.display()),
+            ..Default::default()
+        };
+        state.add_gallery_output();
+
+        assert_eq!(state.gallery, vec![image]);
+        assert!(state.gallery_input.is_empty());
+        let missing = Path::new("/definitely/missing.png");
+        state.gallery_input = format!("\"{}\"", missing.display());
+        state.add_gallery_output();
+        assert_eq!(state.gallery.len(), 1);
+    }
+}

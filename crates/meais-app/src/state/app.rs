@@ -1,0 +1,634 @@
+use crate::i18n::Language;
+use crate::jobs::JobsState;
+use crate::ui::ThumbnailCache;
+use crate::ui::ToastCenter;
+use crate::ui::ToastKind;
+use chrono::DateTime;
+use chrono::Utc;
+use meais_chat_engine::ChatStore;
+use meais_chat_engine::CrossTabCommand;
+use meais_chat_engine::CrossTabDispatch;
+use meais_chat_engine::CrossTabDispatcher;
+use meais_core::automode::generation_preset;
+use meais_core::automode::lora_preset;
+use meais_core::automode::voice_preset;
+use meais_core::automode::HardwareCapacity;
+use meais_core::gpu_lock::GpuLock;
+use meais_core::gpu_lock::GpuLockQueueState;
+use meais_core::hardware::HardwareProfile;
+use meais_core::license_gate::LicenseGate;
+use meais_core::MeaisPaths;
+use meais_images::forge::BaseModelKind;
+use meais_viewer::handoff::ViewerHandoffDispatcher;
+use meais_viewer::handoff::ViewerHandoffEnvelope;
+use serde::Deserialize;
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::TryRecvError;
+
+use super::models::AutomaticApplyKey;
+use super::{
+    AutomaticTask, BooksMode, BooksViewState, ChatViewState, DubbingViewState, ImagesViewState,
+    ModelForgeTab, ModelsViewState, RightPanelViewState, ViewerViewState, VoiceTrainingState,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioTab {
+    Chat,
+    Books,
+    CanvasStudio,
+    ModelForge,
+    Dubbing,
+    Viewer,
+}
+
+impl StudioTab {
+    pub const ALL: [Self; 6] = [
+        Self::Chat,
+        Self::Books,
+        Self::CanvasStudio,
+        Self::ModelForge,
+        Self::Dubbing,
+        Self::Viewer,
+    ];
+
+    pub fn title(self, language: Language) -> &'static str {
+        crate::i18n::t(
+            language,
+            match self {
+                Self::Chat => "Chat",
+                Self::Books => "Books",
+                Self::CanvasStudio => "Canvas Studio",
+                Self::ModelForge => "Model Forge",
+                Self::Dubbing => "Dubbing",
+                Self::Viewer => "Viewer",
+            },
+        )
+    }
+
+    pub fn subtitle(self, language: Language) -> &'static str {
+        crate::i18n::t(
+            language,
+            match self {
+                Self::Chat => "MEAIS Chat · local conversations",
+                Self::Books => "BookCraft · narration and drafting",
+                Self::CanvasStudio => "ForgeCraft · image generation",
+                Self::ModelForge => "ForgeCraft · image LoRA and voice training",
+                Self::Dubbing => "Movie Dubber · resumable local pipelines",
+                Self::Viewer => "ViewCraft · inspection and restoration",
+            },
+        )
+    }
+
+    pub fn shortcut_index(self) -> usize {
+        match self {
+            Self::Chat => 1,
+            Self::Books => 2,
+            Self::CanvasStudio => 3,
+            Self::ModelForge => 4,
+            Self::Dubbing => 5,
+            Self::Viewer => 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    Models,
+    JobLog,
+    Settings,
+    About,
+    CommandPalette,
+    Shortcuts,
+    SetupWizard,
+}
+
+#[derive(Debug, Clone)]
+pub struct HardwareSnapshot {
+    pub profile: Option<HardwareProfile>,
+    pub error: Option<String>,
+}
+
+impl HardwareSnapshot {
+    pub fn probe() -> Self {
+        match HardwareProfile::probe() {
+            Ok(profile) => Self {
+                profile: Some(profile),
+                error: None,
+            },
+            Err(error) => Self {
+                profile: None,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+
+    pub fn gpu_detection_error(&self) -> Option<&str> {
+        if self
+            .profile
+            .as_ref()
+            .is_some_and(|profile| !profile.gpus.is_empty())
+        {
+            None
+        } else {
+            self.error.as_deref()
+        }
+    }
+
+    pub fn summary(&self, language: Language) -> String {
+        let Some(profile) = &self.profile else {
+            return crate::i18n::t(language, "Hardware unavailable").into();
+        };
+        let gpu = profile
+            .gpus
+            .first()
+            .map(|gpu| gpu.name.as_str())
+            .unwrap_or("CPU");
+        format!(
+            "{gpu} · {:.1} {}",
+            profile.ram.available_mb as f64 / 1024.0,
+            crate::i18n::t(language, "GiB RAM free")
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuLockSnapshot {
+    pub state: Option<GpuLockQueueState>,
+    pub error: Option<String>,
+    pub inspected_at: DateTime<Utc>,
+}
+
+impl GpuLockSnapshot {
+    pub fn read(paths: &MeaisPaths) -> Self {
+        let (state, error) = match GpuLock::from_paths(paths).state() {
+            Ok(state) => (state, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Self {
+            state,
+            error,
+            inspected_at: Utc::now(),
+        }
+    }
+
+    pub fn label(&self, language: Language) -> String {
+        if self.error.is_some() {
+            return crate::i18n::t(language, "GPU lock unreadable").into();
+        }
+        self.state
+            .as_ref()
+            .map(|state| {
+                format!(
+                    "{} · {} · {} MiB",
+                    state.holder.tab, state.holder.model_id, state.holder.vram_mb
+                )
+            })
+            .unwrap_or_else(|| crate::i18n::t(language, "GPU lock free").into())
+    }
+}
+
+#[derive(Default)]
+pub struct CrossTabQueue {
+    pub dispatcher: CrossTabDispatcher,
+    pub viewer_dispatcher: ViewerHandoffDispatcher,
+    pub dispatched: VecDeque<CrossTabDispatch>,
+    pub viewer_dispatched: VecDeque<ViewerHandoffEnvelope>,
+}
+
+impl CrossTabQueue {
+    pub fn dispatch(&mut self, command: CrossTabCommand) -> Result<(), String> {
+        let dispatch = self
+            .dispatcher
+            .dispatch(command)
+            .map_err(|error| error.to_string())?;
+        self.dispatched.push_back(dispatch);
+        Ok(())
+    }
+
+    pub fn remember_viewer(&mut self, envelope: ViewerHandoffEnvelope) {
+        self.viewer_dispatched.push_back(envelope);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskPoll<T> {
+    Pending,
+    Ready(T),
+    Disconnected,
+}
+
+#[derive(Debug)]
+pub struct BackgroundTask<T> {
+    pub(super) receiver: Receiver<T>,
+}
+
+impl<T: Send + 'static> BackgroundTask<T> {
+    pub fn spawn<F>(work: F) -> Self
+    where
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let value = work();
+            let _ = sender.send(value);
+        });
+        Self { receiver }
+    }
+
+    pub fn from_runtime<Fut>(runtime: &tokio::runtime::Runtime, future: Fut) -> Self
+    where
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let value = future.await;
+            let _ = sender.send(value);
+        });
+        Self { receiver }
+    }
+
+    pub fn poll(&self) -> TaskPoll<T> {
+        match self.receiver.try_recv() {
+            Ok(value) => TaskPoll::Ready(value),
+            Err(TryRecvError::Empty) => TaskPoll::Pending,
+            Err(TryRecvError::Disconnected) => TaskPoll::Disconnected,
+        }
+    }
+}
+
+pub struct AppState {
+    pub paths: MeaisPaths,
+    pub active_tab: StudioTab,
+    pub sidebar_collapsed: bool,
+    pub right_panel: RightPanelViewState,
+    pub overlay: Option<Overlay>,
+    pub hardware: HardwareSnapshot,
+    pub gpu_lock: GpuLockSnapshot,
+    pub cross_tab: CrossTabQueue,
+    pub chat_store: ChatStore,
+    pub chat: ChatViewState,
+    pub books: BooksViewState,
+    pub images: ImagesViewState,
+    pub voices: VoiceTrainingState,
+    pub dubbing: DubbingViewState,
+    pub viewer: ViewerViewState,
+    pub models: ModelsViewState,
+    pub settings: SettingsViewState,
+    pub wizard: crate::setup_wizard::SetupWizardState,
+    pub jobs: JobsState,
+    pub thumbnails: ThumbnailCache,
+    pub toasts: ToastCenter,
+}
+
+impl AppState {
+    pub fn new(paths: MeaisPaths) -> Self {
+        let chat_store = ChatStore::new(&paths);
+        let chat = ChatViewState::new(&chat_store);
+        let books = BooksViewState::new(&paths);
+        let models = ModelsViewState::new(&paths);
+        let jobs = JobsState::new(&paths);
+        let settings = SettingsViewState {
+            project_export_output: paths
+                .home()
+                .join("exports")
+                .join("meais-project.zip")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let hardware = HardwareSnapshot::probe();
+        let gpu_lock = GpuLockSnapshot::read(&paths);
+        let wizard = crate::setup_wizard::SetupWizardState::new(&paths, &hardware);
+        let overlay = wizard.should_show().then_some(Overlay::SetupWizard);
+        Self {
+            paths,
+            active_tab: StudioTab::Chat,
+            sidebar_collapsed: false,
+            right_panel: RightPanelViewState::new(),
+            overlay,
+            hardware,
+            gpu_lock,
+            cross_tab: CrossTabQueue::default(),
+            chat_store,
+            chat,
+            books,
+            images: ImagesViewState::default(),
+            voices: VoiceTrainingState::default(),
+            dubbing: DubbingViewState::default(),
+            viewer: ViewerViewState::default(),
+            models,
+            settings,
+            wizard,
+            jobs,
+            thumbnails: ThumbnailCache::default(),
+            toasts: ToastCenter::default(),
+        }
+    }
+
+    pub fn apply_automatic_mode(&mut self) {
+        if !self.right_panel.automatic {
+            self.right_panel.last_automatic = None;
+            return;
+        }
+        let task = match self.active_tab {
+            StudioTab::CanvasStudio => AutomaticTask::Canvas,
+            StudioTab::ModelForge => match self.images.forge_tab {
+                ModelForgeTab::ImageLora => AutomaticTask::ImageLora,
+                ModelForgeTab::Voices => AutomaticTask::Voices,
+            },
+            _ => return,
+        };
+        let capacity = self
+            .hardware
+            .profile
+            .as_ref()
+            .map(HardwareCapacity::from_profile)
+            .unwrap_or(HardwareCapacity {
+                total_vram_gib: 0.0,
+                free_vram_gib: 0.0,
+                total_ram_gib: 0.0,
+            });
+        let dataset_size = match task {
+            AutomaticTask::ImageLora => self
+                .images
+                .dataset
+                .as_ref()
+                .map(|dataset| dataset.entries.len()),
+            AutomaticTask::Voices if !self.voices.clips.is_empty() => Some(self.voices.clips.len()),
+            _ => None,
+        };
+        let key = AutomaticApplyKey {
+            tier: capacity.tier(),
+            total_ram_mb: (capacity.total_ram_gib * 1024.0).round() as u64,
+            task,
+            dataset_size,
+        };
+        if self.right_panel.last_automatic == Some(key) {
+            return;
+        }
+        let descriptors = self
+            .right_panel
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.descriptors().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        match task {
+            AutomaticTask::Canvas => {
+                let preset = generation_preset(
+                    capacity.tier(),
+                    capacity.memory_budget_gib(),
+                    capacity.total_ram_gib,
+                    &descriptors,
+                );
+                self.right_panel.automatic_reason = preset.reason.clone();
+                self.right_panel.automatic_precision = preset.precision.into();
+                self.images.job.base_model_id = preset.model_id;
+                self.images.job.sampler.steps = preset.steps;
+                self.images.job.sampler.guidance_scale = preset.guidance;
+                self.images.job.parameters.insert(
+                    "precision".into(),
+                    serde_json::Value::String(preset.precision.into()),
+                );
+                self.images.job.parameters.insert(
+                    "cpu_offload".into(),
+                    serde_json::Value::Bool(preset.cpu_offload),
+                );
+            }
+            AutomaticTask::ImageLora => {
+                let preset = lora_preset(
+                    capacity.tier(),
+                    capacity.memory_budget_gib(),
+                    capacity.total_ram_gib,
+                    dataset_size,
+                    &descriptors,
+                );
+                self.right_panel.automatic_reason = preset.reason.clone();
+                self.right_panel.automatic_precision = preset.precision.into();
+                if let Ok(base_model) = BaseModelKind::custom(preset.base_model) {
+                    self.images.training.base_model = base_model;
+                }
+                self.images.training.rank = preset.rank;
+                self.images.training.grad_accum = preset.grad_accum;
+                self.images
+                    .training
+                    .apply_automatic_preset(preset.steps, preset.learning_rate);
+            }
+            AutomaticTask::Voices => {
+                let preset = voice_preset(capacity.tier());
+                self.right_panel.automatic_reason = preset.reason.clone();
+                self.right_panel.automatic_precision = "adapter precision".into();
+                self.voices.config.base_model_id = preset.base_model_id.into();
+                self.voices.config.rank = preset.rank;
+                self.voices.config.alpha = preset.alpha;
+                self.voices.config.lr = preset.lr;
+                self.voices.config.epochs = preset.epochs;
+                self.voices.config.batch_size = preset.batch_size;
+                self.voices.config.grad_accum = preset.grad_accum;
+            }
+        }
+        self.right_panel.last_automatic = Some(key);
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(ToastKind::Info, text);
+    }
+
+    pub fn success_toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(ToastKind::Success, text);
+    }
+
+    pub fn error_toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(ToastKind::Error, text);
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.dismiss(id);
+    }
+
+    pub fn select_tab(&mut self, tab: StudioTab) {
+        self.active_tab = tab;
+        self.overlay = None;
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    pub fn set_right_panel_collapsed(&mut self, collapsed: bool) {
+        self.right_panel.collapsed = collapsed;
+    }
+
+    pub fn toggle_overlay(&mut self, overlay: Overlay) {
+        self.overlay = if self.overlay == Some(overlay) {
+            None
+        } else {
+            Some(overlay)
+        };
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.overlay = None;
+    }
+
+    pub fn set_reduce_motion(&mut self, reduced: bool) {
+        self.settings.reduce_motion = reduced;
+    }
+
+    pub fn reduce_motion(&self) -> bool {
+        self.settings.reduce_motion
+    }
+
+    pub fn refresh_runtime_status(&mut self) {
+        self.hardware = HardwareSnapshot::probe();
+        self.gpu_lock = GpuLockSnapshot::read(&self.paths);
+    }
+
+    pub fn poll_background_tasks(&mut self, runtime: &tokio::runtime::Runtime) -> bool {
+        let viewer_busy = self.viewer.poll_background();
+        self.images.poll_dataset_scan();
+        self.voices.poll_scan();
+        self.models.poll_verification(runtime);
+        self.models.poll_bundled_downloads(&mut self.jobs);
+        self.wizard.poll_background(&mut self.jobs);
+        viewer_busy
+            || self.images.dataset_scanning
+            || self.voices.scanning
+            || self.models.verification_running()
+            || self.models.bundled_downloads_running()
+            || self.wizard.plan_loading
+            || self.wizard.has_pending_downloads()
+    }
+
+    pub fn dispatch(&mut self, command: CrossTabCommand) {
+        match self.cross_tab.dispatch(command) {
+            Ok(()) => self.toast("Cross-tab action queued"),
+            Err(error) => self.error_toast(error),
+        }
+    }
+
+    pub fn poll_cross_tab(&mut self) {
+        while let Some(dispatch) = self.cross_tab.dispatcher.try_next() {
+            self.apply_dispatch(dispatch);
+        }
+        while let Some(envelope) = self.cross_tab.viewer_dispatcher.try_next() {
+            self.apply_viewer_handoff(envelope);
+        }
+    }
+
+    fn apply_dispatch(&mut self, dispatch: CrossTabDispatch) {
+        let target_title = dispatch.target_title();
+        match dispatch.command {
+            CrossTabCommand::SendToPlotweaverOutline { text } => {
+                self.books.mode = BooksMode::Plotweaver;
+                self.books.append_outline(&text);
+                self.active_tab = StudioTab::Books;
+            }
+            CrossTabCommand::SendToAudiobookText { text } => {
+                self.books.mode = BooksMode::Audiobook;
+                self.books.incoming_text = text;
+                self.active_tab = StudioTab::Books;
+            }
+            CrossTabCommand::SendToCanvasPrompt {
+                prompt,
+                reference_asset,
+            } => {
+                self.images.job.prompt = prompt;
+                self.images.job.source_image = reference_asset;
+                self.active_tab = StudioTab::CanvasStudio;
+            }
+            CrossTabCommand::SendToForgeCaption {
+                caption,
+                asset_path,
+            } => {
+                self.images.forge_tab = ModelForgeTab::ImageLora;
+                self.images.incoming_caption = Some((caption, asset_path));
+                self.active_tab = StudioTab::ModelForge;
+            }
+            CrossTabCommand::SendToDubbingTranslate {
+                text,
+                source_language,
+                target_language,
+            } => {
+                self.dubbing.source_language = source_language.unwrap_or_default();
+                self.dubbing.target_language = target_language;
+                self.dubbing.apply_incoming_translation(&text);
+                self.active_tab = StudioTab::Dubbing;
+            }
+            CrossTabCommand::OpenInViewer { asset_path } => {
+                self.viewer.open_asset(&asset_path);
+                self.active_tab = StudioTab::Viewer;
+            }
+        }
+        self.toast(format!("Received {target_title} handoff"));
+    }
+
+    fn apply_viewer_handoff(&mut self, envelope: ViewerHandoffEnvelope) {
+        let handoff = envelope.handoff;
+        match envelope.target {
+            meais_viewer::ViewerHandoffTarget::Chat => {
+                self.chat.composer = handoff.message.unwrap_or_default();
+                if !self.chat.composer.is_empty() {
+                    self.chat.composer.push('\n');
+                }
+                self.chat
+                    .composer
+                    .push_str(&format!("Asset: {}", handoff.asset_path.display()));
+                self.active_tab = StudioTab::Chat;
+            }
+            meais_viewer::ViewerHandoffTarget::CanvasImages => {
+                self.images.job.prompt = handoff.message.unwrap_or_default();
+                self.images.job.source_image = Some(handoff.asset_path);
+                self.active_tab = StudioTab::CanvasStudio;
+            }
+            meais_viewer::ViewerHandoffTarget::Dubbing => {
+                self.dubbing.input_path = handoff.asset_path.to_string_lossy().into_owned();
+                self.active_tab = StudioTab::Dubbing;
+            }
+        }
+        self.toast("ViewCraft handoff received");
+    }
+}
+
+trait DispatchTargetTitle {
+    fn target_title(&self) -> &'static str;
+}
+
+impl DispatchTargetTitle for CrossTabDispatch {
+    fn target_title(&self) -> &'static str {
+        match self.target {
+            meais_chat_engine::CrossTabTarget::Books => "BookCraft",
+            meais_chat_engine::CrossTabTarget::Images => "ForgeCraft",
+            meais_chat_engine::CrossTabTarget::Dubbing => "Movie Dubber",
+            meais_chat_engine::CrossTabTarget::Viewer => "ViewCraft",
+        }
+    }
+}
+
+pub struct SettingsViewState {
+    pub command_query: String,
+    pub command_selection: usize,
+    pub license_gate: LicenseGate,
+    pub reduce_motion: bool,
+    pub language: Language,
+    pub autosave_enabled: bool,
+    pub autosave_interval_seconds: u64,
+    pub project_export_output: String,
+}
+
+impl Default for SettingsViewState {
+    fn default() -> Self {
+        Self {
+            command_query: String::new(),
+            command_selection: 0,
+            license_gate: LicenseGate::default(),
+            reduce_motion: false,
+            language: Language::detect(),
+            autosave_enabled: true,
+            autosave_interval_seconds: 30,
+            project_export_output: String::new(),
+        }
+    }
+}
