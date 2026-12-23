@@ -257,6 +257,7 @@ fn resolve_python_for_worker_uncached(worker: &str) -> Result<ResolvedPython, St
     })
 }
 
+#[cfg(not(windows))]
 fn worker_venv_display_dir(home: Option<&Path>, worker: &str) -> String {
     let root = home
         .map(|home| home.join("venvs").join(worker))
