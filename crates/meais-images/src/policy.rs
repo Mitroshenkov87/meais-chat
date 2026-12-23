@@ -499,15 +499,19 @@ pub fn ensure_image_allowed(
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
 
     use meais_core::worker::{WorkerEnvelope, WorkerMessage, WorkerSpec};
     use serde_json::{json, Value};
 
+    #[cfg(unix)]
+    use super::DEFAULT_AGE_MODEL_ID;
     use super::{
         ensure_image_allowed, evaluate_assessment, parse_age_assessment, AdultContext,
         AgeEstimator, ContentPolicyDecision, FailClosedAgeEstimator, ImageAgeAssessment,
-        WorkerAgeEstimator, AGE_ESTIMATE_OPERATION, DEFAULT_AGE_MODEL_ID,
+        WorkerAgeEstimator, AGE_ESTIMATE_OPERATION,
     };
     use crate::ImagesError;
 
