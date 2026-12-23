@@ -1191,6 +1191,10 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("LoRA (optional)", "LoRA (по желанию)"),
     ("LoRA name", "Название LoRA"),
     ("LoRA strength", "Сила LoRA"),
+    (
+        "No LoRAs found yet — trained LoRAs appear here automatically",
+        "Обученных LoRA пока нет — они появятся здесь автоматически после обучения",
+    ),
     ("Name, photos and quality — the rest is automatic", "Название, фотографии и качество — остальное автоматически"),
     ("None", "Без LoRA"),
     ("Personal LoRA", "Персональный LoRA"),

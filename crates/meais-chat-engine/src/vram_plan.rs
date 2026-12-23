@@ -70,7 +70,7 @@ pub fn plan_server(
         fit_target_mib: headroom_mib.max(1),
         n_cpu_moe,
         cache_type: cache_type.into(),
-        batch: if spilled { 256 } else { 512 },
+        batch: if spilled { 256 } else { 2048 },
         ubatch: if spilled { 128 } else { 512 },
         spilled,
     }
@@ -87,6 +87,8 @@ mod tests {
         assert_eq!(plan.context, 8192);
         assert_eq!(plan.cache_type, "q8_0");
         assert_eq!(plan.fit_target_mib, 2048);
+        assert_eq!(plan.batch, 2048);
+        assert_eq!(plan.ubatch, 512);
         assert!(!plan.spilled);
     }
 

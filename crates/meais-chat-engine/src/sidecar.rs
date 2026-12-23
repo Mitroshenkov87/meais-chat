@@ -63,6 +63,21 @@ pub fn llama_server_args(
     model_path: &Path,
     plan: Option<&ServerPlan>,
 ) -> Vec<String> {
+    let batch = config.batch_size_override.unwrap_or_else(|| {
+        plan.map_or(
+            if config.batch_size == 512 {
+                2048
+            } else {
+                config.batch_size
+            },
+            |plan| plan.batch,
+        )
+    });
+    let ubatch = config
+        .ubatch_size_override
+        .unwrap_or_else(|| plan.map_or_else(|| config.batch_size.min(512), |plan| plan.ubatch))
+        .min(batch);
+
     let mut args = vec![
         "--model".into(),
         model_path.to_string_lossy().into_owned(),
@@ -86,28 +101,25 @@ pub fn llama_server_args(
         "--threads".into(),
         config.threads.to_string(),
         "--batch-size".into(),
-        config
-            .batch_size_override
-            .unwrap_or_else(|| plan.map_or(config.batch_size, |plan| plan.batch))
-            .to_string(),
+        batch.to_string(),
     ];
 
-    if config.ubatch_size_override.is_some() || plan.is_some() {
-        args.push("--ubatch-size".into());
-        args.push(
-            config
-                .ubatch_size_override
-                .unwrap_or_else(|| plan.map_or(config.batch_size, |plan| plan.ubatch))
-                .to_string(),
-        );
-    }
+    args.extend(["--ubatch-size".into(), ubatch.to_string()]);
+    args.extend(["--parallel".into(), "1".into()]);
 
-    if let Some(cache_type) = config
+    let cache_type = config
         .cache_type_override
         .as_deref()
-        .or_else(|| plan.map(|plan| plan.cache_type.as_str()))
         .filter(|cache_type| !cache_type.trim().is_empty())
-    {
+        .or_else(|| {
+            if config.flash_attn {
+                Some(plan.map_or("q8_0", |plan| plan.cache_type.as_str()))
+            } else {
+                None
+            }
+        })
+        .filter(|cache_type| !cache_type.trim().is_empty());
+    if let Some(cache_type) = cache_type {
         args.push("--cache-type-k".into());
         args.push(cache_type.into());
         args.push("--cache-type-v".into());
@@ -124,7 +136,7 @@ pub fn llama_server_args(
     }
 
     if config.flash_attn {
-        args.push("--flash-attn".into());
+        args.extend(["--flash-attn".into(), "on".into()]);
     }
     args
 }
@@ -594,6 +606,7 @@ mod tests {
         assert_eq!(flag_value(&args, "--cache-type-v"), Some("q4_0"));
         assert_eq!(flag_value(&args, "--batch-size"), Some("256"));
         assert_eq!(flag_value(&args, "--ubatch-size"), Some("128"));
+        assert_eq!(flag_value(&args, "--parallel"), Some("1"));
         assert!(!args.iter().any(|arg| arg == "--n-cpu-moe"));
     }
 
@@ -612,9 +625,59 @@ mod tests {
         assert_eq!(flag_value(&args, "--ctx-size"), Some("16384"));
         assert_eq!(flag_value(&args, "--cache-type-k"), Some("q8_0"));
         assert_eq!(flag_value(&args, "--cache-type-v"), Some("q8_0"));
-        assert_eq!(flag_value(&args, "--batch-size"), Some("512"));
+        assert_eq!(flag_value(&args, "--batch-size"), Some("2048"));
         assert_eq!(flag_value(&args, "--ubatch-size"), Some("512"));
+        assert_eq!(flag_value(&args, "--flash-attn"), Some("on"));
+        assert_eq!(flag_value(&args, "--parallel"), Some("1"));
         assert!(!args.iter().any(|arg| arg == "--n-cpu-moe"));
+    }
+
+    #[test]
+    fn flash_attn_off_skips_quantized_cache_unless_overridden() {
+        let mut config = SidecarConfig {
+            flash_attn: false,
+            ..SidecarConfig::default()
+        };
+        let args = llama_server_args(&config, Path::new("model.gguf"), None);
+        assert!(!args.iter().any(|arg| arg == "--flash-attn"));
+        assert!(!args.iter().any(|arg| arg == "--cache-type-k"));
+        assert_eq!(flag_value(&args, "--parallel"), Some("1"));
+        assert_eq!(flag_value(&args, "--batch-size"), Some("2048"));
+        assert_eq!(flag_value(&args, "--ubatch-size"), Some("512"));
+
+        let vram = Some(VramCapacity {
+            free_gb: 23.0,
+            total_gb: 24.0,
+        });
+        let plan = resolve_server_plan(&config, 8.0, vram, 32, 0).expect("plan");
+        let args = llama_server_args(&config, Path::new("model.gguf"), Some(&plan));
+        assert!(!args.iter().any(|arg| arg == "--cache-type-k"));
+
+        config.cache_type_override = Some("q4_0".into());
+        let args = llama_server_args(&config, Path::new("model.gguf"), Some(&plan));
+        assert_eq!(flag_value(&args, "--cache-type-k"), Some("q4_0"));
+        assert_eq!(flag_value(&args, "--cache-type-v"), Some("q4_0"));
+    }
+
+    #[test]
+    fn no_plan_custom_batch_and_ubatch_clamping() {
+        let mut config = SidecarConfig {
+            batch_size: 1024,
+            ..SidecarConfig::default()
+        };
+        let args = llama_server_args(&config, Path::new("model.gguf"), None);
+        assert_eq!(flag_value(&args, "--batch-size"), Some("1024"));
+        assert_eq!(flag_value(&args, "--ubatch-size"), Some("512"));
+
+        config.batch_size = 256;
+        let args = llama_server_args(&config, Path::new("model.gguf"), None);
+        assert_eq!(flag_value(&args, "--batch-size"), Some("256"));
+        assert_eq!(flag_value(&args, "--ubatch-size"), Some("256"));
+
+        config.batch_size_override = Some(64);
+        let args = llama_server_args(&config, Path::new("model.gguf"), None);
+        assert_eq!(flag_value(&args, "--batch-size"), Some("64"));
+        assert_eq!(flag_value(&args, "--ubatch-size"), Some("64"));
     }
 
     #[test]
@@ -665,8 +728,12 @@ mod tests {
         let args = llama_server_args(&config, Path::new("model.gguf"), None);
         assert_eq!(flag_value(&args, "--n-gpu-layers"), Some("99"));
         assert_eq!(flag_value(&args, "--ctx-size"), Some("16384"));
-        assert_eq!(flag_value(&args, "--batch-size"), Some("512"));
-        assert!(!args.iter().any(|arg| arg == "--cache-type-k"));
+        assert_eq!(flag_value(&args, "--batch-size"), Some("2048"));
+        assert_eq!(flag_value(&args, "--ubatch-size"), Some("512"));
+        assert_eq!(flag_value(&args, "--cache-type-k"), Some("q8_0"));
+        assert_eq!(flag_value(&args, "--cache-type-v"), Some("q8_0"));
+        assert_eq!(flag_value(&args, "--flash-attn"), Some("on"));
+        assert_eq!(flag_value(&args, "--parallel"), Some("1"));
 
         let dir = TempHome(std::env::temp_dir().join(format!(
             "meais-sidecar-gguf-test-{}",
