@@ -254,12 +254,12 @@ fn parse_fb2(bytes: &[u8]) -> Result<RawBook> {
             }
             Event::Text(event) => {
                 if in_paragraph || metadata_field.is_some() {
-                    buffer.push_str(&event.unescape()?);
+                    buffer.push_str(text_value(&event)?.as_ref());
                 }
             }
             Event::CData(event) => {
                 if in_paragraph || metadata_field.is_some() {
-                    buffer.push_str(&String::from_utf8_lossy(event.as_ref()));
+                    buffer.push_str(event.as_ref());
                 }
             }
             Event::End(event) => {
@@ -382,7 +382,9 @@ fn epub_rootfile(container: &str) -> Result<String> {
                         BooksError::parse("EPUB container attribute", error.to_string())
                     })?;
                     if local_name(attribute.key.as_ref()) == "full-path" {
-                        return Ok(attribute.unescape_value()?.into_owned());
+                        return Ok(attribute
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                            .into_owned());
                     }
                 }
             }
@@ -441,9 +443,9 @@ fn parse_epub_package(xml: &str) -> Result<EpubPackage> {
                 }
                 _ => {}
             },
-            Event::Text(event) if text_field.is_some() => buffer.push_str(&event.unescape()?),
+            Event::Text(event) if text_field.is_some() => buffer.push_str(text_value(&event)?.as_ref()),
             Event::CData(event) if text_field.is_some() => {
-                buffer.push_str(&String::from_utf8_lossy(event.as_ref()))
+                buffer.push_str(event.as_ref())
             }
             Event::End(event) => {
                 let name = local_name(event.name().as_ref());
@@ -510,9 +512,9 @@ fn parse_xhtml_blocks(xml: &str) -> Result<Vec<TextBlock>> {
                     buffer.push('\n');
                 }
             }
-            Event::Text(event) if current_tag.is_some() => buffer.push_str(&event.unescape()?),
+            Event::Text(event) if current_tag.is_some() => buffer.push_str(text_value(&event)?.as_ref()),
             Event::CData(event) if current_tag.is_some() => {
-                buffer.push_str(&String::from_utf8_lossy(event.as_ref()))
+                buffer.push_str(event.as_ref())
             }
             Event::End(event) => {
                 let name = local_name(event.name().as_ref());
@@ -576,9 +578,9 @@ fn parse_docx(bytes: &[u8]) -> Result<RawBook> {
                     _ => {}
                 }
             }
-            Event::Text(event) if in_text => buffer.push_str(&event.unescape()?),
+            Event::Text(event) if in_text => buffer.push_str(text_value(&event)?.as_ref()),
             Event::CData(event) if in_text => {
-                buffer.push_str(&String::from_utf8_lossy(event.as_ref()))
+                buffer.push_str(event.as_ref())
             }
             Event::End(event) => match local_name(event.name().as_ref()).as_str() {
                 "t" => in_text = false,
@@ -734,9 +736,14 @@ fn xml_text(bytes: &[u8], kind: &str) -> Result<String> {
         .map_err(|error| BooksError::parse(kind, format!("XML must be UTF-8: {error}")))
 }
 
-fn local_name(name: &[u8]) -> String {
-    let name = String::from_utf8_lossy(name);
-    name.rsplit(':').next().unwrap_or(name.as_ref()).to_owned()
+fn local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_owned()
+}
+
+fn text_value<'a>(event: &'a quick_xml::events::BytesText<'_>) -> Result<std::borrow::Cow<'a, str>> {
+    quick_xml::escape::unescape(event)
+        .map_err(quick_xml::Error::from)
+        .map_err(BooksError::from)
 }
 
 fn attribute_value(
@@ -747,7 +754,11 @@ fn attribute_value(
         let attribute = attribute
             .map_err(|error| BooksError::parse("XML attribute", error.to_string()))?;
         if local_name(attribute.key.as_ref()) == expected_name {
-            return Ok(Some(attribute.unescape_value()?.into_owned()));
+            return Ok(Some(
+                attribute
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                    .into_owned(),
+            ));
         }
     }
     Ok(None)

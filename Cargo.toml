@@ -31,7 +31,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 anyhow = "1.0"
-tokio = { version = "1.43", features = ["full"] }
+tokio = { version = "1.55", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
@@ -41,18 +41,18 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.12", features = ["v4", "serde"] }
 directories = "6.0"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "stream", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "stream", "rustls"] }
 futures-util = "0.3"
 eframe = { version = "0.38", features = ["glow"] }
 egui = "0.38"
 clap = { version = "4.5", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "avif", "gif", "bmp", "tiff"] }
-walkdir = "2.5"
+walkdir = "3.1"
 regex = "1.11"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
-quick-xml = "0.37"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+quick-xml = "0.43"
 rubato = { version = "5.1", default-features = false }
-sysinfo = "0.33"
+sysinfo = "0.40"
 sys-locale = "0.3.2"
 tempfile = "3.15"
 meais-core = { path = "crates/meais-core" }

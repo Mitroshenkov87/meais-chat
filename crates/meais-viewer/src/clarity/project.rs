@@ -257,19 +257,20 @@ fn archive_entries<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Vec<En
     let mut claimed = 0_u64;
     for index in 0..archive.len() {
         let info = archive.by_index(index).map_err(zip_error)?;
-        safe_entry_name(info.name())?;
-        if !folded.insert(info.name().to_ascii_lowercase()) {
+        let name = info.name().map_err(zip_error)?;
+        safe_entry_name(&name)?;
+        if !folded.insert(name.to_ascii_lowercase()) {
             return Err(project_error("archive entry names are not unique"));
         }
         if info.encrypted() {
-            return Err(project_error(format!("{} is encrypted", info.name())));
+            return Err(project_error(format!("{name} is encrypted")));
         }
         if !matches!(info.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
-            return Err(project_error(format!("{} uses an unsupported compression method", info.name())));
+            return Err(project_error(format!("{name} uses an unsupported compression method")));
         }
         let kind = info.unix_mode().unwrap_or(0) & 0o170000;
         if !matches!(kind, 0 | 0o100000 | 0o040000) {
-            return Err(project_error(format!("{} is not a regular file", info.name())));
+            return Err(project_error(format!("{name} is not a regular file")));
         }
         claimed = claimed.saturating_add(info.size());
         if claimed > MAX_TOTAL {
@@ -278,10 +279,10 @@ fn archive_entries<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Vec<En
         if info.size() > 0
             && (info.compressed_size() == 0 || info.size() > info.compressed_size().saturating_mul(MAX_RATIO))
         {
-            return Err(project_error(format!("{} expands more than {MAX_RATIO}:1", info.name())));
+            return Err(project_error(format!("{name} expands more than {MAX_RATIO}:1")));
         }
         entries.push(EntryInfo {
-            name: info.name().to_string(),
+            name: name.into_owned(),
             size: info.size(),
             compressed_size: info.compressed_size(),
             compression: info.compression(),

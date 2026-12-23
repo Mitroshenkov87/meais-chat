@@ -314,7 +314,10 @@ fn extract_archive(archive: &Path, staging: &Path, asset: FfmpegAsset) -> Result
         let mut entry = zip
             .by_index(index)
             .map_err(|error| DubbingError::parse("ffmpeg ZIP archive", error.to_string()))?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry
+            .name()
+            .map_err(|error| DubbingError::parse("ffmpeg ZIP archive", error.to_string()))?
+            .replace('\\', "/");
         if !binary_members.contains(&name) && name != license_member {
             continue;
         }

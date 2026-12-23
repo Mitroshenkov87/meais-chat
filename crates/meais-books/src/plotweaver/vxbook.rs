@@ -1085,7 +1085,7 @@ fn read_members(path: &Path) -> Result<ArchiveRead> {
     }
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let name = entry.name().to_owned();
+        let name = entry.name()?.into_owned();
         let folded = name.to_lowercase();
         if !seen.insert(folded) {
             issues.push(VxbookIssue::error(format!("duplicate entry name {name}")));

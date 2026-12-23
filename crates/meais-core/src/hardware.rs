@@ -71,7 +71,12 @@ pub fn gpu_probe() -> Result<Vec<GpuInfo>> {
 }
 
 pub fn ram_probe() -> RamInfo {
-    let system = System::new_all();
+    let Ok(system) = System::new_all() else {
+        return RamInfo {
+            total_mb: 0,
+            available_mb: 0,
+        };
+    };
     const BYTES_PER_MB: u64 = 1024 * 1024;
     RamInfo {
         total_mb: system.total_memory() / BYTES_PER_MB,

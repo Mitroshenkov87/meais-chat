@@ -382,7 +382,10 @@ fn read_archive(
         let member = archive
             .by_index(index)
             .map_err(|error| DubbingError::parse("dub archive", error.to_string()))?;
-        let name = member.name().to_owned();
+        let name = member
+            .name()
+            .map_err(|error| DubbingError::parse("dub archive", error.to_string()))?
+            .into_owned();
         if member.is_dir() {
             validate_archive_member_path(name.trim_end_matches('/'))?;
             continue;
@@ -405,7 +408,10 @@ fn read_archive(
         let mut mime = archive
             .by_index(0)
             .map_err(|error| DubbingError::parse("dub archive", error.to_string()))?;
-        if mime.name() != MIMETYPE_MEMBER || mime.compression() != CompressionMethod::Stored {
+        let mime_name = mime
+            .name()
+            .map_err(|error| DubbingError::parse("dub archive", error.to_string()))?;
+        if mime_name != MIMETYPE_MEMBER || mime.compression() != CompressionMethod::Stored {
             return Err(DubbingError::parse(
                 "dub archive",
                 "mimetype must be the first member and stored uncompressed",
@@ -462,7 +468,10 @@ fn read_archive(
         if member.is_dir() {
             continue;
         }
-        let name = member.name().to_owned();
+        let name = member
+            .name()
+            .map_err(|error| DubbingError::parse("dub archive", error.to_string()))?
+            .into_owned();
         let limit = if JSON_MEMBERS.contains(&name.as_str()) {
             MAX_JSON_MEMBER_BYTES
         } else {
@@ -503,7 +512,10 @@ fn read_json_member<T: DeserializeOwned>(
         let member = archive
             .by_index(index)
             .map_err(|error| DubbingError::parse("dub archive", error.to_string()))?;
-        names.insert(member.name().to_owned());
+        let member_name = member
+            .name()
+            .map_err(|error| DubbingError::parse("dub archive", error.to_string()))?;
+        names.insert(member_name.into_owned());
     }
     if !names.contains(name) {
         return Ok(None);
