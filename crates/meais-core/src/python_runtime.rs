@@ -518,7 +518,7 @@ fn python_version_label(version: &str) -> Option<String> {
 
 fn parse_python_probe_output(output: &[u8]) -> Result<String, String> {
     let text = String::from_utf8_lossy(output);
-    let version = parse_python_version(output.as_ref())
+    let version = parse_python_version(output)
         .ok_or_else(|| "probe did not print a valid Python version".to_string())?;
     let bits = text
         .lines()
@@ -734,10 +734,7 @@ fn install_sort_key(directory: &Path) -> (u32, u32, u32) {
     let Some(digits) = groups.first().copied() else {
         return (0, 0, 0);
     };
-    if digits.len() >= 3 {
-        let (major, rest) = digits.split_at(1);
-        (major.parse().unwrap_or(0), rest.parse().unwrap_or(0), 0)
-    } else if digits.len() == 2 {
+    if digits.len() >= 2 {
         let (major, minor) = digits.split_at(1);
         (major.parse().unwrap_or(0), minor.parse().unwrap_or(0), 0)
     } else {
@@ -883,7 +880,7 @@ mod tests {
         let probe = probe_candidates_with(
             vec![candidate(alias, &[]), candidate(real_store, &[])],
             |candidate| {
-                if candidate.program == PathBuf::from(alias) {
+                if candidate.program == Path::new(alias) {
                     Err("probe exited with code 9009: Python was not found".into())
                 } else {
                     Ok("Python 3.13.17".into())
