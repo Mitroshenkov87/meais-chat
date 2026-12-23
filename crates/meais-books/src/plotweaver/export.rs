@@ -13,6 +13,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::plotweaver::bible::PlotProject;
+use crate::plotweaver::cover::{cover_for_epub, cover_for_fb2, default_cover, detect_cover};
 use crate::plotweaver::workflow::ChapterDraft;
 use crate::{BooksError, Result};
 
@@ -108,6 +109,14 @@ impl ManuscriptExporter {
         zip.write_all(EPUB_CONTAINER.as_bytes())
             .map_err(|error| BooksError::io("writing EPUB container", error))?;
 
+        let cover = match detect_cover(path.parent().unwrap_or_else(|| Path::new(".")))? {
+            Some((bytes, _)) => cover_for_epub(&bytes)?,
+            None => default_cover()?,
+        };
+        zip.start_file("OEBPS/cover.webp", deflated)?;
+        zip.write_all(&cover)?;
+        zip.start_file("OEBPS/cover.xhtml", deflated)?;
+        zip.write_all(b"<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Cover</title></head><body><img src=\"cover.webp\" alt=\"Cover\"/></body></html>")?;
         let drafts = ordered_drafts(project);
         zip.start_file("OEBPS/content.opf", deflated)?;
         zip.write_all(epub_package(project, &drafts).as_bytes())
@@ -165,6 +174,13 @@ impl ManuscriptExporter {
         output_path: impl AsRef<Path>,
     ) -> Result<ManuscriptExport> {
         let chapters = rendered_from_project(project);
+        let cover_storage = detect_cover(
+            output_path
+                .as_ref()
+                .parent()
+                .unwrap_or_else(|| Path::new(".")),
+        )?
+        .map(|(bytes, _)| bytes);
         let document = Fb2Book {
             title: &project.title,
             language: &project.language,
@@ -172,7 +188,7 @@ impl ManuscriptExporter {
             genre: &project.genre,
             synopsis: &project.premise,
             chapters: &chapters,
-            cover: None,
+            cover: cover_storage.as_deref(),
         };
         let bytes = render_fb2(&document);
         self.finish_export(
@@ -266,7 +282,7 @@ fn epub_package(project: &PlotProject, drafts: &[&ChapterDraft]) -> String {
         spine.push_str(&format!("<itemref idref=\"{id}\"/>\n"));
     }
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\" xml:lang=\"{language}\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"book-id\">urn:uuid:{id}</dc:identifier><dc:title>{title}</dc:title><dc:language>{language}</dc:language><dc:creator>Unknown</dc:creator><meta property=\"dcterms:modified\">{modified}</meta></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n{manifest}</manifest><spine>{spine}</spine></package>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\" xml:lang=\"{language}\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"book-id\">urn:uuid:{id}</dc:identifier><dc:title>{title}</dc:title><dc:language>{language}</dc:language><dc:creator>Unknown</dc:creator><meta property=\"dcterms:modified\">{modified}</meta></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"cover-image\" href=\"cover.webp\" media-type=\"image/webp\" properties=\"cover-image\"/><item id=\"cover-page\" href=\"cover.xhtml\" media-type=\"application/xhtml+xml\"/>\n{manifest}</manifest><spine>{spine}<itemref idref=\"cover-page\"/></spine></package>",
         id = project.id,
         title = xml_escape(&project.title),
         language = xml_escape(&project.language),
@@ -675,9 +691,7 @@ pub fn render_fb2(book: &Fb2Book<'_>) -> String {
         }
         output.push_str("      </annotation>\n");
     }
-    output.push_str(
-        "      <coverpage><image l:type=\"simple\" l:href=\"#cover.png\"/></coverpage>\n",
-    );
+    output.push_str("      <coverpage><image l:type=\"simple\" l:href=\"#cover\"/></coverpage>\n");
     output.push_str(&format!(
         "      <lang>{}</lang>\n    </title-info>\n    <document-info>\n",
         xml_escape(if book.language.is_empty() {
@@ -715,8 +729,11 @@ pub fn render_fb2(book: &Fb2Book<'_>) -> String {
             output.push_str("    </section>\n");
         }
     }
-    let encoded = BASE64.encode(book.cover.unwrap_or(FALLBACK_PNG));
-    output.push_str("  </body>\n  <binary id=\"cover.png\" content-type=\"image/png\">\n");
+    let (cover, mime) = fb2_cover(book.cover);
+    let encoded = BASE64.encode(cover);
+    output.push_str(&format!(
+        "  </body>\n  <binary id=\"cover\" content-type=\"{mime}\">\n"
+    ));
     for chunk in encoded.as_bytes().chunks(76) {
         output.push_str("    ");
         output.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
@@ -724,6 +741,15 @@ pub fn render_fb2(book: &Fb2Book<'_>) -> String {
     }
     output.push_str("  </binary>\n</FictionBook>\n");
     output
+}
+
+fn fb2_cover(cover: Option<&[u8]>) -> (Vec<u8>, &'static str) {
+    match cover {
+        Some(bytes) => {
+            cover_for_fb2(bytes).unwrap_or_else(|_| (FALLBACK_PNG.to_vec(), "image/png"))
+        }
+        None => (FALLBACK_PNG.to_vec(), "image/png"),
+    }
 }
 
 fn fb2_author(author: &str, indent: usize) -> String {
@@ -808,12 +834,16 @@ pub fn write_epub(
             .collect::<String>();
         zip.write_all(format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"{language}\"><head><title>{}</title></head><body><h1>{}</h1>{body}</body></html>", xml_escape(&chapter.title), xml_escape(&chapter.title)).as_bytes())?;
     }
-    zip.start_file("EPUB/cover.png", deflated)?;
-    zip.write_all(FALLBACK_PNG)?;
+    zip.start_file("EPUB/cover.webp", deflated)?;
+    let cover = match detect_cover(path.parent().unwrap_or_else(|| Path::new(".")))? {
+        Some((bytes, _)) => cover_for_epub(&bytes)?,
+        None => default_cover()?,
+    };
+    zip.write_all(&cover)?;
     zip.start_file("EPUB/nav.xhtml", deflated)?;
     zip.write_all(format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" lang=\"{language}\"><head><title>{}</title></head><body><nav epub:type=\"toc\"><h1>{}</h1><ol>{navigation}</ol></nav></body></html>", xml_escape(title), xml_escape(title)).as_bytes())?;
     zip.start_file("EPUB/content.opf", deflated)?;
-    zip.write_all(format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"book-id\">urn:uuid:{}</dc:identifier><dc:title>{}</dc:title><dc:language>{}</dc:language><dc:creator>{}</dc:creator><meta property=\"dcterms:modified\">{}</meta></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"cover\" href=\"cover.png\" media-type=\"image/png\" properties=\"cover-image\"/>{manifest}</manifest><spine>{spine}</spine></package>", Uuid::new_v4(), xml_escape(title), xml_escape(language), xml_escape(if author.trim().is_empty() { "MEAIS" } else { author }), Utc::now().format("%Y-%m-%dT%H:%M:%SZ")).as_bytes())?;
+    zip.write_all(format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"book-id\">urn:uuid:{}</dc:identifier><dc:title>{}</dc:title><dc:language>{}</dc:language><dc:creator>{}</dc:creator><meta property=\"dcterms:modified\">{}</meta></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"cover\" href=\"cover.webp\" media-type=\"image/webp\" properties=\"cover-image\"/>{manifest}</manifest><spine>{spine}</spine></package>", Uuid::new_v4(), xml_escape(title), xml_escape(language), xml_escape(if author.trim().is_empty() { "MEAIS" } else { author }), Utc::now().format("%Y-%m-%dT%H:%M:%SZ")).as_bytes())?;
     zip.finish()?;
     Ok(())
 }
@@ -997,7 +1027,9 @@ pub fn write_bundle(
                     genre: bundle.genre,
                     synopsis: bundle.synopsis,
                     chapters: bundle.chapters,
-                    cover: None,
+                    cover: detect_cover(directory)?
+                        .as_ref()
+                        .map(|(bytes, _)| bytes.as_slice()),
                 },
             )?,
             ExportFormat::Docx => write_docx(directory.join("book.docx"), bundle.chapters)?,
@@ -1124,6 +1156,35 @@ fn nonempty_xml(text: &str, default: &str) -> String {
 #[cfg(test)]
 mod export_depth_tests {
     use super::*;
+    use crate::plotweaver::vxbook::{write_vxbook, Vxbook};
+
+    #[test]
+    fn epub_and_vxbook_discover_webp_covers() {
+        let root = std::env::temp_dir().join(format!("meais-cover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cover = default_cover().unwrap();
+        let path = root.join("cover.webp");
+        std::fs::write(&path, cover).unwrap();
+        let output = root.join("book.epub");
+        write_epub(&output, "Cover", "en", &[], "Author").unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&output).unwrap()).unwrap();
+        assert!(zip.by_name("EPUB/cover.webp").is_ok());
+        let mut document = Vxbook::new("Cover", "en");
+        document.author = "Author".into();
+        let vxbook = root.join("book.vxbook");
+        write_vxbook(&vxbook, &document).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&vxbook).unwrap()).unwrap();
+        assert!(zip.by_name("cover.webp").is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plotweaver_epub_manifest_includes_a_webp_cover() {
+        let package = epub_package(&PlotProject::new("Test", "Premise"), &[]);
+        assert!(package.contains("href=\"cover.webp\" media-type=\"image/webp\""));
+        assert!(package.contains("<itemref idref=\"cover-page\"/>"));
+        assert!(package.ends_with("</package>"));
+    }
 
     #[test]
     fn genre_codes_and_speaker_marks_match_legacy() {
@@ -1163,8 +1224,8 @@ mod export_depth_tests {
         assert!(xml.contains("<first-name>Илья</first-name>"));
         assert!(xml.contains("<last-name>Воронов</last-name>"));
         assert!(xml.contains("<annotation>"));
-        assert!(xml.contains("l:href=\"#cover.png\""));
+        assert!(xml.contains("l:href=\"#cover\""));
         assert!(xml.contains("<empty-line/>"));
-        assert!(xml.contains("<binary id=\"cover.png\""));
+        assert!(xml.contains("<binary id=\"cover\""));
     }
 }

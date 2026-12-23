@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use flacenc::{component::BitRepr, error::Verify};
 use rubato::{
     audioadapter_buffers::direct::InterleavedSlice, Async, FixedAsync, Resampler,
     SincInterpolationParameters,
@@ -88,6 +90,7 @@ pub enum AudioEncoding {
     Pcm32,
     Float32,
     Flac,
+    Opus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +118,113 @@ fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
         .get(offset..offset + 4)
         .ok_or_else(|| parse_error("unexpected end of file"))?;
     Ok(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+}
+
+pub fn read_flac(path: impl AsRef<Path>) -> Result<AudioBuffer> {
+    let path = path.as_ref();
+    let mut reader = claxon::FlacReader::open(path)
+        .map_err(|error| BooksError::parse("FLAC audio", format!("{}: {error}", path.display())))?;
+    let info = reader.streaminfo();
+    if info.bits_per_sample == 0 || info.bits_per_sample > 32 {
+        return Err(BooksError::parse(
+            "FLAC audio",
+            format!("unsupported {}-bit sample depth", info.bits_per_sample),
+        ));
+    }
+    let channels = u16::try_from(info.channels).map_err(|_| {
+        BooksError::parse(
+            "FLAC audio",
+            format!("{}: invalid channel count", path.display()),
+        )
+    })?;
+    let scale = (1_u64 << (info.bits_per_sample - 1)) as f64;
+    let samples = reader
+        .samples()
+        .map(|sample| {
+            sample
+                .map(|value| (value as f64 / scale) as f32)
+                .map_err(|error| {
+                    BooksError::parse("FLAC audio", format!("{}: {error}", path.display()))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let audio = AudioBuffer {
+        sample_rate: info.sample_rate,
+        channels,
+        samples,
+    };
+    audio.validate()?;
+    Ok(audio)
+}
+
+/// Read generated FLAC intermediates or existing WAV narration clips.
+pub fn read_audio(path: impl AsRef<Path>) -> Result<AudioBuffer> {
+    let path = path.as_ref();
+    fs::metadata(path)
+        .map_err(|error| BooksError::io(format!("input audio file {}", path.display()), error))?;
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) if extension.eq_ignore_ascii_case("flac") => read_flac(path),
+        Some(extension) if extension.eq_ignore_ascii_case("wav") => read_wav(path),
+        Some(extension) if extension.eq_ignore_ascii_case("opus") => decode_opus(path),
+        _ => Err(BooksError::invalid_input(
+            "intermediate audio",
+            format!("{} must be a FLAC, WAV, or Opus file", path.display()),
+        )),
+    }
+}
+
+/// Voice datasets may use Opus references. Decode those lossy source clips
+/// through the already-required FFmpeg backend; generated intermediates remain FLAC.
+fn decode_opus(path: &Path) -> Result<AudioBuffer> {
+    let ffmpeg = crate::audiobook::export_run::discover_ffmpeg().ok_or_else(|| {
+        BooksError::InvalidState("FFmpeg is required to read Opus voice clips".into())
+    })?;
+    let output = Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-",
+        ])
+        .output()
+        .map_err(|error| BooksError::io("running FFmpeg Opus decoder", error))?;
+    if !output.status.success() {
+        return Err(BooksError::parse(
+            "Opus audio",
+            format!(
+                "{}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        ));
+    }
+    let samples = output
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect::<Vec<_>>();
+    if samples.is_empty() || samples.len() * 4 != output.stdout.len() {
+        return Err(BooksError::parse(
+            "Opus audio",
+            "no complete decoded samples",
+        ));
+    }
+    let audio = AudioBuffer {
+        sample_rate: 24_000,
+        channels: 1,
+        samples,
+    };
+    audio.validate()?;
+    Ok(audio)
 }
 
 pub fn read_wav(path: impl AsRef<Path>) -> Result<AudioBuffer> {
@@ -273,6 +383,60 @@ pub fn pcm16_bytes(audio: &AudioBuffer) -> Result<Vec<u8>> {
 
 pub fn write_wav(path: impl AsRef<Path>, audio: &AudioBuffer) -> Result<()> {
     write_pcm16_wav(path, audio)
+}
+
+/// Write narration intermediates losslessly. WAV remains available for legacy
+/// integration and final FLAC export, while new intermediates choose FLAC.
+pub fn write_audio(path: impl AsRef<Path>, audio: &AudioBuffer) -> Result<()> {
+    let path = path.as_ref();
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("flac"))
+    {
+        write_flac(path, audio)
+    } else {
+        write_wav(path, audio)
+    }
+}
+
+pub fn write_flac(path: impl AsRef<Path>, audio: &AudioBuffer) -> Result<()> {
+    let path = path.as_ref();
+    audio.validate()?;
+    let pcm = audio
+        .samples
+        .iter()
+        .map(|sample| {
+            let bounded = sample.clamp(-1.0, 1.0);
+            if bounded >= 0.0 {
+                (bounded * 32_767.0).round() as i32
+            } else {
+                (bounded * 32_768.0).round() as i32
+            }
+        })
+        .collect::<Vec<_>>();
+    let source = flacenc::source::MemSource::from_samples(
+        &pcm,
+        usize::from(audio.channels),
+        16,
+        audio.sample_rate as usize,
+    );
+    let config = flacenc::config::Encoder::default()
+        .into_verified()
+        .map_err(|error| {
+            BooksError::InvalidState(format!("invalid FLAC encoder config: {error:?}"))
+        })?;
+    let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+        .map_err(|error| BooksError::InvalidState(format!("encoding FLAC audio: {error}")))?;
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    stream
+        .write(&mut sink)
+        .map_err(|error| BooksError::InvalidState(format!("writing FLAC audio: {error}")))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
+    }
+    fs::write(path, sink.into_inner())
+        .map_err(|error| BooksError::io(format!("writing FLAC {}", path.display()), error))
 }
 
 pub fn write_pcm16_wav(path: impl AsRef<Path>, audio: &AudioBuffer) -> Result<()> {
@@ -599,9 +763,9 @@ pub fn concat_wavs(
     sample_rate: u32,
     channels: u16,
 ) -> Result<AudioBuffer> {
-    let buffers = paths.iter().map(read_wav).collect::<Result<Vec<_>>>()?;
+    let buffers = paths.iter().map(read_audio).collect::<Result<Vec<_>>>()?;
     let joined = concat_buffers(&buffers, gaps_ms, sample_rate, channels)?;
-    write_wav(output, &joined)?;
+    write_audio(output, &joined)?;
     Ok(joined)
 }
 
@@ -617,13 +781,13 @@ pub fn join_chunks(
             "at least one WAV input is required",
         ));
     }
-    let first = read_wav(&paths[0])?;
+    let first = read_audio(&paths[0])?;
     let rate = first.sample_rate;
     let channels = first.channels;
     let mut joined = AudioBuffer::silence(0, rate, channels);
     let mut trailing_frames = 0;
     for (index, path) in paths.iter().enumerate() {
-        let converted = convert_audio(&read_wav(path)?, rate, channels)?;
+        let converted = convert_audio(&read_audio(path)?, rate, channels)?;
         let trimmed = trim_silence_detailed(&converted, trim_config)?;
         if index > 0 {
             let pause_ms = pauses_ms
@@ -640,7 +804,7 @@ pub fn join_chunks(
         trailing_frames = trimmed.trailing_frames;
         joined.samples.extend(trimmed.audio.samples);
     }
-    write_wav(output, &joined)?;
+    write_audio(output, &joined)?;
     Ok(joined)
 }
 
@@ -657,6 +821,19 @@ pub fn is_flac(path: impl AsRef<Path>) -> Result<bool> {
 
 pub fn inspect_audio(path: impl AsRef<Path>) -> Result<AudioMetadata> {
     let path = path.as_ref();
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("opus"))
+    {
+        let audio = decode_opus(path)?;
+        return Ok(AudioMetadata {
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+            frames: audio.frame_count() as u64,
+            duration_ms: audio.duration_ms(),
+            encoding: AudioEncoding::Opus,
+        });
+    }
     let bytes = fs::read(path)
         .map_err(|error| BooksError::io(format!("reading {}", path.display()), error))?;
     if is_flac_bytes(&bytes) {

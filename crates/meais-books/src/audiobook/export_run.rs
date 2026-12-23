@@ -8,8 +8,10 @@ use uuid::Uuid;
 
 use crate::audiobook::assembly::{AssemblyPlanner, AssemblySpec, ChapterMarker};
 use crate::audiobook::audio::{
-    concat_buffers, normalize_loudness, read_wav, silence_ms, write_wav, AudioBuffer,
+    concat_buffers, normalize_loudness, read_audio, silence_ms, write_audio, write_flac,
+    AudioBuffer,
 };
+use crate::audiobook::cleanup::IntermediateLease;
 use crate::audiobook::model::ExportFormat;
 use crate::{BooksError, Result};
 
@@ -155,6 +157,16 @@ pub fn execute_chapter_export(
     format: ExportFormat,
     options: ExportOptions,
 ) -> Result<ExportRunResult> {
+    execute_chapter_export_with_ffmpeg(chapters, output, format, options, None)
+}
+
+fn execute_chapter_export_with_ffmpeg(
+    chapters: &[ExportChapter],
+    output: impl AsRef<Path>,
+    format: ExportFormat,
+    options: ExportOptions,
+    ffmpeg_override: Option<PathBuf>,
+) -> Result<ExportRunResult> {
     options.validate()?;
     let output = output.as_ref();
     if output.as_os_str().is_empty() {
@@ -169,7 +181,22 @@ pub fn execute_chapter_export(
             "at least one chapter is required",
         ));
     }
-    let (joined, markers) = assemble_chapters(chapters, &options)?;
+    let staging = IntermediateLease::create(output)?;
+    let mut staged_chapters = Vec::with_capacity(chapters.len());
+    for (chapter_index, chapter) in chapters.iter().enumerate() {
+        let mut paths = Vec::with_capacity(chapter.wav_files.len());
+        for (audio_index, input) in chapter.wav_files.iter().enumerate() {
+            let path = staging
+                .directory()
+                .join(format!("{chapter_index:08}-{audio_index:08}.flac"));
+            // Convert both legacy WAV and new FLAC inputs into files owned by
+            // this export. Caller sources are never cleanup candidates.
+            write_flac(&path, &read_audio(input)?)?;
+            paths.push(path);
+        }
+        staged_chapters.push(ExportChapter::new(chapter.title.clone(), paths));
+    }
+    let (joined, markers) = assemble_chapters(&staged_chapters, &options)?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
@@ -182,9 +209,9 @@ pub fn execute_chapter_export(
         } else {
             joined
         };
-        write_wav(output, &joined)?;
+        write_audio(output, &joined)?;
     } else {
-        let ffmpeg = discover_ffmpeg().ok_or_else(|| {
+        let ffmpeg = ffmpeg_override.or_else(discover_ffmpeg).ok_or_else(|| {
             BooksError::InvalidState(format!(
                 "ffmpeg is required for {} export but was not found on PATH or in common install locations",
                 format.extension()
@@ -192,6 +219,7 @@ pub fn execute_chapter_export(
         })?;
         run_ffmpeg(&ffmpeg, &joined, &markers, output, format, &options)?;
     }
+    staging.finish()?;
     let bytes_written = fs::metadata(output)
         .map_err(|error| BooksError::io(format!("inspecting {}", output.display()), error))?
         .len();
@@ -251,7 +279,18 @@ fn assemble_chapters(
                     id: path.display().to_string(),
                 });
             }
-            clips.push(read_wav(path)?);
+            clips.push(read_audio(path).or_else(|error| {
+                let legacy = path.with_extension("wav");
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "flac")
+                    && legacy.is_file()
+                {
+                    read_audio(legacy)
+                } else {
+                    Err(error)
+                }
+            })?);
         }
         let gaps = vec![options.paragraph_silence_ms; clips.len().saturating_sub(1)];
         let chapter_audio = concat_buffers(&clips, &gaps, options.sample_rate, options.channels)?;
@@ -286,17 +325,17 @@ fn run_ffmpeg(
 ) -> Result<()> {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     let token = Uuid::new_v4();
-    let temporary_wav = parent.join(format!(".meais-export-{token}.wav"));
+    let temporary_audio = parent.join(format!(".meais-export-{token}.flac"));
     let metadata = parent.join(format!(".meais-export-{token}.ffmeta"));
-    write_wav(&temporary_wav, joined)?;
+    write_flac(&temporary_audio, joined)?;
     fs::write(&metadata, ffmetadata(markers)).map_err(|error| {
-        let _ = fs::remove_file(&temporary_wav);
+        let _ = fs::remove_file(&temporary_audio);
         BooksError::io(format!("writing {}", metadata.display()), error)
     })?;
     let mut command = Command::new(ffmpeg);
     command
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&temporary_wav)
+        .arg(&temporary_audio)
         .args(["-f", "ffmetadata", "-i"])
         .arg(&metadata)
         .args(["-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1"]);
@@ -331,7 +370,7 @@ fn run_ffmpeg(
         ExportFormat::Wav => unreachable!("WAV export does not invoke ffmpeg"),
     }
     let result = command.arg(output).output();
-    let _ = fs::remove_file(&temporary_wav);
+    let _ = fs::remove_file(&temporary_audio);
     let _ = fs::remove_file(&metadata);
     let process = result
         .map_err(|error| BooksError::io(format!("running ffmpeg {}", ffmpeg.display()), error))?;
@@ -381,6 +420,8 @@ fn escape_ffmetadata(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::audiobook::assembly::ChapterAssembly;
+    use crate::audiobook::audio::{read_flac, read_wav, write_flac, write_wav};
+    use crate::audiobook::cleanup::{cleanup_intermediate_files, IntermediateLease};
     use crate::audiobook::model::AudioSegmentRef;
 
     fn test_directory(name: &str) -> PathBuf {
@@ -400,8 +441,136 @@ mod tests {
     }
 
     #[test]
+    fn flac_export_cleans_staging_and_success_guard_removes_intermediates() {
+        let Some(_ffmpeg) = discover_ffmpeg() else {
+            return;
+        };
+        let directory = test_directory("flac-cleanup");
+        let clip = directory.join("chapter.wav");
+        write_wav(&clip, &tone(0.05)).unwrap();
+        let intermediate = directory.join(format!("{}.flac", Uuid::new_v4()));
+        write_flac(&intermediate, &tone(0.05)).unwrap();
+        let output = directory.join("book.flac");
+        let _guard = IntermediateLease::create(&output).unwrap();
+        let result = execute_chapter_export(
+            &[ExportChapter::new("One", vec![clip.clone()])],
+            &output,
+            ExportFormat::Flac,
+            ExportOptions {
+                normalize: false,
+                use_loudnorm: false,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.format, ExportFormat::Flac);
+        assert!(read_flac(&output).unwrap().duration_seconds() > 0.0);
+        cleanup_intermediate_files(
+            &directory,
+            std::slice::from_ref(&intermediate),
+            std::slice::from_ref(&output),
+        )
+        .unwrap();
+        assert!(clip.is_file());
+        assert!(!intermediate.exists());
+        assert!(output.is_file());
+        assert!(!directory.read_dir().unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".meais-books-")));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dropped_export_stage_never_deletes_unowned_paths() {
+        let directory = test_directory("drop-cleanup");
+        fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("book.opus");
+        let stage = IntermediateLease::create(&output).unwrap();
+        let owned = stage.directory().join("tta.flac");
+        crate::audiobook::audio::write_flac(&owned, &tone(0.05)).unwrap();
+        drop(stage);
+        let stage = IntermediateLease::create(&output).unwrap();
+        let owned = stage.directory().join("tta.flac");
+        crate::audiobook::audio::write_flac(&owned, &tone(0.05)).unwrap();
+        let outside = directory.join("user.flac");
+        crate::audiobook::audio::write_flac(&outside, &tone(0.05)).unwrap();
+        stage.finish().unwrap();
+        assert!(outside.is_file());
+        assert!(!owned.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn ffmpeg_opus_export_removes_owned_staging_and_preserves_sources() {
+        let Some(_ffmpeg) = discover_ffmpeg() else {
+            return;
+        };
+        let directory = test_directory("opus-export");
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source.wav");
+        write_wav(&source, &tone(0.1)).unwrap();
+        let output = directory.join("book.opus");
+        let result = execute_chapter_export(
+            &[ExportChapter::new("One", vec![source.clone()])],
+            &output,
+            ExportFormat::Opus,
+            ExportOptions {
+                normalize: false,
+                use_loudnorm: false,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.format, ExportFormat::Opus);
+        assert!(output.is_file());
+        assert!(source.is_file());
+        assert!(!directory.read_dir().unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".meais-books-") || name.starts_with(".meais-export-")
+        }));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_export_retains_staging_and_sources() {
+        let directory = test_directory("failed-export");
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source.wav");
+        write_wav(&source, &tone(0.1)).unwrap();
+        let output = directory.join("book.opus");
+        let ffmpeg = directory.join("ffmpeg");
+        fs::write(&ffmpeg, b"not an executable backend").unwrap();
+        assert!(execute_chapter_export_with_ffmpeg(
+            &[ExportChapter::new("One", vec![source.clone()])],
+            &output,
+            ExportFormat::Opus,
+            ExportOptions::default(),
+            Some(ffmpeg),
+        )
+        .is_err());
+        assert!(source.is_file());
+        let staging = fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                path.file_name()?
+                    .to_str()?
+                    .starts_with(".meais-export-inputs-")
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(staging.len(), 1, "an unsuccessful export keeps its lease");
+        assert!(staging[0].join("00000000-00000000.flac").is_file());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn pure_rust_wav_export_runs_end_to_end() {
         let directory = test_directory("wav");
+        fs::create_dir_all(&directory).unwrap();
         let first = directory.join("one.wav");
         let second = directory.join("two.wav");
         write_wav(&first, &tone(0.25)).unwrap();
@@ -432,6 +601,7 @@ mod tests {
     #[test]
     fn assembly_spec_executes_real_paragraph_inputs() {
         let directory = test_directory("assembly");
+        fs::create_dir_all(&directory).unwrap();
         let clip = directory.join("clip.wav");
         write_wav(&clip, &tone(0.1)).unwrap();
         let spec = AssemblySpec {

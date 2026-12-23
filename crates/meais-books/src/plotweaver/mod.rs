@@ -1,6 +1,7 @@
 pub mod bible;
 pub mod brief;
 pub mod continuity;
+pub mod cover;
 pub mod domain;
 pub mod export;
 pub mod length;

@@ -339,3 +339,39 @@ pub fn validate_reference_audio(sample: &VoiceCloneSample) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_datasets_accept_flac_opus_and_wav() {
+        let root = std::env::temp_dir().join(format!("meais-voice-formats-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut voices = VoiceRegistry::default();
+        let profile = VoiceProfile::new("Test", "en");
+        voices.create(profile.clone()).unwrap();
+        for extension in ["wav", "flac", "opus"] {
+            let path = root.join(format!("voice.{extension}"));
+            fs::write(&path, [1, 2, 3]).unwrap();
+            let mut sample = VoiceCloneSample::new(&path, 10, 24_000, 1, Default::default());
+            voices
+                .add_reference_sample(profile.id, sample.clone())
+                .unwrap();
+            assert!(validate_reference_audio(&sample).is_ok());
+            sample.path.set_extension("txt");
+            assert!(validate_reference_audio(&sample).is_err());
+        }
+        voices.save_to(root.join("voices.json")).unwrap();
+        assert_eq!(
+            VoiceRegistry::load_from(root.join("voices.json"))
+                .unwrap()
+                .get(profile.id)
+                .unwrap()
+                .reference_samples
+                .len(),
+            3
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

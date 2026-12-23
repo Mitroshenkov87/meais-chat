@@ -162,12 +162,13 @@ impl NarrationQueue {
             if paragraph.text.trim().is_empty() {
                 continue;
             }
-            let output_path = output_directory.join(format!(
-                "{}-{:04}-{}.wav",
-                chapter.id,
-                paragraph.index + 1,
-                paragraph.id
-            ));
+            let filename = format!("{}-{:04}-{}", chapter.id, paragraph.index + 1, paragraph.id);
+            let legacy = output_directory.join(format!("{filename}.wav"));
+            let output_path = if legacy.is_file() {
+                legacy
+            } else {
+                output_directory.join(format!("{filename}.flac"))
+            };
             self.enqueue(TtsSynthesisRequest::for_paragraph(
                 chapter.id,
                 paragraph,

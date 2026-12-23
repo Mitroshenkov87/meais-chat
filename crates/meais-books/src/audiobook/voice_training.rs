@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::audiobook::audio::{inspect_audio, read_wav};
+use crate::audiobook::audio::{inspect_audio, read_audio};
 use crate::audiobook::tempo::{
     auto_tag, measure_speaking_rate, read_tags, speech_seconds, ClipTempoReport, TempoReport,
 };
@@ -139,9 +139,11 @@ pub fn scan_dataset(directory: impl AsRef<Path>) -> Result<Vec<TrainingClip>> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
+                && path.extension().is_some_and(|extension| {
+                    ["wav", "flac", "opus"]
+                        .iter()
+                        .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+                })
         })
         .collect::<Vec<_>>();
     wavs.sort_by_key(|path| {
@@ -151,7 +153,7 @@ pub fn scan_dataset(directory: impl AsRef<Path>) -> Result<Vec<TrainingClip>> {
     if wavs.is_empty() {
         return Err(BooksError::invalid_input(
             "voice training dataset",
-            "no WAV clips were found",
+            "no WAV, FLAC, or Opus clips were found",
         ));
     }
     let mut clips = Vec::new();
@@ -240,7 +242,7 @@ pub fn dry_run(config: &VoiceTrainingConfig) -> Result<VoiceTrainingPlan> {
     let mut tempo_clips = Vec::with_capacity(clips.len());
     let mut measured_rates = Vec::new();
     for clip in &clips {
-        let audio = read_wav(&clip.audio)?;
+        let audio = read_audio(&clip.audio)?;
         let seconds = speech_seconds(&audio)?;
         let rate = measure_speaking_rate(&clip.transcript, seconds);
         if rate.chars_per_second > 0.0 {
@@ -334,7 +336,8 @@ pub fn voice_id(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audiobook::audio::{write_wav, AudioBuffer};
+    use crate::audiobook::audio::{write_flac, write_wav, AudioBuffer};
+    use std::process::Command;
     use uuid::Uuid;
 
     #[test]
@@ -372,6 +375,59 @@ mod tests {
         assert_eq!(first.needed_models, vec![DEFAULT_BASE_MODEL]);
         assert!(first.vram_estimate_gb > 4.0);
         assert_eq!(voice_id(" Test Voice! "), "test-voice");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dataset_scan_accepts_wav_flac_and_opus_with_transcripts() {
+        let directory =
+            std::env::temp_dir().join(format!("meais-training-formats-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let audio = AudioBuffer::new(
+            (0..2_400)
+                .map(|index| (index as f32 * 0.1).sin() * 0.2)
+                .collect(),
+            24_000,
+            1,
+        )
+        .unwrap();
+        write_wav(directory.join("one.wav"), &audio).unwrap();
+        write_flac(directory.join("two.flac"), &audio).unwrap();
+        let ffmpeg = crate::audiobook::export_run::discover_ffmpeg()
+            .expect("FFmpeg is required for the Opus test");
+        let opus = directory.join("three.opus");
+        let status = Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.1",
+                "-c:a",
+                "libopus",
+            ])
+            .arg(&opus)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for stem in ["one", "two", "three"] {
+            fs::write(
+                directory.join(format!("{stem}.txt")),
+                format!("Sample transcript for {stem}."),
+            )
+            .unwrap();
+        }
+        let clips = scan_dataset(&directory).unwrap();
+        assert_eq!(clips.len(), 3);
+        assert!(clips.iter().all(|clip| clip.duration_ms > 0));
+        assert!(clips
+            .iter()
+            .any(|clip| clip.audio.extension().unwrap() == "opus"));
+        for clip in clips {
+            let decoded = read_audio(clip.audio).unwrap();
+            assert_eq!(decoded.frame_count(), 2_400);
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 
