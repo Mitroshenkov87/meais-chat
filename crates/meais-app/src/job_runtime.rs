@@ -117,12 +117,21 @@ impl JobRuntime {
         if self.canvas.is_some() {
             return;
         }
-        let Some(job) = state.jobs.canvas.pending.take() else {
+        let Some(mut job) = state.jobs.canvas.pending.take() else {
             return;
         };
         let Some(cancellation) = state.jobs.canvas.cancellation.clone() else {
             return;
         };
+        if !job.parameters.contains_key("output_directory")
+            && !job.parameters.contains_key("output_dir")
+        {
+            let output_directory = state.paths.home().join("outputs").join("images");
+            job.parameters.insert(
+                "output_directory".into(),
+                Value::String(output_directory.to_string_lossy().into_owned()),
+            );
+        }
         let bridge = CanvasWorkerBridge::new(
             python_worker_spec("images_worker.py"),
             job.base_model_id.clone(),
@@ -1193,13 +1202,64 @@ async fn run_voice_worker(
 }
 
 fn python_worker_spec(script: &str) -> WorkerSpec {
-    let directory = std::env::var_os("MEAIS_WORKERS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("workers"));
     let mut spec = WorkerSpec::new("python3");
     spec.args
-        .push(directory.join(script).to_string_lossy().into_owned());
+        .push(resolve_worker_script(script).to_string_lossy().into_owned());
     spec
+}
+
+fn resolve_worker_script(script: &str) -> PathBuf {
+    if let Some(directory) = std::env::var_os("MEAIS_WORKERS_DIR").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(directory).join(script);
+    }
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    let manifest_workers = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|root| root.join("workers"));
+    resolve_worker_script_from(
+        script,
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        manifest_workers.as_deref(),
+    )
+}
+
+fn resolve_worker_script_from(
+    script: &str,
+    exe_dir: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+    manifest_workers: Option<&std::path::Path>,
+) -> PathBuf {
+    let mut directories = Vec::new();
+    if let Some(exe_dir) = exe_dir {
+        directories.push(exe_dir.join("workers"));
+        if let Some(parent) = exe_dir.parent() {
+            directories.push(parent.join("workers"));
+            if let Some(grandparent) = parent.parent() {
+                directories.push(grandparent.join("workers"));
+            }
+        }
+    }
+    if let Some(cwd) = cwd {
+        directories.push(cwd.join("workers"));
+    }
+    if let Some(manifest_workers) = manifest_workers {
+        directories.push(manifest_workers.to_path_buf());
+    }
+    let fallback = directories
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("workers"));
+    let relative = directories
+        .into_iter()
+        .map(|directory| directory.join(script))
+        .find(|candidate| candidate.is_file());
+    relative.unwrap_or_else(|| fallback.join(script))
 }
 
 fn humanize_stage(stage: &str) -> String {
@@ -1262,5 +1322,42 @@ mod tests {
         );
         assert_eq!(entry.output_paths, vec![output]);
         assert_eq!(entry.parameters["files"][0]["kind"], "image");
+    }
+
+    #[test]
+    fn worker_script_is_found_relative_to_the_executable() {
+        let root = tempfile::tempdir().expect("temp root");
+        let exe_dir = root.path().join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let workers_dir = root.path().join("workers");
+        std::fs::create_dir_all(&workers_dir).unwrap();
+        let script = workers_dir.join("images_worker.py");
+        std::fs::write(&script, b"# worker").unwrap();
+        let unrelated_cwd = root.path().join("elsewhere");
+        std::fs::create_dir_all(&unrelated_cwd).unwrap();
+
+        let resolved = resolve_worker_script_from(
+            "images_worker.py",
+            Some(&exe_dir),
+            Some(&unrelated_cwd),
+            None,
+        );
+        assert_eq!(resolved, script);
+    }
+
+    #[test]
+    fn worker_script_falls_back_to_cwd_workers_directory() {
+        let root = tempfile::tempdir().expect("temp root");
+        let exe_dir = root.path().join("target").join("debug");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let cwd = root.path().join("checkout");
+        let workers_dir = cwd.join("workers");
+        std::fs::create_dir_all(&workers_dir).unwrap();
+        let script = workers_dir.join("images_worker.py");
+        std::fs::write(&script, b"# worker").unwrap();
+
+        let resolved =
+            resolve_worker_script_from("images_worker.py", Some(&exe_dir), Some(&cwd), None);
+        assert_eq!(resolved, script);
     }
 }

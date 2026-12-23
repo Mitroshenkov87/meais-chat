@@ -95,11 +95,30 @@ impl CanvasWorkerBridge {
 
     pub fn worker_request(&self, job: &CanvasJobSpec) -> Result<WorkerRequest> {
         job.validate()?;
+        let mut input = serde_json::to_value(job)?;
+        let mut parameters = job.parameters.clone();
+        let explicit_output_path = parameters
+            .get("output_path")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        if !explicit_output_path {
+            let configured = ["output_directory", "output_dir"]
+                .into_iter()
+                .find_map(|key| parameters.get(key).and_then(Value::as_str))
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(default_output_directory);
+            let resolved = absolute_path(configured).to_string_lossy().into_owned();
+            parameters.insert("output_directory".into(), Value::String(resolved.clone()));
+            if let Some(object) = input.as_object_mut() {
+                object.insert("output_directory".into(), Value::String(resolved));
+            }
+        }
         Ok(WorkerRequest {
             operation: CANVAS_OPERATION.into(),
             model_id: Some(self.model_id.clone()),
-            input: serde_json::to_value(job)?,
-            parameters: job.parameters.clone(),
+            input,
+            parameters,
         })
     }
 
@@ -218,6 +237,23 @@ impl CanvasWorkerBridge {
     }
 }
 
+fn default_output_directory() -> PathBuf {
+    meais_core::MeaisPaths::resolve()
+        .map(|paths| paths.home().join("outputs").join("images"))
+        .map(absolute_path)
+        .unwrap_or_else(|_| absolute_path(PathBuf::from("outputs").join("images")))
+}
+
+fn absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
+}
+
 fn send_progress(
     sender: &Option<mpsc::UnboundedSender<CanvasProgressEvent>>,
     progress: CanvasProgressEvent,
@@ -278,6 +314,31 @@ mod tests {
     }
 
     #[test]
+    fn canvas_worker_request_uses_absolute_output_directories() {
+        let mut job = CanvasJobSpec::new("a portrait");
+        let default_request = bridge(30.0).worker_request(&job).expect("worker request");
+        let default_dir = default_request.parameters["output_directory"]
+            .as_str()
+            .expect("default output directory");
+        assert!(PathBuf::from(default_dir).is_absolute());
+        assert_eq!(
+            default_request.input["output_directory"].as_str(),
+            Some(default_dir)
+        );
+
+        job.parameters.insert(
+            "output_directory".into(),
+            serde_json::Value::String("relative/canvas-out".into()),
+        );
+        let request = bridge(30.0).worker_request(&job).expect("worker request");
+        let directory = request.parameters["output_directory"]
+            .as_str()
+            .expect("explicit output directory");
+        assert!(PathBuf::from(directory).is_absolute());
+        assert!(directory.ends_with("relative/canvas-out"));
+    }
+
+    #[test]
     fn restyle_and_outpaint_parameters_reach_the_worker_json() {
         let restyle = CanvasJobSpec::for_restyle("pencil drawing", "source.webp", 65);
         let request = bridge(30.0)
@@ -295,8 +356,14 @@ mod tests {
             .worker_request(&outpaint)
             .expect("outpaint request");
         assert_eq!(request.input["mode"].as_str(), Some("outpaint"));
-        assert_eq!(request.input["outpaint_target_size"]["width"].as_u64(), Some(1536));
-        assert_eq!(request.input["outpaint_target_size"]["height"].as_u64(), Some(1024));
+        assert_eq!(
+            request.input["outpaint_target_size"]["width"].as_u64(),
+            Some(1536)
+        );
+        assert_eq!(
+            request.input["outpaint_target_size"]["height"].as_u64(),
+            Some(1024)
+        );
     }
 
     #[test]

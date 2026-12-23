@@ -385,10 +385,14 @@ async fn run_worker(
     if let Some(directory) = &spec.current_dir {
         command.current_dir(directory);
     }
+    let keep_alive = spec
+        .env
+        .get("MEAIS_WORKER_KEEP_ALIVE")
+        .is_some_and(|value| value == "1");
     let mut child = command
         .spawn()
         .map_err(|error| MeaisError::io(format!("spawning {}", spec.program.display()), error))?;
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| MeaisError::WorkerProtocol("worker standard input was not piped".into()))?;
@@ -397,41 +401,62 @@ async fn run_worker(
         .take()
         .ok_or_else(|| MeaisError::WorkerProtocol("worker standard output was not piped".into()))?;
     let mut lines = BufReader::new(stdout).lines();
-    write_envelope(&mut stdin, &request).await?;
+    let mut stdin = Some(stdin);
+    if let Some(pipe) = stdin.as_mut() {
+        write_envelope(pipe, &request).await?;
+        if !keep_alive {
+            drop(stdin.take());
+        }
+    }
 
     let exit_code = loop {
         tokio::select! {
-            _ = cancel.notified() => {
-                write_envelope(
-                    &mut stdin,
-                    &WorkerEnvelope::cancel(request.request_id, Some("cancelled by supervisor".into())),
-                ).await?;
-                let graceful = tokio::time::timeout(
-                    spec.kill_timeout,
-                    wait_for_exit(&mut child, &mut lines, &events, request.request_id),
-                ).await;
-                break match graceful {
-                    Ok(result) => {
-                        result?;
-                        WorkerExitCode::Cancelled
-                    }
-                    Err(_) => {
-                        child.kill().await.map_err(|error| {
-                            MeaisError::io("killing an unresponsive worker", error)
-                        })?;
-                        let _ = child.wait().await;
-                        WorkerExitCode::Cancelled
-                    }
-                };
-            }
-            status = child.wait() => {
-                break exit_code_from_status(status?);
-            }
+            biased;
             line = lines.next_line() => {
                 if !forward_line(line, &events, request.request_id).await? {
                     let status = child.wait().await?;
                     break exit_code_from_status(status);
                 }
+            }
+            _ = cancel.notified() => {
+                if let Some(mut pipe) = stdin.take() {
+                    let _ = write_envelope(
+                        &mut pipe,
+                        &WorkerEnvelope::cancel(
+                            request.request_id,
+                            Some("cancelled by supervisor".into()),
+                        ),
+                    ).await;
+                    drop(pipe);
+                }
+                if keep_alive {
+                    let graceful = tokio::time::timeout(
+                        spec.kill_timeout,
+                        wait_for_exit(&mut child, &mut lines, &events, request.request_id),
+                    ).await;
+                    break match graceful {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            kill_and_reap(&mut child).await?;
+                            WorkerExitCode::Cancelled
+                        }
+                    };
+                } else {
+                    kill_and_reap(&mut child).await?;
+                    let _ = tokio::time::timeout(
+                        spec.kill_timeout,
+                        drain_stdout(&mut lines, &events, request.request_id),
+                    ).await;
+                    break WorkerExitCode::Cancelled;
+                }
+            }
+            status = child.wait() => {
+                let status = status?;
+                let _ = tokio::time::timeout(
+                    spec.kill_timeout,
+                    drain_stdout(&mut lines, &events, request.request_id),
+                ).await;
+                break exit_code_from_status(status);
             }
         }
     };
@@ -453,6 +478,32 @@ async fn run_worker(
     Ok(exit_code)
 }
 
+async fn kill_and_reap(child: &mut Child) -> Result<()> {
+    if let Err(error) = child.kill().await {
+        if error.kind() != std::io::ErrorKind::InvalidInput {
+            return Err(MeaisError::io("killing an unresponsive worker", error));
+        }
+    }
+    let _ = child.wait().await;
+    Ok(())
+}
+
+async fn drain_stdout(
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    events: &mpsc::Sender<WorkerEvent>,
+    request_id: Uuid,
+) -> Result<()> {
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                forward_line(Ok(Some(line)), events, request_id).await?;
+            }
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(MeaisError::from(error)),
+        }
+    }
+}
+
 async fn wait_for_exit(
     child: &mut Child,
     lines: &mut Lines<BufReader<ChildStdout>>,
@@ -461,12 +512,17 @@ async fn wait_for_exit(
 ) -> Result<WorkerExitCode> {
     loop {
         tokio::select! {
-            status = child.wait() => return Ok(exit_code_from_status(status?)),
+            biased;
             line = lines.next_line() => {
                 if !forward_line(line, events, request_id).await? {
                     let status = child.wait().await?;
                     return Ok(exit_code_from_status(status));
                 }
+            }
+            status = child.wait() => {
+                let status = status?;
+                drain_stdout(lines, events, request_id).await?;
+                return Ok(exit_code_from_status(status));
             }
         }
     }
@@ -483,17 +539,29 @@ async fn forward_line(
     if line.trim().is_empty() {
         return Ok(true);
     }
-    let envelope = WorkerEnvelope::from_json_line(&line)?;
+    let envelope = match WorkerEnvelope::from_json_line(&line) {
+        Ok(envelope) => envelope,
+        Err(_) => {
+            let preview: String = line.trim().chars().take(512).collect();
+            let warning = WorkerEnvelope::new(
+                expected_request_id,
+                WorkerMessage::Log(WorkerLog {
+                    level: WorkerLogLevel::Warn,
+                    message: format!("non-protocol line on worker stdout: {preview}"),
+                    target: Some("worker.stdout".into()),
+                }),
+            );
+            let _ = events.send(WorkerEvent::Message(warning)).await;
+            return Ok(true);
+        }
+    };
     if !expected_request_id.is_nil() && envelope.request_id != expected_request_id {
         return Err(MeaisError::WorkerProtocol(format!(
             "worker response request ID {} does not match {expected_request_id}",
             envelope.request_id
         )));
     }
-    events
-        .send(WorkerEvent::Message(envelope))
-        .await
-        .map_err(|_| MeaisError::WorkerProtocol("the worker event receiver was dropped".into()))?;
+    let _ = events.send(WorkerEvent::Message(envelope)).await;
     Ok(true)
 }
 
@@ -558,5 +626,194 @@ mod tests {
         );
         assert_eq!(spec.program, PathBuf::from(r"C:\Windows\py.exe"));
         assert_eq!(spec.args, ["-3", "worker.py", "--flag"]);
+    }
+
+    fn python_script_spec(script: &str) -> WorkerSpec {
+        let mut spec = WorkerSpec::new("python3");
+        spec.args = vec!["-c".into(), script.into()];
+        spec
+    }
+
+    async fn collect_until_exit(
+        handle: &mut WorkerHandle,
+        timeout: Duration,
+    ) -> (Vec<WorkerEnvelope>, WorkerExitCode) {
+        tokio::time::timeout(timeout, async {
+            let mut messages = Vec::new();
+            while let Some(event) = handle.recv().await {
+                match event {
+                    WorkerEvent::Message(envelope) => messages.push(envelope),
+                    WorkerEvent::Exited(code) => return (messages, code),
+                }
+            }
+            panic!("worker event stream ended without an Exited event");
+        })
+        .await
+        .expect("worker exited before the test timeout")
+    }
+
+    fn find_result(messages: &[WorkerEnvelope]) -> Option<&WorkerResult> {
+        messages
+            .iter()
+            .find_map(|envelope| match &envelope.message {
+                WorkerMessage::Result(result) => Some(result),
+                _ => None,
+            })
+    }
+
+    const PY_HELPERS: &str = r#"
+import datetime, json, os, sys, time
+
+def emit(req_id, kind, payload):
+    envelope = {
+        "protocol": "meais-worker/1",
+        "request_id": req_id,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "type": kind,
+        "payload": payload,
+    }
+    sys.stdout.write(json.dumps(envelope) + "\n")
+    sys.stdout.flush()
+"#;
+
+    #[tokio::test]
+    async fn worker_stdin_receives_eof_right_after_request() {
+        let script = format!(
+            "{PY_HELPERS}\n{}",
+            r#"
+raw = sys.stdin.read()
+lines = [line for line in raw.splitlines() if line.strip()]
+request_id = json.loads(lines[0])["request_id"]
+emit(request_id, "result", {"output": {"lines_read": len(lines), "bytes": len(raw)}, "artifacts": []})
+"#
+        );
+        let supervisor = WorkerSupervisor::new(python_script_spec(&script));
+        let mut handle = supervisor
+            .spawn(WorkerEnvelope::request(WorkerRequest {
+                operation: "test.eof".into(),
+                model_id: None,
+                input: serde_json::json!({}),
+                parameters: Default::default(),
+            }))
+            .await
+            .expect("spawn worker");
+
+        let (messages, code) = collect_until_exit(&mut handle, Duration::from_secs(20)).await;
+        assert_eq!(code, WorkerExitCode::Ok);
+        let result = find_result(&messages).expect("result envelope after stdin EOF");
+        assert_eq!(result.output["lines_read"], 1);
+        assert!(result.output["bytes"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), handle.wait())
+                .await
+                .expect("join completed")
+                .expect("worker task succeeded"),
+            WorkerExitCode::Ok
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_drains_final_result_after_fast_child_exit() {
+        let script = format!(
+            "{PY_HELPERS}\n{}",
+            r#"
+req_id = json.loads(sys.stdin.readline())["request_id"]
+emit(req_id, "progress", {"fraction": 0.5, "stage": "halfway"})
+emit(req_id, "result", {"output": {"ok": True}, "artifacts": ["/tmp/out.png"]})
+os._exit(0)
+"#
+        );
+        for _ in 0..8 {
+            let supervisor = WorkerSupervisor::new(python_script_spec(&script));
+            let mut handle = supervisor
+                .spawn(WorkerEnvelope::request(WorkerRequest {
+                    operation: "test.fast_exit".into(),
+                    model_id: None,
+                    input: serde_json::json!({}),
+                    parameters: Default::default(),
+                }))
+                .await
+                .expect("spawn worker");
+            let (messages, code) = collect_until_exit(&mut handle, Duration::from_secs(20)).await;
+            assert_eq!(code, WorkerExitCode::Ok);
+            assert!(
+                find_result(&messages).is_some(),
+                "final Result envelope must be drained before Exited: {messages:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_stray_non_json_stdout_lines_are_logged_not_fatal() {
+        let script = format!(
+            "{PY_HELPERS}\n{}",
+            r#"
+req_id = json.loads(sys.stdin.readline())["request_id"]
+sys.stdout.write("torch wheel banner: not a JSON envelope\n{not json either\n")
+sys.stdout.flush()
+emit(req_id, "progress", {"fraction": 1.0, "stage": "completed"})
+emit(req_id, "result", {"output": {"ok": True}, "artifacts": []})
+"#
+        );
+        let supervisor = WorkerSupervisor::new(python_script_spec(&script));
+        let mut handle = supervisor
+            .spawn(WorkerEnvelope::request(WorkerRequest {
+                operation: "test.stray_lines".into(),
+                model_id: None,
+                input: serde_json::json!({}),
+                parameters: Default::default(),
+            }))
+            .await
+            .expect("spawn worker");
+
+        let (messages, code) = collect_until_exit(&mut handle, Duration::from_secs(20)).await;
+        assert_eq!(code, WorkerExitCode::Ok);
+        assert!(find_result(&messages).is_some());
+        let warnings: Vec<&WorkerLog> = messages
+            .iter()
+            .filter_map(|envelope| match &envelope.message {
+                WorkerMessage::Log(log) if log.level == WorkerLogLevel::Warn => Some(log),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].message.contains("torch wheel banner"));
+    }
+
+    #[tokio::test]
+    async fn worker_cancel_in_one_shot_mode_kills_without_stdin() {
+        let script = format!(
+            "{PY_HELPERS}\n{}",
+            r#"
+req_id = json.loads(sys.stdin.readline())["request_id"]
+emit(req_id, "progress", {"fraction": 0.1, "stage": "running"})
+time.sleep(60)
+"#
+        );
+        let supervisor = WorkerSupervisor::new(python_script_spec(&script));
+        let mut handle = supervisor
+            .spawn(WorkerEnvelope::request(WorkerRequest {
+                operation: "test.cancel".into(),
+                model_id: None,
+                input: serde_json::json!({}),
+                parameters: Default::default(),
+            }))
+            .await
+            .expect("spawn worker");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = handle.recv().await {
+                if matches!(event, WorkerEvent::Message(_)) {
+                    break;
+                }
+            }
+            let code = handle
+                .cancel_and_wait()
+                .await
+                .expect("cancel_and_wait succeeds");
+            assert_eq!(code, WorkerExitCode::Cancelled);
+        })
+        .await
+        .expect("cancelled worker was terminated promptly");
     }
 }

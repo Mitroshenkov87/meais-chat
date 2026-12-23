@@ -3,6 +3,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 
 from _meais_stage import ModelStaging, denoiser_name, staged_pipeline, text_encoder_names
@@ -29,12 +30,12 @@ def _path(value, name):
 def _output_path(data, parameters, job_id, real):
     value = data.get("output_path") or parameters.get("output_path")
     if value:
-        return _path(value, "output_path")
+        return _path(value, "output_path").resolve()
     directory = data.get("output_directory") or data.get("output_dir") or parameters.get("output_directory") or parameters.get("output_dir") or "."
     extension = "png"
     if real:
         extension = {"jpeg": "jpg", "jpg": "jpg", "webp": "webp", "png": "png"}.get(str(data.get("output_format", "webp")).lower(), "webp")
-    return _path(directory, "output_directory") / f"{job_id}.{extension}"
+    return (_path(directory, "output_directory") / f"{job_id}.{extension}").resolve()
 
 
 def _prepare_canvas_images(data, width, height):
@@ -173,8 +174,17 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
 
 
 def _save_canvas(image, path, output_format):
+    path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(str(path), format={"jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP", "png": "PNG"}.get(str(output_format).lower(), "WEBP"))
+    image_format = {"jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP", "png": "PNG"}.get(str(output_format).lower(), "WEBP")
+    tmp_path = Path(str(path) + ".part")
+    try:
+        image.save(str(tmp_path), format=image_format)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return path
 
 
 def canvas_generate(request_id, data, parameters):
@@ -205,7 +215,7 @@ def canvas_generate(request_id, data, parameters):
             "canvas generation requires CUDA; no output was written"
         )
     image, width, height, mode = real
-    _save_canvas(image, output_path, data.get("output_format", output_path.suffix.lstrip(".")))
+    output_path = _save_canvas(image, output_path, data.get("output_format", output_path.suffix.lstrip(".")))
     check_cancelled()
     return {
         "job_id": job_id, "output_path": str(output_path), "width": width, "height": height, "seed": seed, **mode,

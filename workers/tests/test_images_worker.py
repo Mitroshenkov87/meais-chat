@@ -88,6 +88,28 @@ class ImagesWorkerMissingModelTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_canvas_generation_saves_atomically_and_returns_absolute_paths(self):
+        from PIL import Image
+
+        relative_dir = self.root / "relative-out"
+        fake = (Image.new("RGB", (16, 16), (10, 20, 30)), 16, 16, {"engine": "fake"})
+        with mock.patch.object(images_worker, "_canvas_model_generate", return_value=fake):
+            output, artifacts = images_worker.canvas_generate("request", {
+                "id": "job-1",
+                "model_id": "fake-model",
+                "output_directory": str(relative_dir),
+                "output_format": "png",
+            }, {})
+        expected = (relative_dir / "job-1.png").resolve()
+        self.assertEqual(Path(output["output_path"]), expected)
+        self.assertEqual([Path(path) for path in artifacts], [expected])
+        self.assertTrue(expected.is_absolute())
+        self.assertTrue(expected.is_file())
+        self.assertFalse(Path(str(expected) + ".part").exists())
+        with Image.open(expected) as reopened:
+            self.assertEqual(reopened.format, "PNG")
+            self.assertEqual(reopened.size, (16, 16))
+
     def test_missing_canvas_cuda_fails_without_a_baseline_file(self):
         output = self.root / "canvas.png"
         with mock.patch.object(images_worker, "_canvas_model_generate", return_value=None), \

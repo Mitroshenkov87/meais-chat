@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::i18n::{message, t, Language};
 use egui::{
@@ -15,11 +16,16 @@ const DEFAULT_MAX_ENTRIES: usize = 160;
 const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODE_DIMENSION: u32 = 16_384;
 const MAX_IN_FLIGHT: usize = 8;
+const FAILED_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+const FAILED_RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
+const PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ThumbnailKey {
     path: PathBuf,
     max_dimension: u32,
+    size: u64,
+    modified: Option<SystemTime>,
 }
 
 struct DecodeRequest {
@@ -33,7 +39,11 @@ struct DecodeResult {
 
 enum CachedImage {
     Ready(TextureHandle, usize),
-    Failed(String),
+    Failed {
+        error: String,
+        failed_at: Instant,
+        attempts: u32,
+    },
 }
 
 struct CacheEntry {
@@ -51,11 +61,12 @@ pub struct ThumbnailCache {
     sender: Sender<DecodeResult>,
     receiver: Receiver<DecodeResult>,
     entries: HashMap<ThumbnailKey, CacheEntry>,
-    pending: HashSet<ThumbnailKey>,
+    pending: HashMap<ThumbnailKey, Instant>,
     max_entries: usize,
     max_bytes: usize,
     bytes: usize,
     clock: u64,
+    failed_retry_base_delay: Duration,
 }
 
 impl Default for ThumbnailCache {
@@ -71,11 +82,12 @@ impl ThumbnailCache {
             sender,
             receiver,
             entries: HashMap::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(1),
             bytes: 0,
             clock: 0,
+            failed_retry_base_delay: FAILED_RETRY_BASE_DELAY,
         }
     }
 
@@ -85,19 +97,34 @@ impl ThumbnailCache {
 
     pub fn get(&mut self, ctx: &egui::Context, path: &Path, max_dimension: u32) -> Thumbnail {
         self.poll(ctx);
+        let (size, modified) = file_stamp(path);
         let key = ThumbnailKey {
             path: path.to_path_buf(),
             max_dimension: max_dimension.max(16),
+            size,
+            modified,
         };
         self.clock = self.clock.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = self.clock;
-            return match &entry.image {
-                CachedImage::Ready(texture, _) => Thumbnail::Ready(texture.clone()),
-                CachedImage::Failed(error) => Thumbnail::Failed(error.clone()),
-            };
+            match &entry.image {
+                CachedImage::Ready(texture, _) => return Thumbnail::Ready(texture.clone()),
+                CachedImage::Failed {
+                    error,
+                    failed_at,
+                    attempts,
+                } => {
+                    let delay = retry_delay(self.failed_retry_base_delay, *attempts);
+                    let remaining = delay.saturating_sub(failed_at.elapsed());
+                    if !remaining.is_zero() {
+                        ctx.request_repaint_after(remaining.max(Duration::from_millis(10)));
+                        return Thumbnail::Failed(error.clone());
+                    }
+                }
+            }
         }
-        if self.pending.len() < MAX_IN_FLIGHT && self.pending.insert(key.clone()) {
+        if self.pending.len() < MAX_IN_FLIGHT && !self.pending.contains_key(&key) {
+            self.pending.insert(key.clone(), Instant::now());
             let sender = self.sender.clone();
             let request = DecodeRequest { key: key.clone() };
             if let Err(error) = std::thread::Builder::new()
@@ -128,6 +155,24 @@ impl ThumbnailCache {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+        let expired: Vec<ThumbnailKey> = self
+            .pending
+            .iter()
+            .filter(|(_, started)| started.elapsed() >= PENDING_TIMEOUT)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            self.pending.remove(&key);
+            self.insert(ctx, key, Err("Image decoding timed out".into()));
+        }
+    }
+
+    fn remove_entry(&mut self, key: &ThumbnailKey) {
+        if let Some(previous) = self.entries.remove(key) {
+            if let CachedImage::Ready(_, bytes) = previous.image {
+                self.bytes = self.bytes.saturating_sub(bytes);
+            }
+        }
     }
 
     fn insert(
@@ -144,13 +189,37 @@ impl ThumbnailCache {
                 let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
                 CachedImage::Ready(texture, bytes)
             }
-            Err(error) => CachedImage::Failed(error),
-        };
-        if let Some(previous) = self.entries.remove(&key) {
-            if let CachedImage::Ready(_, bytes) = previous.image {
-                self.bytes = self.bytes.saturating_sub(bytes);
+            Err(error) => {
+                let attempts = self
+                    .entries
+                    .get(&key)
+                    .and_then(|entry| match &entry.image {
+                        CachedImage::Failed { attempts, .. } => Some(*attempts),
+                        CachedImage::Ready(_, _) => None,
+                    })
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                CachedImage::Failed {
+                    error,
+                    failed_at: Instant::now(),
+                    attempts,
+                }
             }
+        };
+        let stale: Vec<ThumbnailKey> = self
+            .entries
+            .keys()
+            .filter(|existing| {
+                existing.path == key.path
+                    && existing.max_dimension == key.max_dimension
+                    && **existing != key
+            })
+            .cloned()
+            .collect();
+        for old_key in stale {
+            self.remove_entry(&old_key);
         }
+        self.remove_entry(&key);
         if let CachedImage::Ready(_, bytes) = &image {
             self.bytes = self.bytes.saturating_add(*bytes);
         }
@@ -174,17 +243,37 @@ impl ThumbnailCache {
             else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                if let CachedImage::Ready(_, bytes) = removed.image {
-                    self.bytes = self.bytes.saturating_sub(bytes);
-                }
-            }
+            self.remove_entry(&oldest);
         }
     }
 }
 
+fn file_stamp(path: &Path) -> (u64, Option<SystemTime>) {
+    match std::fs::metadata(path) {
+        Ok(metadata) => (metadata.len(), metadata.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
+fn retry_delay(base: Duration, attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(10);
+    base.checked_mul(1_u32 << shift)
+        .unwrap_or(FAILED_RETRY_MAX_DELAY)
+        .min(FAILED_RETRY_MAX_DELAY)
+}
+
 fn decode_request(request: DecodeRequest, sender: Sender<DecodeResult>) {
-    let result = decode_thumbnail(&request.key.path, request.key.max_dimension);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        decode_thumbnail(&request.key.path, request.key.max_dimension)
+    }))
+    .unwrap_or_else(|panic| {
+        let detail = panic
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into());
+        Err(format!("Image decoder panicked: {detail}"))
+    });
     let _ = sender.send(DecodeResult {
         key: request.key,
         result,
@@ -343,6 +432,131 @@ mod tests {
         let decoded = decode_thumbnail(&path, 64).expect("decode test image");
         let _ = std::fs::remove_file(path);
         assert_eq!(decoded.resolution(), [64, 32]);
+    }
+
+    fn write_png(path: &Path, width: u32, height: u32, rgb: [u8; 3]) {
+        let image =
+            image::RgbaImage::from_pixel(width, height, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+        image.save(path).expect("save test png");
+    }
+
+    fn wait_for_decode(cache: &mut ThumbnailCache, ctx: &egui::Context) {
+        for _ in 0..400 {
+            cache.poll(ctx);
+            if cache.pending.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("thumbnail decode did not finish in time");
+    }
+
+    #[test]
+    fn failed_thumbnails_back_off_and_retry_after_transient_errors() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("locked-or-missing.png");
+        let ctx = egui::Context::default();
+        let mut cache = ThumbnailCache::new(16, 16 * 1024 * 1024);
+
+        assert!(matches!(cache.get(&ctx, &path, 64), Thumbnail::Loading));
+        wait_for_decode(&mut cache, &ctx);
+        assert!(matches!(cache.get(&ctx, &path, 64), Thumbnail::Failed(_)));
+
+        // Within the backoff TTL a failure is cached and no decode is respawned.
+        assert!(matches!(cache.get(&ctx, &path, 64), Thumbnail::Failed(_)));
+        assert!(!cache.has_pending());
+
+        // Backdate the failure timestamp to simulate expiry of the retry TTL.
+        for entry in cache.entries.values_mut() {
+            if let CachedImage::Failed {
+                failed_at,
+                attempts,
+                ..
+            } = &mut entry.image
+            {
+                assert_eq!(*attempts, 1);
+                *failed_at = Instant::now() - retry_delay(cache.failed_retry_base_delay, *attempts);
+            }
+        }
+        assert!(matches!(cache.get(&ctx, &path, 64), Thumbnail::Loading));
+        assert!(cache.has_pending());
+        wait_for_decode(&mut cache, &ctx);
+        let mut saw_second_attempt = false;
+        for entry in cache.entries.values() {
+            if let CachedImage::Failed { attempts, .. } = &entry.image {
+                assert_eq!(*attempts, 2);
+                saw_second_attempt = true;
+            }
+        }
+        assert!(saw_second_attempt);
+
+        // Once the file appears, a fresh key loads it without waiting on stale backoff.
+        write_png(&path, 80, 40, [200, 10, 10]);
+        assert!(matches!(cache.get(&ctx, &path, 64), Thumbnail::Loading));
+        wait_for_decode(&mut cache, &ctx);
+        match cache.get(&ctx, &path, 64) {
+            Thumbnail::Ready(texture) => {
+                assert_eq!(texture.resolution(), [64, 32]);
+            }
+            Thumbnail::Failed(error) => panic!("expected ready thumbnail, got {error}"),
+            Thumbnail::Loading => panic!("expected ready thumbnail after retry, still loading"),
+        }
+    }
+
+    #[test]
+    fn overwritten_thumbnails_reload_when_size_or_mtime_changes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("overwrite.png");
+        let ctx = egui::Context::default();
+        let mut cache = ThumbnailCache::new(16, 16 * 1024 * 1024);
+
+        write_png(&path, 64, 64, [255, 0, 0]);
+        assert!(matches!(cache.get(&ctx, &path, 64), Thumbnail::Loading));
+        wait_for_decode(&mut cache, &ctx);
+        match cache.get(&ctx, &path, 64) {
+            Thumbnail::Ready(texture) => assert_eq!(texture.resolution(), [64, 64]),
+            _ => panic!("initial thumbnail should be ready"),
+        }
+
+        // Overwrite with a different size and force a distinct mtime for coarse filesystems.
+        write_png(&path, 128, 64, [0, 0, 255]);
+        let later = SystemTime::now() + Duration::from_secs(2);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+
+        assert!(matches!(cache.get(&ctx, &path, 64), Thumbnail::Loading));
+        wait_for_decode(&mut cache, &ctx);
+        match cache.get(&ctx, &path, 64) {
+            Thumbnail::Ready(texture) => assert_eq!(texture.resolution(), [64, 32]),
+            Thumbnail::Failed(error) => panic!("expected reloaded thumbnail, got {error}"),
+            Thumbnail::Loading => panic!("expected reloaded thumbnail to be ready"),
+        }
+        assert_eq!(
+            cache.entries.len(),
+            1,
+            "stale stamp entry should be evicted"
+        );
+    }
+
+    #[test]
+    fn stale_pending_entries_expire_instead_of_sticking_forever() {
+        let ctx = egui::Context::default();
+        let mut cache = ThumbnailCache::new(4, 1024 * 1024);
+        let key = ThumbnailKey {
+            path: PathBuf::from("/never-decoded.png"),
+            max_dimension: 64,
+            size: 1,
+            modified: None,
+        };
+        cache.pending.insert(
+            key,
+            Instant::now() - PENDING_TIMEOUT - Duration::from_secs(1),
+        );
+        assert!(cache.has_pending());
+        cache.poll(&ctx);
+        assert!(!cache.has_pending());
+        assert_eq!(cache.entries.len(), 1);
     }
 
     #[test]

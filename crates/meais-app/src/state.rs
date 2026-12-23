@@ -1451,7 +1451,7 @@ impl ImagesViewState {
     }
 
     pub fn add_gallery_output(&mut self) {
-        let path = PathBuf::from(self.gallery_input.trim());
+        let path = gallery_path_from_input(&self.gallery_input);
         if path.is_file() {
             self.gallery.push(path.clone());
             self.notice = Some(format!("Added {}", path.display()));
@@ -2257,4 +2257,84 @@ impl Default for SettingsViewState {
 
 pub fn default_base_model_id() -> &'static str {
     DEFAULT_BASE_MODEL_ID
+}
+
+fn strip_wrapping_quotes(value: &str) -> &str {
+    let trimmed = value.trim();
+    for quote in ['"', '\''] {
+        if trimmed.len() >= 2 && trimmed.starts_with(quote) && trimmed.ends_with(quote) {
+            return trimmed[1..trimmed.len() - 1].trim();
+        }
+    }
+    trimmed
+}
+
+fn gallery_path_from_input(input: &str) -> PathBuf {
+    let mut value = strip_wrapping_quotes(input);
+    if value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        value = &value[7..];
+        #[cfg(windows)]
+        {
+            let bytes = value.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                value = &value[1..];
+            }
+        }
+    }
+    PathBuf::from(strip_wrapping_quotes(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gallery_path_from_input, ImagesViewState};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn gallery_path_input_strips_quotes_and_file_urls() {
+        assert_eq!(
+            gallery_path_from_input(r#"  "file:///tmp/out.png" "#),
+            PathBuf::from("/tmp/out.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("'/tmp/quoted image.png'"),
+            PathBuf::from("/tmp/quoted image.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("FILE:///tmp/upper.png"),
+            PathBuf::from("/tmp/upper.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("plain.png"),
+            PathBuf::from("plain.png")
+        );
+        assert_eq!(
+            gallery_path_from_input("日本語のファイル.png"),
+            PathBuf::from("日本語のファイル.png")
+        );
+    }
+
+    #[test]
+    fn add_gallery_output_registers_cleaned_existing_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let image = directory.path().join("gallery image.png");
+        std::fs::write(&image, b"png-bytes").unwrap();
+
+        let mut state = ImagesViewState::default();
+        state.gallery_input = format!("\"file://{}\"", image.display());
+        state.add_gallery_output();
+
+        assert_eq!(state.gallery, vec![image]);
+        assert!(state.gallery_input.is_empty());
+        let missing = Path::new("/definitely/missing.png");
+        state.gallery_input = format!("\"{}\"", missing.display());
+        state.add_gallery_output();
+        assert_eq!(state.gallery.len(), 1);
+    }
 }
