@@ -31,14 +31,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Linux desktop libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy lints
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked
+      - name: Python worker tests
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 -m unittest discover -s workers/tests
+          else
+            python -m unittest discover -s workers/tests
+          fi
 
   build:
     name: Build (${{ matrix.os }})
