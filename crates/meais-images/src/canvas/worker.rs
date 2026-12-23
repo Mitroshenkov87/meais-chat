@@ -393,6 +393,10 @@ mod tests {
             default_request.input["output_directory"].as_str(),
             Some(default_dir)
         );
+        assert_eq!(
+            default_request.input["output_format"].as_str(),
+            Some("webp")
+        );
 
         job.parameters.insert(
             "output_directory".into(),

@@ -5,6 +5,9 @@ use crate::{ImagesError, Result};
 
 const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const GENERATION_ATTRIBUTE: &str = "meais:generation=\"";
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PNG_XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp";
+const PNG_XMP_ITXT_PREFIX: &[u8] = b"XML:com.adobe.xmp\0\x00\x00\x00\x00";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanvasPictureMetadata {
@@ -48,6 +51,11 @@ pub fn embed_canvas_metadata(
     match format {
         OutputFormat::Jpeg => insert_jpeg_xmp(encoded, packet.as_bytes()),
         OutputFormat::Webp => insert_webp_xmp(encoded, packet.as_bytes()),
+        OutputFormat::Png => insert_png_xmp(encoded, packet.as_bytes()),
+        OutputFormat::Avif => Err(ImagesError::invalid_input(
+            "AVIF metadata",
+            "XMP metadata embedding is not supported for AVIF output",
+        )),
     }
 }
 
@@ -56,6 +64,8 @@ pub fn parse_canvas_metadata(bytes: &[u8]) -> Option<CanvasPictureMetadata> {
         jpeg_xmp(bytes)
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         webp_xmp(bytes)
+    } else if bytes.starts_with(PNG_SIGNATURE) {
+        png_xmp(bytes)
     } else {
         None
     }?;
@@ -281,6 +291,103 @@ fn push_riff_chunk(output: &mut Vec<u8>, name: [u8; 4], payload: &[u8]) {
     }
 }
 
+fn insert_png_xmp(encoded: &[u8], packet: &[u8]) -> Result<Vec<u8>> {
+    if !encoded.starts_with(PNG_SIGNATURE) {
+        return Err(ImagesError::invalid_input(
+            "PNG metadata",
+            "the encoded image is not a PNG file",
+        ));
+    }
+    let iend_offset = png_chunks(encoded)?
+        .into_iter()
+        .find_map(|(start, name, _)| (name == *b"IEND").then_some(start))
+        .ok_or_else(|| {
+            ImagesError::invalid_input("PNG metadata", "the PNG file has no IEND chunk")
+        })?;
+    let mut data = Vec::with_capacity(PNG_XMP_ITXT_PREFIX.len() + packet.len());
+    data.extend_from_slice(PNG_XMP_ITXT_PREFIX);
+    data.extend_from_slice(packet);
+    let mut chunk = Vec::with_capacity(data.len() + 12);
+    chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(b"iTXt");
+    chunk.extend_from_slice(&data);
+    chunk.extend_from_slice(&png_crc32(&chunk[4..]).to_be_bytes());
+
+    let mut output = Vec::with_capacity(encoded.len() + chunk.len());
+    output.extend_from_slice(&encoded[..iend_offset]);
+    output.extend_from_slice(&chunk);
+    output.extend_from_slice(&encoded[iend_offset..]);
+    Ok(output)
+}
+
+fn png_xmp(bytes: &[u8]) -> Option<&[u8]> {
+    for (_, name, payload) in png_chunks(bytes).ok()? {
+        if name == *b"iTXt" && payload.starts_with(PNG_XMP_ITXT_PREFIX) {
+            return Some(&payload[PNG_XMP_ITXT_PREFIX.len()..]);
+        }
+        if name == *b"tEXt" {
+            if let Some(rest) = payload.strip_prefix(PNG_XMP_KEYWORD) {
+                if rest.first() == Some(&0) {
+                    return Some(&rest[1..]);
+                }
+            }
+        }
+    }
+    None
+}
+
+type PngChunk<'a> = (usize, [u8; 4], &'a [u8]);
+
+fn png_chunks(bytes: &[u8]) -> Result<Vec<PngChunk<'_>>> {
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return Err(ImagesError::invalid_input(
+            "PNG metadata",
+            "invalid PNG signature",
+        ));
+    }
+    let mut chunks = Vec::new();
+    let mut position = PNG_SIGNATURE.len();
+    while position
+        .checked_add(12)
+        .is_some_and(|end| end <= bytes.len())
+    {
+        let length = u32::from_be_bytes(
+            bytes[position..position + 4]
+                .try_into()
+                .map_err(|_| ImagesError::invalid_input("PNG metadata", "invalid chunk length"))?,
+        ) as usize;
+        let data_end = position
+            .checked_add(8)
+            .and_then(|start| start.checked_add(length))
+            .ok_or_else(|| ImagesError::invalid_input("PNG metadata", "chunk size overflow"))?;
+        let end = data_end
+            .checked_add(4)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| ImagesError::invalid_input("PNG metadata", "truncated PNG chunk"))?;
+        let name: [u8; 4] = bytes[position + 4..position + 8]
+            .try_into()
+            .map_err(|_| ImagesError::invalid_input("PNG metadata", "invalid chunk name"))?;
+        chunks.push((position, name, &bytes[position + 8..data_end]));
+        position = end;
+        if name == *b"IEND" {
+            break;
+        }
+    }
+    Ok(chunks)
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -335,6 +442,18 @@ mod tests {
         assert!(embedded.windows(4).any(|window| window == b"VP8X"));
         let decoded = image::load_from_memory(&embedded).expect("decodable WebP");
         assert_eq!(decoded.dimensions(), (23, 17));
+    }
+
+    #[test]
+    fn png_metadata_round_trips_and_preserves_decoding() {
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(21, 13, Rgba([7, 8, 9, 255])));
+        let encoded = encode_canvas_image(&image, OutputFormat::Png, 90).expect("PNG");
+        let embedded =
+            embed_canvas_metadata(&encoded, OutputFormat::Png, &metadata()).expect("PNG metadata");
+        assert_eq!(parse_canvas_metadata(&embedded), Some(metadata()));
+        assert_eq!(parse_canvas_metadata(&encoded), None);
+        let decoded = image::load_from_memory(&embedded).expect("decodable PNG");
+        assert_eq!(decoded.dimensions(), (21, 13));
     }
 
     #[test]

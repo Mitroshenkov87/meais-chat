@@ -3,7 +3,9 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use directories::UserDirs;
+use image::codecs::avif::AvifEncoder;
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder};
 use meais_core::provenance::ProvenanceRecord;
@@ -169,6 +171,24 @@ pub fn encode_canvas_image(
                 ExtendedColorType::Rgb8,
             )?;
         }
+        OutputFormat::Png => {
+            let pixels = image.to_rgba8();
+            PngEncoder::new(&mut bytes).write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                ExtendedColorType::Rgba8,
+            )?;
+        }
+        OutputFormat::Avif => {
+            let pixels = image.to_rgba8();
+            AvifEncoder::new_with_speed_quality(&mut bytes, 10, jpeg_quality).write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                ExtendedColorType::Rgba8,
+            )?;
+        }
     }
     Ok(bytes)
 }
@@ -262,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_webp_and_jpeg() {
+    fn encodes_webp_and_jpeg_and_explicit_png_and_avif() {
         let webp =
             encode_canvas_image(&sample_image(), OutputFormat::Webp, 90).expect("WebP encoding");
         assert_eq!(&webp[..4], b"RIFF");
@@ -271,6 +291,39 @@ mod tests {
         let jpeg =
             encode_canvas_image(&sample_image(), OutputFormat::Jpeg, 90).expect("JPEG encoding");
         assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+
+        let png =
+            encode_canvas_image(&sample_image(), OutputFormat::Png, 90).expect("PNG encoding");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+        let avif =
+            encode_canvas_image(&sample_image(), OutputFormat::Avif, 90).expect("AVIF encoding");
+        assert_eq!(&avif[4..12], b"ftypavif");
+    }
+
+    #[test]
+    fn default_output_options_save_webp() {
+        assert_eq!(CanvasOutputOptions::default().format, OutputFormat::Webp);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("default.webp");
+        let saved = save_canvas_image(&sample_image(), &path, &CanvasOutputOptions::default())
+            .expect("default WebP save");
+        let bytes = std::fs::read(saved.image_path).expect("read WebP output");
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WEBP");
+
+        let explicit_png = directory.path().join("explicit.png");
+        save_canvas_image(
+            &sample_image(),
+            &explicit_png,
+            &CanvasOutputOptions {
+                format: OutputFormat::Png,
+                ..CanvasOutputOptions::default()
+            },
+        )
+        .expect("explicit PNG save");
+        let bytes = std::fs::read(explicit_png).expect("read PNG output");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]

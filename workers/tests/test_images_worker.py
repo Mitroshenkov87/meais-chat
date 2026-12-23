@@ -110,6 +110,45 @@ class ImagesWorkerMissingModelTests(unittest.TestCase):
             self.assertEqual(reopened.format, "PNG")
             self.assertEqual(reopened.size, (16, 16))
 
+    def test_canvas_generation_defaults_to_webp_output(self):
+        from PIL import Image
+
+        fake = (Image.new("RGB", (16, 16), (10, 20, 30)), 16, 16, {"engine": "fake"})
+        with mock.patch.object(images_worker, "_canvas_model_generate", return_value=fake):
+            output, artifacts = images_worker.canvas_generate("request", {
+                "id": "job-webp",
+                "model_id": "fake-model",
+                "output_directory": str(self.root),
+            }, {})
+        expected = (self.root / "job-webp.webp").resolve()
+        self.assertEqual(Path(output["output_path"]), expected)
+        self.assertEqual([Path(path) for path in artifacts], [expected])
+        self.assertTrue(expected.is_file())
+        with Image.open(expected) as reopened:
+            self.assertEqual(reopened.format, "WEBP")
+            self.assertEqual(reopened.size, (16, 16))
+
+        output_path = images_worker._output_path({}, {}, "baseline-job", False)
+        self.assertEqual(output_path.suffix, ".webp")
+
+    def test_canvas_generation_saves_explicit_avif_when_supported(self):
+        from PIL import Image, features
+
+        if not features.check("avif"):
+            self.skipTest("Pillow build has no AVIF encoder")
+        fake = (Image.new("RGB", (16, 16), (10, 20, 30)), 16, 16, {"engine": "fake"})
+        with mock.patch.object(images_worker, "_canvas_model_generate", return_value=fake):
+            output, _ = images_worker.canvas_generate("request", {
+                "id": "job-avif",
+                "model_id": "fake-model",
+                "output_directory": str(self.root),
+                "output_format": "avif",
+            }, {})
+        expected = self.root / "job-avif.avif"
+        self.assertEqual(Path(output["output_path"]), expected.resolve())
+        with Image.open(expected) as reopened:
+            self.assertEqual(reopened.format, "AVIF")
+
     def test_missing_canvas_cuda_fails_without_a_baseline_file(self):
         output = self.root / "canvas.png"
         with mock.patch.object(images_worker, "_canvas_model_generate", return_value=None), \
@@ -313,6 +352,39 @@ class ImagesWorkerTrainingTests(unittest.TestCase):
                     with self.assertRaisesRegex(GpuUnavailable, "no output was written"):
                         images_worker.train_lora("request", config)
         self.assertFalse(self.output.exists())
+
+    def test_dataset_images_scans_avif_alongside_other_supported_formats(self):
+        nested = self.root / "nested"
+        nested.mkdir()
+        names = [
+            "a.avif",
+            "b.AVIF",
+            "c.png",
+            "d.jpg",
+            "e.jpeg",
+            "f.webp",
+            "nested/g.avif",
+        ]
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"image bytes")
+        (self.root / "notes.txt").write_text("caption", encoding="utf-8")
+        (self.root / "weights.safetensors").write_bytes(b"weights")
+
+        found = images_worker._dataset_images({"dataset_root": str(self.root)}, {})
+        self.assertEqual(len(found), len(names))
+        self.assertEqual({Path(path).name for path in found}, {Path(name).name for name in names})
+
+        from_data = images_worker._dataset_images({}, {"dataset_root": str(self.root)})
+        self.assertEqual(from_data, found)
+        self.assertEqual(
+            images_worker._dataset_images(
+                {"dataset_root": str(self.root)},
+                {"dataset": {"entries": [{"path": str(self.root / "a.avif")}]}},
+            ),
+            [str(self.root / "a.avif")],
+        )
 
     def test_new_training_fails_when_gpu_training_is_unavailable(self):
         with mock.patch.object(images_worker, "force_cpu", return_value=True):

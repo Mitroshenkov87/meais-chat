@@ -258,9 +258,9 @@ def _output_path(data, parameters, job_id, real):
     if value:
         return _path(value, "output_path").resolve()
     directory = data.get("output_directory") or data.get("output_dir") or parameters.get("output_directory") or parameters.get("output_dir") or "."
-    extension = "png"
-    if real:
-        extension = {"jpeg": "jpg", "jpg": "jpg", "webp": "webp", "png": "png"}.get(str(data.get("output_format", "webp")).lower(), "webp")
+    extension = {"jpeg": "jpg", "jpg": "jpg", "webp": "webp", "png": "png", "avif": "avif"}.get(
+        str(data.get("output_format") or parameters.get("output_format") or "webp").lower(), "webp"
+    )
     return (_path(directory, "output_directory") / f"{job_id}.{extension}").resolve()
 
 
@@ -452,7 +452,7 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
 def _save_canvas(image, path, output_format):
     path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    image_format = {"jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP", "png": "PNG"}.get(str(output_format).lower(), "WEBP")
+    image_format = {"jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP", "png": "PNG", "avif": "AVIF"}.get(str(output_format or "webp").lower(), "WEBP")
     tmp_path = Path(str(path) + ".part")
     try:
         image.save(str(tmp_path), format=image_format)
@@ -580,7 +580,7 @@ def _dataset_images(config, data):
         if not root_value:
             return []
         root = Path(root_value)
-        paths = [str(path) for path in sorted(root.rglob("*")) if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
+        paths = [str(path) for path in sorted(root.rglob("*")) if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".avif")]
     return [path for path in paths if isinstance(path, str) and path]
 
 
