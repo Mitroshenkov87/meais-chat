@@ -72,16 +72,16 @@ impl Default for ViewerViewState {
             provenance: None,
             histogram: None,
             worker_model_id: "viewcraft-upscaler".into(),
-            enlarge_output: "enlarged.png".into(),
+            enlarge_output: "enlarged.webp".into(),
             enlarge_scale: EnlargeScale::X4,
-            enlarge_format: EnlargeOutputFormat::Png,
+            enlarge_format: EnlargeOutputFormat::Webp,
             enlarge_tiles: 256,
             face_enhance: false,
-            clarity_output: "restored.png".into(),
+            clarity_output: "restored.webp".into(),
             clarity: ClarityRequest::new(
                 "viewcraft-upscaler",
-                "input.png",
-                "restored.png",
+                "input.webp",
+                "restored.webp",
                 ClarityMediaKind::Image,
             ),
             batch: BatchConvertConfig::default(),
@@ -195,10 +195,11 @@ impl ViewerViewState {
             .into_owned();
         self.clarity_output = path
             .with_file_name(format!(
-                "{}-clarity.png",
+                "{}-clarity.{}",
                 path.file_stem()
                     .and_then(|name| name.to_str())
-                    .unwrap_or("image")
+                    .unwrap_or("image"),
+                self.batch.encoder.format.canonical_extension()
             ))
             .to_string_lossy()
             .into_owned();

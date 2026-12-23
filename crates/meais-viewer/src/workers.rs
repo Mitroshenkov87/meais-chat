@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::clarity::encode::VideoCodec;
 use crate::{Result, ViewerError};
 
 pub const ENLARGE_OPERATION: &str = "viewcraft.enlarge";
@@ -60,11 +61,14 @@ impl EnlargeScale {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnlargeOutputFormat {
     Avif,
     Png,
+    Jpeg,
+    #[default]
+    Webp,
 }
 
 impl EnlargeOutputFormat {
@@ -72,6 +76,8 @@ impl EnlargeOutputFormat {
         match self {
             Self::Avif => "avif",
             Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
         }
     }
 }
@@ -160,6 +166,8 @@ pub struct ClarityRequest {
     pub output_path: PathBuf,
     pub media_kind: ClarityMediaKind,
     pub dynamic_range: DynamicRange,
+    #[serde(default)]
+    pub video_codec: VideoCodec,
     pub denoise_strength: f32,
     pub deblock_strength: f32,
     pub sharpen_strength: f32,
@@ -181,6 +189,7 @@ impl ClarityRequest {
             output_path: output_path.into(),
             media_kind,
             dynamic_range: DynamicRange::Sdr,
+            video_codec: VideoCodec::Av1,
             denoise_strength: 0.35,
             deblock_strength: 0.25,
             sharpen_strength: 0.2,
@@ -531,11 +540,11 @@ mod tests {
         EnlargeRequest {
             model_id: "viewcraft-upscaler".into(),
             input_path: "input.png".into(),
-            output_path: "output.avif".into(),
+            output_path: "output.webp".into(),
             scale: EnlargeScale::X4,
             tile_size: 256,
             face_enhance: false,
-            output_format: EnlargeOutputFormat::Avif,
+            output_format: EnlargeOutputFormat::Webp,
         }
     }
 
@@ -561,9 +570,18 @@ mod tests {
         request.tile_size = 256;
         request.output_path = "output.png".into();
         assert!(request.validate().is_err());
-        request.output_path = "output.avif".into();
+        request.output_path = "output.webp".into();
         request.scale = EnlargeScale::X8;
         assert_eq!(request.scale.factor(), 8);
+        assert!(request.validate().is_ok());
+        request.output_format = EnlargeOutputFormat::Jpeg;
+        request.output_path = "output.jpg".into();
+        assert!(request.validate().is_ok());
+        request.output_format = EnlargeOutputFormat::Avif;
+        request.output_path = "output.avif".into();
+        assert!(request.validate().is_ok());
+        request.output_format = EnlargeOutputFormat::Png;
+        request.output_path = "output.png".into();
         assert!(request.validate().is_ok());
     }
 

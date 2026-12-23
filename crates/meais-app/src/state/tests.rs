@@ -169,6 +169,18 @@ fn model_checksum_verification_runs_via_background_polling() {
 }
 
 #[test]
+fn viewer_defaults_to_webp_for_new_image_outputs() {
+    let state = super::ViewerViewState::default();
+    assert_eq!(
+        state.enlarge_format,
+        meais_viewer::EnlargeOutputFormat::Webp
+    );
+    assert_eq!(state.batch.encoder.format, meais_viewer::MediaFormat::Webp);
+    assert!(state.enlarge_output.ends_with(".webp"));
+    assert!(state.clarity_output.ends_with(".webp"));
+}
+
+#[test]
 fn viewer_actions_queue_live_jobs() {
     use super::ViewerViewState;
     use meais_viewer::browser::{FolderEntry, FolderIndex};
@@ -190,12 +202,16 @@ fn viewer_actions_queue_live_jobs() {
     let mut index = FolderIndex::from_entries(directory.path().to_path_buf(), vec![entry]);
     index.select(0);
     state.index = Some(index);
-    let enlarge_out = directory.path().join("enlarged-out.png");
-    let clarity_out = directory.path().join("clarity-out.png");
+    let enlarge_out = directory.path().join("enlarged-out.webp");
+    let clarity_out = directory.path().join("clarity-out.webp");
     state.enlarge_output = enlarge_out.to_string_lossy().into_owned();
     state.clarity_output = clarity_out.to_string_lossy().into_owned();
 
     assert!(state.enlarge_request().is_ok());
+    assert_eq!(
+        state.enlarge_format,
+        meais_viewer::EnlargeOutputFormat::Webp
+    );
     assert!(state.clarity_request().is_ok());
     state.start_enlarge(&mut jobs);
     assert!(jobs.viewer.pending.is_some());

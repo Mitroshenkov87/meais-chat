@@ -652,6 +652,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matching_keeps_unrelated_commands_out_of_results() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = AppState::new(meais_core::MeaisPaths::from_home(directory.path()));
+        let commands = available_commands(&state);
+        let filtered = filter_commands(&commands, "model manager");
+        assert!(!filtered.is_empty());
+        assert!(filtered
+            .iter()
+            .all(|command| command.action == AppAction::ToggleModels));
+    }
+
+    #[test]
     fn model_forge_retry_uses_the_existing_age_validation() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let paths = meais_core::MeaisPaths::from_home(directory.path());
