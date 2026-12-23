@@ -232,7 +232,11 @@ fn python_status(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUi
                 ui.label(tr(status.step.label()));
             });
             if let Some(error) = &status.error {
-                ui.colored_label(ERROR, message(language, error));
+                if status.cancelled {
+                    ui.colored_label(WARNING, message(language, error));
+                } else {
+                    ui.colored_label(ERROR, message(language, error));
+                }
             }
         }
         ui.horizontal_wrapped(|ui| {

@@ -64,10 +64,11 @@ pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Re
                 }),
         )
         .collect::<Vec<_>>();
-    let healthy = directories.iter().all(|directory| {
+    let paths_healthy = directories.iter().all(|directory| {
         !directory["exists"].as_bool().unwrap_or(false)
             || directory["is_directory"].as_bool().unwrap_or(false)
     });
+    let healthy = doctor_is_healthy(paths_healthy, python_interpreter.is_some());
     let human = format!(
         "Hardware: {} GPU(s), {} MiB RAM available\nGPU lock: {}\nPaths: {}\nWorkers:\n{}",
         hardware.gpus.len(),
@@ -79,7 +80,7 @@ pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Re
                 lock.holder.app, lock.holder.tab, lock.holder.pid
             ))
             .unwrap_or_else(|| "free".into()),
-        if healthy { "valid" } else { "invalid" },
+        if paths_healthy { "valid" } else { "invalid" },
         workers
             .iter()
             .map(|worker| {
@@ -122,6 +123,10 @@ pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Re
         }),
         human,
     )
+}
+
+fn doctor_is_healthy(paths_healthy: bool, python_available: bool) -> bool {
+    paths_healthy && python_available
 }
 
 fn executable_on_path(program: &str, tools: &Path) -> Option<PathBuf> {
@@ -189,8 +194,15 @@ fn executable_extensions() -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::find_executable;
+    use super::{doctor_is_healthy, find_executable};
     use std::ffi::OsString;
+
+    #[test]
+    fn missing_python_is_not_healthy() {
+        assert!(!doctor_is_healthy(true, false));
+        assert!(doctor_is_healthy(true, true));
+        assert!(!doctor_is_healthy(false, true));
+    }
 
     #[test]
     fn windows_style_extensions_and_tools_directory_are_searched() {

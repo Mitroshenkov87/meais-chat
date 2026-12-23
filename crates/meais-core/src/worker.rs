@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,7 +14,10 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::gpu_lock::{GpuLock, GpuLockMetadata};
-use crate::python_runtime::{python_not_found_message, resolve_python_worker, ResolvedPython};
+use crate::python_runtime::{
+    normalize_python_worker_name, python_not_found_message, resolve_python_for_worker,
+    ResolvedPython,
+};
 use crate::{MeaisError, Result};
 
 pub const WORKER_PROTOCOL: &str = "meais-worker/1";
@@ -196,6 +199,7 @@ pub struct WorkerSpec {
     pub current_dir: Option<PathBuf>,
     pub app: String,
     pub tab: String,
+    pub python_role: Option<String>,
     pub model_id: Option<String>,
     pub requires_gpu: bool,
     pub vram_mb: u64,
@@ -213,6 +217,7 @@ impl WorkerSpec {
             current_dir: None,
             app: "meais-chat".into(),
             tab: "worker".into(),
+            python_role: None,
             model_id: None,
             requires_gpu: false,
             vram_mb: 0,
@@ -220,6 +225,11 @@ impl WorkerSpec {
             gpu_lock_timeout: Duration::from_secs(30),
             kill_timeout: Duration::from_secs(5),
         }
+    }
+
+    pub fn with_python_role(mut self, role: impl Into<String>) -> Self {
+        self.python_role = Some(role.into());
+        self
     }
 }
 
@@ -313,11 +323,36 @@ async fn resolve_worker_python(spec: WorkerSpec) -> Result<WorkerSpec> {
     if !is_bare_python_program(&spec.program) {
         return Ok(spec);
     }
-    let resolved = tokio::task::spawn_blocking(cached_python_worker)
+    let role = worker_python_role(&spec);
+    let resolved = tokio::task::spawn_blocking(move || resolve_python_for_worker(&role))
         .await
         .map_err(MeaisError::from)?
         .map_err(MeaisError::WorkerProtocol)?;
     Ok(apply_python_resolution(spec, resolved))
+}
+
+fn worker_python_role(spec: &WorkerSpec) -> String {
+    if let Some(role) = &spec.python_role {
+        if !role.trim().is_empty() {
+            return normalize_python_worker_name(role);
+        }
+    }
+    for arg in &spec.args {
+        let path = Path::new(arg);
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if let Some(role) = stem.strip_suffix("_worker") {
+            if !role.is_empty() {
+                return normalize_python_worker_name(role);
+            }
+        }
+    }
+    let tab_role = spec.tab.split('/').next().unwrap_or("").trim();
+    if !tab_role.is_empty() && tab_role != "worker" {
+        return normalize_python_worker_name(tab_role);
+    }
+    "default".into()
 }
 
 fn apply_python_resolution(mut spec: WorkerSpec, resolved: ResolvedPython) -> WorkerSpec {
@@ -328,25 +363,6 @@ fn apply_python_resolution(mut spec: WorkerSpec, resolved: ResolvedPython) -> Wo
         .chain(std::mem::take(&mut spec.args))
         .collect();
     spec
-}
-
-fn cached_python_worker() -> std::result::Result<ResolvedPython, String> {
-    static RESOLUTION: OnceLock<ResolvedPython> = OnceLock::new();
-    cached_python_worker_with(&RESOLUTION, resolve_python_worker)
-}
-
-fn cached_python_worker_with<F>(
-    cache: &OnceLock<ResolvedPython>,
-    resolve: F,
-) -> std::result::Result<ResolvedPython, String>
-where
-    F: FnOnce() -> std::result::Result<ResolvedPython, String>,
-{
-    if let Some(resolved) = cache.get() {
-        return Ok(resolved.clone());
-    }
-    let resolved = resolve()?;
-    Ok(cache.get_or_init(|| resolved).clone())
 }
 
 async fn run_worker(
@@ -590,26 +606,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_python_resolution_is_retried_and_success_is_cached() {
-        let cache = OnceLock::new();
-        let error = cached_python_worker_with(&cache, || Err("not installed".into()))
-            .expect_err("the initial resolution should fail");
-        assert_eq!(error, "not installed");
-        assert!(cache.get().is_none());
+    fn worker_python_role_uses_explicit_role_then_script_then_tab() {
+        let explicit = WorkerSpec::new("python3").with_python_role("TTS");
+        assert_eq!(worker_python_role(&explicit), "tts");
 
-        let installed = ResolvedPython {
-            program: PathBuf::from(r"C:\Windows\py.exe"),
-            prefix_args: vec!["-3".into()],
-            version: "Python 3.15.3".into(),
-        };
-        let resolved = cached_python_worker_with(&cache, || Ok(installed.clone()))
-            .expect("the retry should find the installed Python");
-        assert_eq!(resolved, installed);
+        let mut script_spec = WorkerSpec::new("python3");
+        script_spec.tab = "books".into();
+        script_spec.args = vec!["/opt/meais/workers/images_worker.py".into()];
+        assert_eq!(worker_python_role(&script_spec), "images");
 
-        let cached =
-            cached_python_worker_with(&cache, || panic!("a successful resolution must be cached"))
-                .expect("the cached Python should be returned");
-        assert_eq!(cached, installed);
+        let mut tab_spec = WorkerSpec::new("python3");
+        tab_spec.tab = "dubbing/translate".into();
+        assert_eq!(worker_python_role(&tab_spec), "dubbing");
+
+        assert_eq!(worker_python_role(&WorkerSpec::new("python3")), "default");
     }
 
     #[test]
