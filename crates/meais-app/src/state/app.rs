@@ -17,6 +17,7 @@ use meais_core::gpu_lock::GpuLock;
 use meais_core::gpu_lock::GpuLockQueueState;
 use meais_core::hardware::HardwareProfile;
 use meais_core::license_gate::LicenseGate;
+use meais_core::mdl::{P2pConfig, P2pSeederManager, P2pSeederStatus};
 use meais_core::MeaisPaths;
 use meais_images::forge::BaseModelKind;
 use meais_viewer::handoff::ViewerHandoffDispatcher;
@@ -27,6 +28,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
 
 use super::models::AutomaticApplyKey;
 use super::{
@@ -129,6 +131,44 @@ impl QualityPreset {
                 Self::High => "High",
             },
         )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct P2pSettings {
+    pub fallback_enabled: bool,
+    pub seeding_enabled: bool,
+    /// A positive KiB/s limit. None means unlimited.
+    pub upload_limit_kib_s: Option<u64>,
+    pub pause_during_gpu_work: bool,
+}
+
+impl From<P2pConfig> for P2pSettings {
+    fn from(config: P2pConfig) -> Self {
+        Self {
+            fallback_enabled: config.fallback_enabled,
+            seeding_enabled: config.seeding_enabled,
+            upload_limit_kib_s: config.upload_limit_kib_s,
+            pause_during_gpu_work: config.pause_during_gpu_work,
+        }
+    }
+}
+
+impl Default for P2pSettings {
+    fn default() -> Self {
+        P2pConfig::default().into()
+    }
+}
+
+impl P2pSettings {
+    pub fn config(&self) -> P2pConfig {
+        P2pConfig {
+            fallback_enabled: self.fallback_enabled,
+            seeding_enabled: self.seeding_enabled,
+            upload_limit_kib_s: self.upload_limit_kib_s,
+            pause_during_gpu_work: self.pause_during_gpu_work,
+        }
     }
 }
 
@@ -304,6 +344,12 @@ pub struct AppState {
     pub viewer: ViewerViewState,
     pub models: ModelsViewState,
     pub settings: SettingsViewState,
+    pub p2p_seeder: P2pSeederManager,
+    p2p_seeder_task: Option<BackgroundTask<(P2pSettings, Result<(), String>)>>,
+    p2p_applied: Option<P2pSettings>,
+    p2p_models_refreshed_at: Option<Instant>,
+    p2p_last_status_refresh: Option<Instant>,
+    p2p_last_gpu_error: Option<String>,
     pub quality_preset: QualityPreset,
     pub wizard: crate::setup_wizard::SetupWizardState,
     pub jobs: JobsState,
@@ -355,6 +401,7 @@ impl AppState {
         let gpu_lock = GpuLockSnapshot::read(&paths);
         let wizard = crate::setup_wizard::SetupWizardState::new(&paths, &hardware);
         let overlay = wizard.should_show().then_some(Overlay::SetupWizard);
+        let p2p_seeder = P2pSeederManager::new(settings.p2p.config());
         Self {
             paths,
             active_tab: StudioTab::Chat,
@@ -373,6 +420,12 @@ impl AppState {
             viewer,
             models,
             settings,
+            p2p_seeder,
+            p2p_seeder_task: None,
+            p2p_applied: None,
+            p2p_models_refreshed_at: None,
+            p2p_last_status_refresh: None,
+            p2p_last_gpu_error: None,
             quality_preset: QualityPreset::Optimal,
             wizard,
             jobs,
@@ -547,6 +600,119 @@ impl AppState {
         self.gpu_lock = GpuLockSnapshot::read(&self.paths);
     }
 
+    pub fn p2p_status(&self) -> P2pSeederStatus {
+        self.p2p_seeder.status()
+    }
+
+    pub fn poll_p2p(&mut self, runtime: &tokio::runtime::Runtime, active_generation: bool) {
+        let gpu_busy = match self.gpu_lock.error.clone() {
+            Some(error) => {
+                // An unknown lock state must never resume seeding during GPU work.
+                if self.p2p_last_gpu_error.as_deref() != Some(error.as_str()) {
+                    self.error_toast(format!("P2P GPU precaution: {error}"));
+                    self.p2p_last_gpu_error = Some(error);
+                }
+                true
+            }
+            None => active_generation || self.gpu_lock.state.is_some(),
+        };
+        let refresh_interval = self
+            .p2p_last_status_refresh
+            .as_ref()
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1));
+        if refresh_interval || gpu_busy {
+            self.p2p_seeder.set_gpu_busy(gpu_busy);
+            self.p2p_last_status_refresh = Some(Instant::now());
+        }
+        let config_changed = self.p2p_applied.as_ref() != Some(&self.settings.p2p);
+        let models_due = self.settings.p2p.seeding_enabled
+            && self
+                .p2p_models_refreshed_at
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(10));
+        if let Some(result) = self.p2p_seeder_task.as_ref().map(BackgroundTask::poll) {
+            match result {
+                TaskPoll::Ready((applied, result)) => {
+                    self.p2p_applied = Some(applied);
+                    self.p2p_seeder_task = None;
+                    if let Err(error) = result {
+                        self.error_toast(format!("P2P: {error}"));
+                    }
+                }
+                TaskPoll::Disconnected => {
+                    self.p2p_seeder_task = None;
+                    self.error_toast("P2P seeder task disconnected");
+                }
+                TaskPoll::Pending => return,
+            }
+        }
+        if self.p2p_seeder_task.is_some() || (!config_changed && !models_due) {
+            return;
+        }
+        self.jobs
+            .download_queue
+            .set_p2p_config(self.settings.p2p.config());
+        let settings = self.settings.p2p.clone();
+        let config = settings.config();
+        let seeder = self.p2p_seeder.clone();
+        let models = if self.settings.p2p.seeding_enabled {
+            let installed: std::collections::BTreeSet<String> =
+                meais_core::mdl::ModelStore::new(self.paths.models())
+                    .list_installed()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|model| model.descriptor.id)
+                    .collect();
+            let mut models = Vec::new();
+            if let Some(catalog) = &self.right_panel.catalog {
+                for model in &catalog.models {
+                    if !installed.contains(&model.descriptor.id) {
+                        continue;
+                    }
+                    let root = self.paths.models().join(&model.descriptor.id);
+                    for file in &model.descriptor.files {
+                        if let Ok(Some(file)) = meais_core::mdl::P2pSeedModel::from_signed_file(
+                            catalog,
+                            &model.descriptor.id,
+                            &root,
+                            &file.path,
+                        ) {
+                            models.push(file);
+                        }
+                    }
+                }
+            }
+            models
+        } else {
+            Vec::new()
+        };
+        self.p2p_models_refreshed_at = Some(Instant::now());
+        self.p2p_seeder_task = Some(BackgroundTask::from_runtime(runtime, async move {
+            let result = seeder
+                .set_config(config, models)
+                .await
+                .map_err(|e| e.to_string());
+            (settings, result)
+        }));
+    }
+
+    /// Queue the active P2P configuration before launching any queued download.
+    pub fn prepare_download_p2p(&mut self, runtime: &tokio::runtime::Runtime) {
+        self.jobs
+            .download_queue
+            .set_p2p_config(self.settings.p2p.config());
+        if self.p2p_applied.is_none() && self.p2p_seeder_task.is_none() {
+            let settings = self.settings.p2p.clone();
+            let seeder = self.p2p_seeder.clone();
+            self.p2p_seeder_task = Some(BackgroundTask::from_runtime(runtime, async move {
+                let result = seeder
+                    .set_config(settings.config(), Vec::new())
+                    .await
+                    .map_err(|e| e.to_string());
+                (settings, result)
+            }));
+        }
+    }
+
     pub fn poll_background_tasks(&mut self, runtime: &tokio::runtime::Runtime) -> bool {
         let viewer_busy = self.viewer.poll_background();
         self.images.poll_dataset_scan();
@@ -671,6 +837,7 @@ impl DispatchTargetTitle for CrossTabDispatch {
 }
 
 pub struct SettingsViewState {
+    pub p2p: P2pSettings,
     pub command_query: String,
     pub command_selection: usize,
     pub license_gate: LicenseGate,
@@ -684,6 +851,7 @@ pub struct SettingsViewState {
 impl Default for SettingsViewState {
     fn default() -> Self {
         Self {
+            p2p: P2pSettings::default(),
             command_query: String::new(),
             command_selection: 0,
             license_gate: LicenseGate::default(),

@@ -356,13 +356,16 @@ impl ModelsViewState {
                         }
                         let mut count = 0;
                         for file in plan.files {
-                            jobs.queue_download(DownloadJob::new(
-                                plan.id.clone(),
-                                file.url,
-                                file.destination,
-                                file.sha256,
-                                Some(file.size_bytes),
-                            ))?;
+                            jobs.queue_download(
+                                DownloadJob::new(
+                                    plan.id.clone(),
+                                    file.url,
+                                    file.destination,
+                                    file.sha256,
+                                    Some(file.size_bytes),
+                                )
+                                .with_p2p_fallback(file.p2p_fallback),
+                            )?;
                             count += 1;
                         }
                         Ok(count)

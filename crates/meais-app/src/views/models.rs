@@ -446,6 +446,27 @@ pub fn show(
     }
 }
 
+pub fn show_with_p2p(
+    ui: &mut egui::Ui,
+    app: &mut crate::state::AppState,
+    reduced_motion: bool,
+    expert_mode: bool,
+) {
+    crate::views::p2p::show(ui, app);
+    ui.add_space(SPACE_3);
+    let language = app.settings.language;
+    show(
+        ui,
+        language,
+        &mut app.models,
+        &mut app.jobs,
+        &app.paths,
+        &app.hardware,
+        reduced_motion,
+        expert_mode,
+    );
+}
+
 fn download_for<'a>(
     jobs: &'a JobsState,
     model_id: &str,

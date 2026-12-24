@@ -522,6 +522,7 @@ fn queue_model_plan(model: SetupModelPlan, jobs: &mut JobsState) -> Result<Vec<U
             file.sha256,
             Some(file.size_bytes),
         );
+        let job = job.with_p2p_fallback(file.p2p_fallback);
         ids.push(jobs.queue_download(job)?);
     }
     Ok(ids)
@@ -670,6 +671,7 @@ mod tests {
                 url: "https://huggingface.co/example/model/resolve/main/model_index.json".into(),
                 sha256: "ab".repeat(32),
                 size_bytes: 1,
+                p2p_fallback: None,
             }],
         };
         state.wizard.confirm_download(model_id);

@@ -6,6 +6,7 @@ pub mod dubbing;
 pub mod images;
 pub mod job_log;
 pub mod models;
+pub mod p2p;
 pub mod right_panel;
 pub mod settings;
 pub mod setup_wizard;

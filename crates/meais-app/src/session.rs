@@ -180,6 +180,8 @@ pub struct SettingsSnapshot {
     pub project_export_output: String,
     #[serde(default)]
     pub quality_preset: QualityPreset,
+    #[serde(default)]
+    pub p2p: crate::state::P2pSettings,
 }
 
 impl SessionSnapshot {
@@ -297,6 +299,7 @@ impl SessionSnapshot {
                 autosave_interval_seconds: state.settings.autosave_interval_seconds,
                 project_export_output: state.settings.project_export_output.clone(),
                 quality_preset: state.quality_preset,
+                p2p: state.settings.p2p.clone(),
             },
         }
     }
@@ -432,6 +435,7 @@ impl SessionSnapshot {
             state.settings.project_export_output = self.settings.project_export_output;
         }
         state.quality_preset = self.settings.quality_preset;
+        state.settings.p2p = self.settings.p2p;
         Ok(())
     }
 }
@@ -704,6 +708,28 @@ mod tests {
             PathBuf::from(r"C:\MEAIS\dataset")
         );
         assert_eq!(state.viewer.folder_path, r"C:\Users\example\Pictures");
+    }
+
+    #[test]
+    fn p2p_session_defaults_are_safe_and_user_choices_round_trip() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        let mut old = serde_json::to_value(SessionSnapshot::capture(&state)).unwrap();
+        old["settings"].as_object_mut().unwrap().remove("p2p");
+        let old: SessionSnapshot = serde_json::from_value(old).unwrap();
+        assert!(!old.settings.p2p.seeding_enabled);
+        assert!(old.settings.p2p.fallback_enabled);
+        old.apply(&mut state).unwrap();
+        assert!(!state.settings.p2p.seeding_enabled);
+
+        state.settings.p2p.seeding_enabled = true;
+        state.settings.p2p.upload_limit_kib_s = None;
+        let saved = serde_json::to_value(SessionSnapshot::capture(&state)).unwrap();
+        let restored: SessionSnapshot = serde_json::from_value(saved).unwrap();
+        restored.apply(&mut state).unwrap();
+        assert!(state.settings.p2p.seeding_enabled);
+        assert_eq!(state.settings.p2p.upload_limit_kib_s, None);
     }
 
     #[test]

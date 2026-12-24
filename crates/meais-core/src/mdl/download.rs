@@ -36,6 +36,9 @@ pub struct DownloadJob {
     pub destination: PathBuf,
     pub sha256: String,
     pub expected_size: Option<u64>,
+    /// Only populated from a previously Ed25519-verified suite descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2p_fallback: Option<crate::mdl::P2pFallbackSpec>,
     pub downloaded_bytes: u64,
     pub status: DownloadStatus,
     pub created_at: DateTime<Utc>,
@@ -59,12 +62,32 @@ impl DownloadJob {
             destination: destination.into(),
             sha256: sha256.into().to_ascii_lowercase(),
             expected_size,
+            p2p_fallback: None,
             downloaded_bytes: 0,
             status: DownloadStatus::Queued,
             created_at: now,
             updated_at: now,
             error: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_p2p_fallback(mut self, fallback: Option<crate::mdl::P2pFallbackSpec>) -> Self {
+        self.p2p_fallback = fallback;
+        self
+    }
+
+    pub fn try_with_suite_source(
+        self,
+        descriptor: &crate::mdl::SuiteModelDescriptor,
+        relative_file: &str,
+    ) -> crate::Result<Self> {
+        Ok(
+            self.with_p2p_fallback(crate::mdl::P2pFallbackSpec::from_signed_file(
+                descriptor,
+                relative_file,
+            )?),
+        )
     }
 
     pub fn partial_path(&self) -> PathBuf {
@@ -91,6 +114,7 @@ pub struct DownloadQueue {
     safety: SafetyPolicy,
     jobs: Arc<Mutex<BTreeMap<Uuid, DownloadJob>>>,
     cancellations: Arc<Mutex<BTreeSet<Uuid>>>,
+    p2p_config: crate::mdl::P2pConfig,
 }
 
 impl Default for DownloadQueue {
@@ -122,11 +146,16 @@ impl DownloadQueue {
             safety,
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
             cancellations: Arc::new(Mutex::new(BTreeSet::new())),
+            p2p_config: crate::mdl::P2pConfig::default(),
         }
     }
 
     pub fn allow_insecure_local_for_tests() -> Self {
         Self::with_safety_policy(SafetyPolicy::loopback())
+    }
+
+    pub fn set_p2p_config(&mut self, config: crate::mdl::P2pConfig) {
+        self.p2p_config = config;
     }
 
     pub fn safety_policy(&self) -> &SafetyPolicy {
@@ -214,6 +243,51 @@ impl DownloadQueue {
     }
 
     async fn download(
+        &self,
+        job: &mut DownloadJob,
+        progress: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> Result<()> {
+        let http_result = self.download_http(job, progress).await;
+        if let Err(http_error) = http_result {
+            if should_fallback_to_p2p(job, &self.p2p_config, &http_error) {
+                return self.download_p2p(job).await.map_err(|p2p_error| {
+                    MeaisError::Download(format!("{http_error}; P2P fallback failed: {p2p_error}"))
+                });
+            }
+            return Err(http_error);
+        }
+        Ok(())
+    }
+
+    async fn download_p2p(&self, job: &DownloadJob) -> Result<()> {
+        let spec = job.p2p_fallback.as_ref().ok_or_else(|| {
+            MeaisError::Download("a magnet from a signed suite descriptor is required".into())
+        })?;
+        if !spec.expected_sha256.eq_ignore_ascii_case(&job.sha256)
+            || job
+                .expected_size
+                .is_some_and(|size| Some(size) != spec.expected_size)
+        {
+            return Err(MeaisError::Download(
+                "P2P metadata does not match the signed download plan".into(),
+            ));
+        }
+        if self.cancellations.lock().await.contains(&job.id) {
+            return Err(MeaisError::DownloadCancelled(job.id.to_string()));
+        }
+        crate::mdl::P2pFallbackDownloader::new(self.p2p_config.clone())
+            .download_file_inner(
+                spec,
+                &job.destination,
+                Some(crate::mdl::p2p::QueueCancellation {
+                    cancellations: self.cancellations.clone(),
+                    job_id: job.id,
+                }),
+            )
+            .await
+    }
+
+    async fn download_http(
         &self,
         job: &mut DownloadJob,
         progress: Option<mpsc::Sender<DownloadProgress>>,
@@ -437,7 +511,7 @@ pub async fn atomic_replace_hash_cache(target: impl AsRef<Path>, contents: &[u8]
     Ok(())
 }
 
-async fn atomic_replace_with_retry(source: &Path, target: &Path) -> Result<()> {
+pub(crate) async fn atomic_replace_with_retry(source: &Path, target: &Path) -> Result<()> {
     const ATTEMPTS: usize = 10;
     let mut last_error = None;
     for attempt in 0..ATTEMPTS {
@@ -518,6 +592,16 @@ async fn send_progress(
             })
             .await;
     }
+}
+
+pub(crate) fn should_fallback_to_p2p(
+    job: &DownloadJob,
+    config: &crate::mdl::P2pConfig,
+    error: &MeaisError,
+) -> bool {
+    config.fallback_enabled
+        && job.p2p_fallback.is_some()
+        && !matches!(error, MeaisError::DownloadCancelled(_))
 }
 
 #[cfg(test)]
@@ -605,6 +689,58 @@ mod tests {
         server.await.expect("server task");
     }
 
+    #[test]
+    fn p2p_fallback_decision_handles_http_404_disabled_and_cancelled_jobs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let job = DownloadJob::new(
+            "signed-model",
+            "https://huggingface.co/example/model/resolve/main/model.bin",
+            directory.path().join("model.bin"),
+            hex::encode(Sha256::digest(b"trusted bytes")),
+            Some(13),
+        );
+        let spec = crate::mdl::P2pFallbackSpec {
+            magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned(),
+            relative_file: "model.bin".into(),
+            expected_sha256: job.sha256.clone(),
+            expected_size: job.expected_size,
+        };
+        let job = job.with_p2p_fallback(Some(spec));
+        let missing = crate::MeaisError::DownloadStatus {
+            status: 404,
+            url: job.url.clone(),
+        };
+        assert!(super::should_fallback_to_p2p(
+            &job,
+            &crate::mdl::P2pConfig::default(),
+            &missing
+        ));
+        assert!(!super::should_fallback_to_p2p(
+            &job,
+            &crate::mdl::P2pConfig {
+                fallback_enabled: false,
+                ..Default::default()
+            },
+            &missing,
+        ));
+        assert!(!super::should_fallback_to_p2p(
+            &job,
+            &crate::mdl::P2pConfig::default(),
+            &crate::MeaisError::DownloadCancelled(job.id.to_string()),
+        ));
+        let without_magnet = DownloadJob::new(
+            "http-only",
+            "https://huggingface.co/example/model/resolve/main/model.bin",
+            directory.path().join("http.bin"),
+            hex::encode(Sha256::digest(b"trusted bytes")),
+            None,
+        );
+        assert!(!super::should_fallback_to_p2p(
+            &without_magnet,
+            &crate::mdl::P2pConfig::default(),
+            &missing
+        ));
+    }
     #[tokio::test]
     async fn strict_policy_refuses_loopback_before_requesting() {
         let directory = tempfile::tempdir().expect("temporary directory");
