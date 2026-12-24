@@ -35,6 +35,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<SettingsAction> {
         RichText::new(tr("Appearance, diagnostics, and GPU arbitration")).color(TEXT_SECONDARY),
     );
     ui.add_space(SPACE_3);
+    crate::views::p2p::show(ui, state);
     show_card(ui, |ui| {
         section_header(
             ui,

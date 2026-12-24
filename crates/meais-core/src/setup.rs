@@ -199,6 +199,8 @@ pub struct SetupDownloadFile {
     pub url: String,
     pub sha256: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2p_fallback: Option<crate::mdl::P2pFallbackSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,13 +406,24 @@ where
     let mut errors = Vec::new();
     for file in &descriptor.files {
         match resolve(descriptor, file) {
-            Ok(url) => files.push(SetupDownloadFile {
-                path: file.path.clone(),
-                destination: paths.models().join(&descriptor.id).join(&file.path),
-                url,
-                sha256: file.sha256.clone(),
-                size_bytes: file.size,
-            }),
+            Ok(url) => {
+                let p2p_fallback =
+                    match crate::mdl::P2pFallbackSpec::from_signed_file(descriptor, &file.path) {
+                        Ok(fallback) => fallback,
+                        Err(error) => {
+                            errors.push(error.to_string());
+                            None
+                        }
+                    };
+                files.push(SetupDownloadFile {
+                    path: file.path.clone(),
+                    destination: paths.models().join(&descriptor.id).join(&file.path),
+                    url,
+                    sha256: file.sha256.clone(),
+                    size_bytes: file.size,
+                    p2p_fallback,
+                })
+            }
             Err(error) => errors.push(error),
         }
     }

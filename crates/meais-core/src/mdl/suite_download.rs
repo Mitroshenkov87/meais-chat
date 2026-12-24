@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::mdl::safety::SafetyPolicy;
 use crate::mdl::suite_index::{SuiteMirror, SuiteMirrorKind, SuiteModelDescriptor, SuiteModelFile};
 use crate::mdl::types::validate_relative_path;
+use crate::MeaisError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuiteRemoteFile {
@@ -140,6 +141,11 @@ where
     };
     let mut errors = Vec::new();
     for source in sources {
+        if source.kind == SuiteMirrorKind::P2p {
+            // P2P uses its magnetic identity and only runs after normal HTTP
+            // sources fail (DownloadQueue); it's not a remote HTTP URL.
+            continue;
+        }
         // Never use the upstream full-precision Z-Image-Turbo files as a fallback.
         if source
             .reference
@@ -283,6 +289,60 @@ fn next_link(link: &str) -> Option<String> {
     })
 }
 
+/// Sources for a single catalog file, resolved in download order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuiteFileSource {
+    Http(String),
+    P2p(crate::mdl::P2pFallbackSpec),
+}
+
+/// Without a signed descriptor, callers are never given an untrusted magnet.
+pub fn suite_file_sources(
+    descriptor: &crate::mdl::SuiteModelDescriptor,
+    relative_file: &str,
+) -> crate::Result<Vec<SuiteFileSource>> {
+    let file = descriptor
+        .files
+        .iter()
+        .find(|file| file.path == relative_file)
+        .ok_or_else(|| {
+            MeaisError::InvalidModelSelection(format!(
+                "missing signed suite file `{relative_file}`"
+            ))
+        })?;
+    let mut sources = Vec::new();
+    let mirrors = if file.sources.is_empty() {
+        &descriptor.mirrors
+    } else {
+        &file.sources
+    };
+    for mirror in mirrors {
+        if mirror.kind == SuiteMirrorKind::P2p {
+            continue;
+        }
+        // Never use the upstream full-precision Z-Image-Turbo files as a fallback.
+        if mirror
+            .reference
+            .eq_ignore_ascii_case("Tongyi-MAI/Z-Image-Turbo")
+        {
+            continue;
+        }
+        let url = mirror
+            .download_url(mirror.path.as_deref().unwrap_or(relative_file))
+            .ok_or_else(|| {
+                MeaisError::InvalidModelSelection(format!(
+                    "unsupported HTTP suite mirror kind `{}`",
+                    mirror.kind.label()
+                ))
+            })?;
+        sources.push(SuiteFileSource::Http(url));
+    }
+    if let Some(spec) = crate::mdl::P2pFallbackSpec::from_signed_file(descriptor, relative_file)? {
+        sources.push(SuiteFileSource::P2p(spec));
+    }
+    Ok(sources)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +434,31 @@ mod tests {
             ..entries[0].clone()
         }];
         assert!(resolve_hf_remote_path(&file(), None, &wrong).is_err());
+    }
+
+    #[test]
+    fn suite_file_sources_keep_http_before_a_signed_p2p_fallback() {
+        let mut descriptor: SuiteModelDescriptor = serde_json::from_value(serde_json::json!({
+            "schema": "meais-model/1",
+            "id": "test-model",
+            "display_name": "Test",
+            "task": "chat",
+            "license": "MIT",
+            "tier": {"min_vram_gib": 0, "recommended_vram_gib": 0, "gpu_min_cc": 0},
+            "mirrors": [
+                {"kind": "hf", "ref": "example/model"},
+                {"kind": "p2p", "ref": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"}
+            ],
+            "files": [{"path": "weights.gguf", "size": 6, "sha256": "ab".repeat(32), "sources": []}]
+        }))
+        .unwrap();
+        let sources = suite_file_sources(&descriptor, "weights.gguf").unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(matches!(sources[0], SuiteFileSource::Http(_)));
+        assert!(matches!(sources[1], SuiteFileSource::P2p(_)));
+
+        descriptor.mirrors.remove(0);
+        let sources = suite_file_sources(&descriptor, "weights.gguf").unwrap();
+        assert!(matches!(sources.as_slice(), [SuiteFileSource::P2p(_)]));
     }
 }

@@ -638,6 +638,8 @@ impl MeaisApp {
                 Vec2::new(700.0, 480.0).min(max_size),
             ),
         };
+        let reduced_motion = self.state.settings.reduce_motion;
+        let manual_settings = self.state.right_panel.manual_settings;
         let mut frame = nested_panel_frame();
         frame.fill = frame.fill.gamma_multiply(opacity);
         egui::Window::new(RichText::new(title).color(TEXT_PRIMARY.gamma_multiply(opacity)))
@@ -654,15 +656,11 @@ impl MeaisApp {
             .show(ctx, |ui| {
                 ui.set_opacity(opacity);
                 match overlay {
-                    Overlay::Models => views::models::show(
+                    Overlay::Models => views::models::show_with_p2p(
                         ui,
-                        language,
-                        &mut self.state.models,
-                        &mut self.state.jobs,
-                        &self.state.paths,
-                        &self.state.hardware,
-                        self.state.settings.reduce_motion,
-                        self.state.right_panel.manual_settings,
+                        &mut self.state,
+                        reduced_motion,
+                        manual_settings,
                     ),
                     Overlay::JobLog => views::job_log::show(ui, &mut self.state),
                     Overlay::Settings => {
@@ -1024,6 +1022,10 @@ impl eframe::App for MeaisApp {
         self.state.apply_automatic_mode();
         if self.last_status_refresh.elapsed() >= Duration::from_secs(2) {
             self.state.gpu_lock = crate::state::GpuLockSnapshot::read(&self.state.paths);
+            self.state.poll_p2p(
+                &self.runtime,
+                self.active_chat.is_some() || self.state.chat.generating,
+            );
             self.last_status_refresh = Instant::now();
         }
         let clean_modal_background = matches!(

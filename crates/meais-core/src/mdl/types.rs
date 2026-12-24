@@ -218,6 +218,38 @@ pub fn verify_signed_index(index: &SignedIndex) -> Result<()> {
     index.verify()
 }
 
+pub fn validate_magnet_uri(uri: &str) -> Result<()> {
+    let query = uri.strip_prefix("magnet:?").ok_or_else(|| {
+        MeaisError::InvalidDescriptor("magnet URI must start with `magnet:?`".into())
+    })?;
+    let mut has_v1 = false;
+    let mut has_v2 = false;
+    for exact_topic in query.split('&').filter_map(|part| part.strip_prefix("xt=")) {
+        if let Some(hash) = exact_topic.strip_prefix("urn:btih:") {
+            let valid_hex = hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+            let valid_base32 = hash.len() == 32
+                && hash.bytes().all(|byte| {
+                    byte.is_ascii_uppercase()
+                        || byte.is_ascii_lowercase()
+                        || matches!(byte, b'2'..=b'7')
+                });
+            has_v1 |= valid_hex || valid_base32;
+        } else if let Some(hash) = exact_topic.strip_prefix("urn:btmh:") {
+            has_v2 |= hash.len() == 68
+                && hash.starts_with("1220")
+                && hash[4..].bytes().all(|byte| byte.is_ascii_hexdigit());
+        }
+    }
+    if has_v1 || has_v2 {
+        Ok(())
+    } else {
+        Err(MeaisError::InvalidDescriptor(
+            "magnet URI must contain a valid `xt=urn:btih:` (v1) or `xt=urn:btmh:` (v2) exact topic"
+                .into(),
+        ))
+    }
+}
+
 pub fn validate_model_id(model_id: &str) -> Result<()> {
     let mut chars = model_id.chars();
     let valid = model_id.len() <= 128

@@ -5,7 +5,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::mdl::types::{validate_model_id, validate_relative_path, MODEL_DESCRIPTOR_FILE};
+use crate::mdl::types::{
+    validate_magnet_uri, validate_model_id, validate_relative_path, MODEL_DESCRIPTOR_FILE,
+};
 use crate::{MeaisError, Result};
 
 const BUNDLED_INDEX: &str = include_str!("../../assets/suite-index/index.json");
@@ -71,6 +73,8 @@ pub struct SuiteModelDescriptor {
     pub files: Vec<SuiteModelFile>,
     #[serde(default)]
     pub mirrors: Vec<SuiteMirror>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<String>,
     pub tier: SuiteTier,
 }
 
@@ -102,6 +106,8 @@ pub enum SuiteMirrorKind {
     Modelscope,
     Gdrive,
     Url,
+    #[serde(alias = "torrent", alias = "magnet")]
+    P2p,
     #[serde(other)]
     Other,
 }
@@ -114,6 +120,7 @@ impl SuiteMirrorKind {
             Self::Modelscope => "ModelScope",
             Self::Gdrive => "Google Drive",
             Self::Url => "URL",
+            Self::P2p => "P2P",
             Self::Other => "Other",
         }
     }
@@ -301,6 +308,27 @@ impl SuiteModelDescriptor {
                 self.id
             )));
         }
+        if let Some(magnet) = &self.magnet {
+            validate_magnet_uri(magnet).map_err(|error| {
+                MeaisError::InvalidDescriptor(format!(
+                    "suite model `{}` has an invalid magnet URI: {error}",
+                    self.id
+                ))
+            })?;
+        }
+        for mirror in self
+            .mirrors
+            .iter()
+            .chain(self.files.iter().flat_map(|file| &file.sources))
+            .filter(|source| source.kind == SuiteMirrorKind::P2p)
+        {
+            validate_magnet_uri(&mirror.reference).map_err(|error| {
+                MeaisError::InvalidDescriptor(format!(
+                    "suite model `{}` has an invalid P2P mirror: {error}",
+                    self.id
+                ))
+            })?;
+        }
         for file in &self.files {
             validate_relative_path(&file.path)?;
             for source in &file.sources {
@@ -317,6 +345,34 @@ impl SuiteModelDescriptor {
             }
         }
         Ok(())
+    }
+
+    pub fn magnet_links(&self) -> Vec<&str> {
+        let model = self.magnet.as_deref().into_iter().chain(
+            self.mirrors
+                .iter()
+                .filter(|mirror| mirror.kind == SuiteMirrorKind::P2p)
+                .map(|mirror| mirror.reference.as_str()),
+        );
+        model
+            .chain(self.files.iter().flat_map(|file| {
+                file.sources
+                    .iter()
+                    .filter(|mirror| mirror.kind == SuiteMirrorKind::P2p)
+                    .map(|mirror| mirror.reference.as_str())
+            }))
+            .filter(|magnet| validate_magnet_uri(magnet).is_ok())
+            .collect()
+    }
+
+    pub fn magnet_for_file(&self, file: &SuiteModelFile) -> Option<String> {
+        file.sources
+            .iter()
+            .chain(&self.mirrors)
+            .filter(|source| source.kind == SuiteMirrorKind::P2p)
+            .map(|source| source.reference.clone())
+            .chain(self.magnet.clone())
+            .find(|magnet| validate_magnet_uri(magnet).is_ok())
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -383,6 +439,7 @@ impl SuiteMirror {
                 },
                 file_path
             )),
+            SuiteMirrorKind::P2p => None,
             SuiteMirrorKind::Url if revision.is_empty() => Some(self.reference.clone()),
             _ => None,
         }
@@ -502,6 +559,7 @@ mod tests {
                 sources: Vec::new(),
             }],
             mirrors: vec![mirror],
+            magnet: None,
             tier: SuiteTier {
                 min_vram_gib: 0.0,
                 recommended_vram_gib: 2.0,
@@ -571,6 +629,7 @@ mod tests {
                 },
             ],
             mirrors: Vec::new(),
+            magnet: None,
             tier: SuiteTier {
                 min_vram_gib: 0.0,
                 recommended_vram_gib: 0.0,

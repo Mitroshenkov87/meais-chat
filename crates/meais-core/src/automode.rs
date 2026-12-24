@@ -419,6 +419,7 @@ mod tests {
             license: "apache-2.0".into(),
             files: Vec::new(),
             mirrors: Vec::new(),
+            magnet: None,
             tier: SuiteTier {
                 min_vram_gib: minimum,
                 recommended_vram_gib: minimum,

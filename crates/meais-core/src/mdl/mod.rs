@@ -3,6 +3,7 @@ pub mod base_models;
 pub mod download;
 pub mod hf_search;
 pub mod onnx_prebuilt;
+pub mod p2p;
 pub mod repair;
 pub mod safety;
 pub mod store;
@@ -32,6 +33,10 @@ pub use onnx_prebuilt::{
     parse_opset_from_name, select_prebuilt, stale_reason, version_matches, OnnxPrebuilt,
     OnnxRuntime,
 };
+pub use p2p::{
+    P2pConfig, P2pFallbackDownloader, P2pFallbackSpec, P2pSeedModel, P2pSeederManager,
+    P2pSeederStatus, SeederState,
+};
 pub use repair::{
     cleanup_store, repair_store, verify_installed_files, CleanupEntry, CleanupKind, CleanupOptions,
     CleanupReport, InstalledFileReport, InstalledFileState, RepairFile, RepairOptions,
@@ -46,6 +51,7 @@ pub use suite_index::{
     model_fit, ModelFit, SuiteCatalog, SuiteIndex, SuiteIndexEntry, SuiteMirror, SuiteMirrorKind,
     SuiteModel, SuiteModelDescriptor, SuiteModelFile, SuiteTier,
 };
+pub use types::validate_magnet_uri;
 pub use types::{
     AppModelsManifest, LicenseInfo, ModelDescriptor, ModelFile, ModelKind, ModelRequirement,
     SignedIndex,
