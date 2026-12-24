@@ -297,11 +297,22 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
         }
         let mut parameters = std::collections::BTreeMap::new();
         parameters.insert("model_id".to_owned(), serde_json::json!(settings.model_id));
-        if let Some(ref_text) = settings.reference_text.as_ref().filter(|v| !v.trim().is_empty()) {
+        if let Some(ref_text) = settings
+            .reference_text
+            .as_ref()
+            .filter(|v| !v.trim().is_empty())
+        {
             parameters.insert("reference_text".to_owned(), serde_json::json!(ref_text));
         }
-        if let Some(voice_model_id) = settings.voice_model_id.as_ref().filter(|v| !v.trim().is_empty()) {
-            parameters.insert("voice_model_id".to_owned(), serde_json::json!(voice_model_id));
+        if let Some(voice_model_id) = settings
+            .voice_model_id
+            .as_ref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            parameters.insert(
+                "voice_model_id".to_owned(),
+                serde_json::json!(voice_model_id),
+            );
         }
         let request = TtsSynthesisRequest {
             id: Uuid::new_v4(),

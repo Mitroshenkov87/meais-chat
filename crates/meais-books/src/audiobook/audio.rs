@@ -1135,7 +1135,10 @@ mod tests {
         assert_eq!(joined.samples[16_000 * 2], 0.0);
         // Edge fade-out prevents abrupt "valve-shut" cutoff before the gap.
         let last_before_gap = joined.samples[16_000 * 2 - 1].abs();
-        assert!(last_before_gap < 0.01, "expected smooth fade-out before gap, got {last_before_gap}");
+        assert!(
+            last_before_gap < 0.01,
+            "expected smooth fade-out before gap, got {last_before_gap}"
+        );
     }
 
     #[test]
