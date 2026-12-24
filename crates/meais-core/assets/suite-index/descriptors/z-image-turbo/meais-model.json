@@ -343,13 +343,17 @@
       "kind": "hf",
       "ref": "Tongyi-MAI/Z-Image-Turbo",
       "revision": "f332072aa78be7aecdf3ee76d5c247082da564a6"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:3e9b5c00ff3edca8b2b6da22fdabb31630dc1d03&xt=urn:btmh:1220ec9ae2f725e5bb16bd7273f1970ec7bf23d1151ad1af6c8648a5d51ecb595fb6&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-z-image-turbo%2F49cc5a50139d2c0b222b9944525311baa8541cd3%2F"
     }
   ],
   "mirror_policy": "strict-priority",
   "tier": {
     "min_vram_gib": 15.5,
     "recommended_vram_gib": 23.5,
-    "gpu_min_cc": 8.0
+    "gpu_min_cc": 8
   },
   "runtime": {
     "engine": "diffusers",

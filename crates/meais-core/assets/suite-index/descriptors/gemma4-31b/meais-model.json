@@ -132,12 +132,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-gemma4-31b",
       "revision": "26495e1a45d8bde085a0681c3c43044eff5c8ac5"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:96a68cd365e5086973797820dd70abc1fd673243&xt=urn:btmh:122094020046d28d2705aa77b9eba42fda78b75779f2ad1184e5246ef604f8ad61c2&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-gemma4-31b%2F6807e51ad63094033e90fa27fc87d8d42f2a5ee7%2F"
     }
   ],
   "tier": {
     "min_vram_gib": 15.5,
     "recommended_vram_gib": 23.5,
-    "gpu_min_cc": 6.0
+    "gpu_min_cc": 6
   },
   "runtime": {
     "engine": "llama.cpp",

@@ -79,12 +79,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-pyannote-embedding",
       "revision": "4655ca656e1d7b1d8fe8100b39b4fdbf3015c7b8"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:c4217697df59da3efc2a0685b6eb0c68da445680&xt=urn:btmh:12208986893726c94dbbd02807008f38660737f60e66b78148eae54f1ae09a3f9860&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-pyannote-embedding%2F8d6cc4479484b5cec55aafd0b347b2a71e482ed1%2F"
     }
   ],
   "tier": {
-    "min_vram_gib": 0.0,
-    "recommended_vram_gib": 2.0,
-    "gpu_min_cc": 0.0
+    "min_vram_gib": 0,
+    "recommended_vram_gib": 2,
+    "gpu_min_cc": 0
   },
   "runtime": {
     "engine": "diffusers",

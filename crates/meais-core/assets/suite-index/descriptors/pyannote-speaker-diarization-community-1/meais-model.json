@@ -84,12 +84,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-pyannote-speaker-diarization-community-1",
       "revision": "9c851af727f1085a361777d13e32734f7f5ebb30"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:f2507d5a5bf1a750002adf91b67f06c4fbf8512c&xt=urn:btmh:12201ccdaabd9022ddc4726bdbcbad979982b86f72058b342cf42f55351ee7296f61&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-pyannote-speaker-diarization-community-1%2F21668a45a53c53d305d87ec25171dfc7d327b0c5%2F"
     }
   ],
   "tier": {
-    "min_vram_gib": 0.0,
-    "recommended_vram_gib": 2.0,
-    "gpu_min_cc": 0.0
+    "min_vram_gib": 0,
+    "recommended_vram_gib": 2,
+    "gpu_min_cc": 0
   },
   "runtime": {
     "engine": "diffusers",

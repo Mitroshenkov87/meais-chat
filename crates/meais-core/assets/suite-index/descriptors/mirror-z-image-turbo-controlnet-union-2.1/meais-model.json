@@ -317,12 +317,16 @@
       "kind": "hf",
       "ref": "alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union-2.1",
       "revision": "5155fc56d17821007d6f62ac192c09e0f0e72016"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:4e97c59a677eee4a8d962745b6d5743c42f4706a&xt=urn:btmh:12203af668a7a37cf4cb1aed416870caae13304be97ce551e852a4ef88aefee97705&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-z-image-turbo-controlnet-union-2.1%2F2262c3bf0deffe7ebbe57c7a05c4fdc774378e88%2F"
     }
   ],
   "tier": {
     "min_vram_gib": 15.5,
     "recommended_vram_gib": 23.5,
-    "gpu_min_cc": 8.0
+    "gpu_min_cc": 8
   },
   "runtime": {
     "engine": "diffusers",

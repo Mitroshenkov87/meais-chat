@@ -29,7 +29,9 @@ const BUNDLED_DESCRIPTORS: &[(&str, &str)] = &[
     ("mirror-qwen3-forcedaligner-0.6b", include_str!("../../assets/suite-index/descriptors/mirror-qwen3-forcedaligner-0.6b/meais-model.json")),
     ("mirror-qwen3-tts-12hz-0.6b-base", include_str!("../../assets/suite-index/descriptors/mirror-qwen3-tts-12hz-0.6b-base/meais-model.json")),
     ("mirror-qwen3-tts-12hz-1.7b-base", include_str!("../../assets/suite-index/descriptors/mirror-qwen3-tts-12hz-1.7b-base/meais-model.json")),
+    ("mirror-qwen3-tts-12hz-1.7b-ru-stress-cf", include_str!("../../assets/suite-index/descriptors/mirror-qwen3-tts-12hz-1.7b-ru-stress-cf/meais-model.json")),
     ("mirror-qwen3guard-gen-0.6b", include_str!("../../assets/suite-index/descriptors/mirror-qwen3guard-gen-0.6b/meais-model.json")),
+    ("mirror-ruaccent-accentuator", include_str!("../../assets/suite-index/descriptors/mirror-ruaccent-accentuator/meais-model.json")),
     ("mirror-sage-fredt5-distilled-95m", include_str!("../../assets/suite-index/descriptors/mirror-sage-fredt5-distilled-95m/meais-model.json")),
     ("mirror-siglip2-so400m-patch14-384", include_str!("../../assets/suite-index/descriptors/mirror-siglip2-so400m-patch14-384/meais-model.json")),
     ("mirror-z-image-turbo-controlnet-union-2.1", include_str!("../../assets/suite-index/descriptors/mirror-z-image-turbo-controlnet-union-2.1/meais-model.json")),
@@ -490,15 +492,19 @@ mod tests {
     #[test]
     fn bundled_snapshot_verifies_all_thirty_descriptors() {
         let catalog = SuiteCatalog::bundled().expect("bundled suite catalog");
-        assert_eq!(catalog.serial, 16);
-        assert_eq!(catalog.models.len(), 30);
+        assert_eq!(catalog.serial, 17);
+        assert_eq!(catalog.models.len(), 32);
+        assert!(catalog
+            .model("mirror-qwen3-tts-12hz-1.7b-ru-stress-cf")
+            .is_some());
+        assert!(catalog.model("mirror-ruaccent-accentuator").is_some());
         assert!(catalog.model("z-image").is_some());
         assert!(catalog.model("mirror-qwen3-tts-12hz-1.7b-base").is_some());
     }
 
     #[test]
     fn tampered_index_fails_signature_verification() {
-        let tampered = BUNDLED_INDEX.replace("\"serial\": 16", "\"serial\": 17");
+        let tampered = BUNDLED_INDEX.replace("\"serial\": 17", "\"serial\": 18");
         assert_ne!(tampered, BUNDLED_INDEX);
         let result = SuiteCatalog::from_signed_parts(
             tampered.as_bytes(),

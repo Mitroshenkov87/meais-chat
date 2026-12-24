@@ -167,12 +167,16 @@
       "kind": "hf",
       "ref": "google/siglip2-so400m-patch14-384",
       "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:0152107f5bbd631a087128f101c7609025819d6e&xt=urn:btmh:12203f0200373e768f98cfa74971f218ac359be7072fb3e46dd988eddc6e8dfcb098&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-siglip2-so400m-patch14-384%2F1b59bc0bc8ce3a0f7355e567e28b184a10096d29%2F"
     }
   ],
   "tier": {
-    "min_vram_gib": 0.0,
-    "recommended_vram_gib": 0.0,
-    "gpu_min_cc": 0.0
+    "min_vram_gib": 0,
+    "recommended_vram_gib": 0,
+    "gpu_min_cc": 0
   },
   "runtime": {
     "engine": "diffusers",

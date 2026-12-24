@@ -80,12 +80,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-mirror-qwen3-tts-12hz-0.6b-base",
       "revision": "b434809f854b244a0d667f04d3217dc4c096b3d6"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:5ed56ada29e18467db263c37ab6783ec201009c5&xt=urn:btmh:1220b2102f965a5a27ca7e35dc93b10393162857c95403ea456ea34b0d3512fc25c1&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-qwen3-tts-12hz-0.6b-base%2F18ef240440d04d7243d8d74c03281fecf566b4dd%2F"
     }
   ],
   "tier": {
     "min_vram_gib": 3.5,
     "recommended_vram_gib": 7.5,
-    "gpu_min_cc": 6.0
+    "gpu_min_cc": 6
   },
   "runtime": {
     "engine": "diffusers",

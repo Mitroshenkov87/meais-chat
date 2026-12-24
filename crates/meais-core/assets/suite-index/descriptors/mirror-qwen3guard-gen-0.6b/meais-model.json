@@ -184,12 +184,16 @@
       "kind": "hf",
       "ref": "Qwen/Qwen3Guard-Gen-0.6B",
       "revision": "fada3b2f655b89601929198343c94cd2f64d93cc"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:4df82cfc7235a249695131507c1a83a4c0510e01&xt=urn:btmh:1220f96cb8078eacc1614f90df6925618515888b111e1f4d7826bd5d287653aa4e9c&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-qwen3guard-gen-0.6b%2F2032a5e7f77b20340c960cfaddc9d5b21ef71ce6%2F"
     }
   ],
   "tier": {
-    "min_vram_gib": 0.0,
-    "recommended_vram_gib": 0.0,
-    "gpu_min_cc": 0.0
+    "min_vram_gib": 0,
+    "recommended_vram_gib": 0,
+    "gpu_min_cc": 0
   },
   "runtime": {
     "engine": "diffusers",

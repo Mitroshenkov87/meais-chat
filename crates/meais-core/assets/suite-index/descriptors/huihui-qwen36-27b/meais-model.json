@@ -132,12 +132,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-huihui-qwen36-27b",
       "revision": "cc596c1a74791b7fca57d037ef168dd57c76ed34"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:fa7ec9f4ed44c58a89edd74ae823ab209d703415&xt=urn:btmh:1220f8118d0279538a3262879a9d757511192bab710d03ccd1e477b9694e398db8d3&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-huihui-qwen36-27b%2F8f8eaea14519bc236dc9b0fa554a07f096e3e9b3%2F"
     }
   ],
   "tier": {
     "min_vram_gib": 15.5,
     "recommended_vram_gib": 23.5,
-    "gpu_min_cc": 6.0
+    "gpu_min_cc": 6
   },
   "runtime": {
     "engine": "llama.cpp",

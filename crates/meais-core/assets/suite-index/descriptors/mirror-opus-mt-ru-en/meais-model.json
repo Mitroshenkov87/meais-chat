@@ -59,12 +59,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-mirror-opus-mt-ru-en",
       "revision": "5805a6455515e51e3c035b0ec17cc6c02cfa9934"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:1cdbaa4b93e610d0e1ae598d7aac9d2a48f1bfa3&xt=urn:btmh:1220c41f735b6e14297584db3eeef8b5b63751b9d650db020ed01f61cc3caeecc6bf&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-opus-mt-ru-en%2F60e068bc6e2eed08d719a971152fab247331d3ed%2F"
     }
   ],
   "tier": {
-    "min_vram_gib": 0.0,
-    "recommended_vram_gib": 2.0,
-    "gpu_min_cc": 0.0
+    "min_vram_gib": 0,
+    "recommended_vram_gib": 2,
+    "gpu_min_cc": 0
   },
   "runtime": {
     "engine": "diffusers",

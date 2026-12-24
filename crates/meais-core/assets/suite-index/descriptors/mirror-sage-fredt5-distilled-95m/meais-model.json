@@ -74,12 +74,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-mirror-sage-fredt5-distilled-95m",
       "revision": "0293029610771bb7310ce5b4b210f40ac8c024f7"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:9fce3fa70457fc4155952ae18fc38b2451076a27&xt=urn:btmh:1220a54a9232217dc8e7a0c38b7088afcee905dd62566f0829945d43db2e714dce6e&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-sage-fredt5-distilled-95m%2Feb05e335d41d18dec5652954bbf19a90a2006ea5%2F"
     }
   ],
   "tier": {
-    "min_vram_gib": 0.0,
-    "recommended_vram_gib": 2.0,
-    "gpu_min_cc": 0.0
+    "min_vram_gib": 0,
+    "recommended_vram_gib": 2,
+    "gpu_min_cc": 0
   },
   "runtime": {
     "engine": "diffusers",

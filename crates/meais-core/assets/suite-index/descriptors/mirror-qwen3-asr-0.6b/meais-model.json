@@ -64,12 +64,16 @@
       "kind": "hf",
       "ref": "Mitroshenkov87/meais-mirror-qwen3-asr-0.6b",
       "revision": "a1eb806fe1016adb0c292b036120412faa2f1403"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:b1aefa4a4aed6246ef9177ae7f19c5986ad3dcc5&xt=urn:btmh:122040e1890b428456d06582eb5bb3b5996984a3f204469f67faba7406a4155c9c76&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-mirror-qwen3-asr-0.6b%2F8c7de32769636a5d9828cfbd4ea0aa8a47adf0ce%2F"
     }
   ],
   "tier": {
-    "min_vram_gib": 0.0,
+    "min_vram_gib": 0,
     "recommended_vram_gib": 3.5,
-    "gpu_min_cc": 0.0
+    "gpu_min_cc": 0
   },
   "runtime": {
     "engine": "diffusers",

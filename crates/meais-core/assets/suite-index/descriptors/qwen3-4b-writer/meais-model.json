@@ -275,13 +275,17 @@
       "kind": "hf",
       "ref": "huihui-ai/Huihui-Qwen3-4B-Instruct-2507-abliterated",
       "revision": "c9bd464550d4078c72af0dd22aa18d0437868ce3"
+    },
+    {
+      "kind": "p2p",
+      "ref": "magnet:?xt=urn:btih:55ccca4018c4d0407948ab9f200be472f65f64a6&xt=urn:btmh:1220f458865110df305e91de29b83bb1774d0039ad058971a39d07aefe00137158dd&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FMitroshenkov87%2Fmeais-huihui-qwen3-4b-instruct-2507-abliterated%2F6e368340799452e5cba7a1e423120c7b0bc0473d%2F"
     }
   ],
   "mirror_policy": "strict-priority",
   "tier": {
-    "min_vram_gib": 8.0,
+    "min_vram_gib": 8,
     "recommended_vram_gib": 11.5,
-    "gpu_min_cc": 6.0
+    "gpu_min_cc": 6
   },
   "runtime": {
     "engine": "diffusers",
