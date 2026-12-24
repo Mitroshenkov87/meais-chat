@@ -240,7 +240,7 @@ fn avif_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
             .any(|brand| brand == b"avif" || brand == b"avis")
     };
     let ftyp = find_bmff_box(bytes, b"ftyp").ok_or_else(invalid)?;
-    if !ftyp.get(..4).is_some_and(&brand_match) && !brand_match(ftyp.get(8..).unwrap_or(&[])) {
+    if !ftyp.get(..4).is_some_and(brand_match) && !brand_match(ftyp.get(8..).unwrap_or(&[])) {
         return Err(invalid());
     }
     let meta = find_bmff_box(bytes, b"meta").ok_or_else(invalid)?;
