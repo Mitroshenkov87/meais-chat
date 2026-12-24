@@ -211,7 +211,11 @@ def _speaker_turns(path, model_id, device):
             raise RuntimeError("diarization pipeline did not load")
         pipeline.to(torch.device(device))
         result = pipeline(_pyannote_audio_input(path))
-        annotation = getattr(result, "exclusive_speaker_diarization", None) or getattr(result, "speaker_diarization", None) or result
+        annotation = getattr(result, "exclusive_speaker_diarization", None)
+        if annotation is None:
+            annotation = getattr(result, "speaker_diarization", None)
+        if annotation is None:
+            annotation = result
         return [
             {"start": turn.start, "end": turn.end, "speaker": str(label)}
             for turn, _, label in annotation.itertracks(yield_label=True)

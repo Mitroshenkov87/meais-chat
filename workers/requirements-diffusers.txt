@@ -1,4 +1,6 @@
 # Image worker environment. Keep this separate from requirements-qwen-tts.txt.
+# Windows + uv: install CUDA torch first (e.g. uv pip install --index-url https://download.pytorch.org/whl/cu128 "torch<2.16" "torchaudio<2.16");
+# --extra-index-url alone can pull CPU-only torch from PyPI on Windows.
 huggingface-hub>=1.32.0,<3.0
 diffusers==0.43.0
 # diffusers 0.43.0 still calls torch.jit.script, which was removed in torch 2.16.

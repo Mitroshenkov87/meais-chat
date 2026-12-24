@@ -284,6 +284,8 @@ impl WorkerAgeEstimator {
         command
             .args(args)
             .envs(&self.spec.env)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

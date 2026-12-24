@@ -19,6 +19,7 @@ from _meais_models import (
     resolve_model_dir,
     resolve_model_files,
     runtime_info,
+    valid_model_id,
 )
 from _meais_wire import Cancelled, DomainError, GpuUnavailable, InvalidRequest, WorkerFailure, check_cancelled, emit_progress, run_worker_main
 
@@ -365,17 +366,47 @@ def _load_diffusion_pipeline(model_id, mode, data=None, parameters=None):
     raise DomainError(f"could not load diffusion model `{model_id}`: {'; '.join(errors)}")
 
 
+def _lora_denoiser_prefix(pipe):
+    return "transformer." if getattr(pipe, "transformer", None) is not None else "unet."
+
+
+def _denoiser_lora_state_dict(state_dict, denoiser_prefix):
+    legacy_prefix = "base_model.model."
+    return {
+        (denoiser_prefix + key[len(legacy_prefix):] if key.startswith(legacy_prefix) else key): value
+        for key, value in state_dict.items()
+    }
+
+
+def _strip_denoiser_lora_prefix(key):
+    for prefix in ("base_model.model.", "transformer.", "unet."):
+        if key.startswith(prefix):
+            return key[len(prefix):]
+    return key
+
+
 def _apply_loras(pipe, entries):
     names = []
     weights = []
+    denoiser_prefix = _lora_denoiser_prefix(pipe)
     for index, entry in enumerate(entries or []):
         model_id = entry.get("model_id") if isinstance(entry, dict) else None
-        if not model_id or not resolve_model_files(model_id, (".safetensors", ".bin")):
-            raise DomainError(f"LoRA model `{model_id}` is not present in the MDL store")
-        root = resolve_model_dir(model_id)
-        weights_files = resolve_model_files(model_id, (".safetensors", ".bin"))
+        path_value = entry.get("path") if isinstance(entry, dict) else None
+        candidate = path_value or model_id
+        direct_file = Path(str(candidate)).expanduser() if isinstance(candidate, str) and candidate else None
+        if direct_file is None or not direct_file.is_file() or direct_file.suffix.lower() != ".safetensors":
+            weights_files = resolve_model_files(model_id, (".safetensors", ".bin")) if model_id else []
+            if not model_id or not weights_files:
+                raise DomainError(f"LoRA model `{model_id}` is not present in the MDL store")
+            direct_file = weights_files[0]
         adapter = f"lora_{index}"
-        pipe.load_lora_weights(str(root), weight_name=weights_files[0].name, adapter_name=adapter, local_files_only=True)
+        if direct_file.suffix.lower() == ".safetensors":
+            from safetensors.torch import load_file
+
+            state_dict = _denoiser_lora_state_dict(load_file(str(direct_file), device="cpu"), denoiser_prefix)
+            pipe.load_lora_weights(state_dict, adapter_name=adapter)
+        else:
+            pipe.load_lora_weights(str(direct_file.parent), weight_name=direct_file.name, adapter_name=adapter, local_files_only=True)
         names.append(adapter)
         weights.append(float(entry.get("strength", 1.0)))
         check_cancelled()
@@ -810,6 +841,40 @@ def _lora_identity_metadata(config, data):
     return metadata
 
 
+def _write_lora_model_descriptor(checkpoint, metadata):
+    parent = checkpoint.parent
+    descriptor_path = parent / "meais-model.json"
+    model_id = parent.name if valid_model_id(parent.name) else checkpoint.stem
+    if descriptor_path.exists():
+        try:
+            existing = json.loads(descriptor_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(existing, dict):
+            return
+        files = existing.get("files")
+        listed = {item.get("path") for item in files if isinstance(item, dict)} if isinstance(files, list) else set()
+        if listed != {checkpoint.name}:
+            return
+    else:
+        allowed = {checkpoint.name, f"{checkpoint.name}.lora.json"}
+        try:
+            if any(path.name not in allowed for path in parent.iterdir()):
+                return
+        except OSError:
+            return
+    descriptor = {
+        "schema": "meais-model/1",
+        "id": model_id,
+        "name": metadata.get("meais.lora.name") or model_id,
+        "version": "1",
+        "kind": "lora",
+        "license": {"spdx": "Apache-2.0"},
+        "files": [{"path": checkpoint.name}],
+    }
+    descriptor_path.write_text(json.dumps(descriptor, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
         raise GpuUnavailable(
@@ -852,6 +917,12 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         if source_lora is not None:
             source_state = load_file(str(source_lora), device="cpu")
             adapter_state = get_peft_model_state_dict(network)
+            if set(source_state) != set(adapter_state):
+                by_bare = {_strip_denoiser_lora_prefix(key): key for key in adapter_state}
+                source_state = {
+                    (key if key in adapter_state else by_bare.get(_strip_denoiser_lora_prefix(key), key)): value
+                    for key, value in source_state.items()
+                }
             _validate_adapter_state(source_state, adapter_state)
             set_peft_model_state_dict(network, source_state, adapter_name="default")
             emit_progress(request_id, 0.05, "loading_source", f"loaded {len(source_state)} source LoRA tensors")
@@ -937,7 +1008,11 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                     optimizer.zero_grad(set_to_none=True)
                 final_loss = float(loss.detach()) * accumulation
                 emit_progress(request_id, _clamp_fraction(0.2 + 0.8 * (step + 1) / steps), "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
-            state = {key: value.detach().cpu() for key, value in get_peft_model_state_dict(network).items()}
+            prefix = f"{denoiser}." if denoiser in ("transformer", "unet") else _lora_denoiser_prefix(pipe)
+            state = {
+                key: value.detach().cpu()
+                for key, value in _denoiser_lora_state_dict(get_peft_model_state_dict(network), prefix).items()
+            }
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             metadata = {
                 "meais.lora.base": model_id,
@@ -949,6 +1024,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             if source_lora is not None:
                 metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
             save_file(state, str(checkpoint), metadata=metadata)
+            _write_lora_model_descriptor(checkpoint, metadata)
             staging_info = parking.staging_info()
         staging_info.update({
             "optimizer": optimizer_label,

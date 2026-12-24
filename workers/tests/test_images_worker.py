@@ -1,7 +1,9 @@
 import inspect
 import json
+import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -757,6 +759,285 @@ class LoraTrainingProgressAndMetadataTests(unittest.TestCase):
                 "meais.lora.notes": "data notes",
             },
         )
+
+
+class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
+    def test_train_saves_transformer_keys_and_loads_via_generated_mdl_descriptor(self):
+        class FakeTensor:
+            dtype = "bfloat16"
+            nbytes = 16
+            shape = (1,)
+
+            def permute(self, *_args):
+                return self
+
+            def unsqueeze(self, _dim):
+                return self
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def to(self, *_args, **_kwargs):
+                return self
+
+            def float(self):
+                return self
+
+            def __mul__(self, _other):
+                return self
+
+        def tensor():
+            return FakeTensor()
+
+        class FakeParam:
+            dtype = "float32"
+            requires_grad = True
+
+            def __init__(self, requires_grad=True):
+                self.requires_grad = requires_grad
+                self.data = tensor()
+
+            def requires_grad_(self, value):
+                self.requires_grad = value
+                return self
+
+        class FakeNetwork:
+            def __init__(self):
+                self.params = [FakeParam(True), FakeParam(False)]
+
+            def parameters(self):
+                return list(self.params)
+
+            def train(self):
+                return self
+
+            def __call__(self, *_args, **_kwargs):
+                return (tensor(),)
+
+        class Loss:
+            def __truediv__(self, _other):
+                return self
+
+            def backward(self):
+                return None
+
+            def detach(self):
+                return self
+
+            def __float__(self):
+                return 0.5
+
+        class FakeTorch(types.ModuleType):
+            bfloat16 = "bfloat16"
+            float32 = "float32"
+
+            def __init__(self):
+                super().__init__("torch")
+                self.cuda = types.SimpleNamespace(empty_cache=lambda: None)
+                self.Generator = lambda **_kw: types.SimpleNamespace(manual_seed=lambda _s: object())
+                self.from_numpy = lambda _arr: tensor()
+                self.randn = lambda *_a, **_kw: tensor()
+                self.randint = lambda *_a, **_kw: tensor()
+                self.no_grad = lambda: _NullContext()
+
+        class _NullContext:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        class FakeParking:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def staging_info(self):
+                return {"mode": "none", "memory": "pageable"}
+
+            def stage(self, *_a):
+                pass
+
+            def offload(self, *_a):
+                pass
+
+            def prefetch(self, *_a):
+                pass
+
+            def pin_tensor(self, value, _name):
+                return value
+
+        network = FakeNetwork()
+        vae = types.SimpleNamespace(
+            config=types.SimpleNamespace(scaling_factor=1.0),
+            parameters=lambda: [],
+            eval=lambda: None,
+            encode=lambda _pixels: types.SimpleNamespace(latent_dist=types.SimpleNamespace(sample=lambda: tensor())),
+        )
+        pipe = types.SimpleNamespace(
+            transformer=network,
+            unet=None,
+            vae=vae,
+            text_encoder=None,
+            text_encoder_2=None,
+            encode_prompt=lambda **_kwargs: (tensor(),),
+            scheduler=types.SimpleNamespace(
+                config=types.SimpleNamespace(num_train_timesteps=1000),
+                add_noise=lambda latent, noise, timestep: (latent, noise, timestep),
+            ),
+        )
+
+        saved = {}
+        peft_state = {
+            "base_model.model.blocks.0.attn.to_q.lora_A.weight": tensor(),
+            "base_model.model.blocks.0.attn.to_q.lora_B.weight": tensor(),
+        }
+
+        def fake_save_file(state, path, metadata=None):
+            saved["state"] = state
+            saved["metadata"] = metadata
+            Path(path).write_bytes(b"lora-bytes")
+
+        loader = mock.Mock(side_effect=lambda *_a, **_kw: saved["state"])
+        class FakeArray:
+            def __truediv__(self, _other):
+                return self
+
+            def __sub__(self, _other):
+                return self
+
+        torch_mod = FakeTorch()
+        torch_nn = types.ModuleType("torch.nn")
+        torch_nn.__path__ = []
+        torch_functional = types.ModuleType("torch.nn.functional")
+        torch_functional.mse_loss = lambda *_a, **_kw: Loss()
+        torch_nn.functional = torch_functional
+        torch_mod.nn = torch_nn
+        modules = {
+            "torch": torch_mod,
+            "torch.nn": torch_nn,
+            "torch.nn.functional": torch_functional,
+            "diffusers": types.SimpleNamespace(DiffusionPipeline=types.SimpleNamespace(from_pretrained=lambda *_a, **_kw: pipe)),
+            "peft": types.SimpleNamespace(
+                LoraConfig=lambda **_kw: object(),
+                get_peft_model=lambda net, _cfg: net,
+                get_peft_model_state_dict=lambda _net: peft_state,
+                set_peft_model_state_dict=lambda *_a, **_kw: None,
+            ),
+            "PIL": types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda _p: types.SimpleNamespace(convert=lambda _m: types.SimpleNamespace(resize=lambda *_a: object())), Resampling=types.SimpleNamespace(LANCZOS=1))),
+            "numpy": types.SimpleNamespace(asarray=lambda *_a, **_kw: FakeArray(), float32="float32"),
+            "safetensors": types.ModuleType("safetensors"),
+            "safetensors.torch": types.SimpleNamespace(load_file=loader, save_file=fake_save_file),
+        }
+        load_pipe = types.SimpleNamespace(transformer=object(), load_lora_weights=mock.Mock(), set_adapters=mock.Mock())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lora_dir = Path(tmp) / "anna-lora"
+            checkpoint = lora_dir / "weights.safetensors"
+            from _meais_models import resolve_model_files as real_resolve
+
+            def resolve_files(mid, suffixes=None):
+                return [Path("base.safetensors")] if mid == "base-model" else real_resolve(mid, suffixes)
+
+            with mock.patch.dict(sys.modules, modules), \
+                    mock.patch.dict(os.environ, {"MEAIS_MODELS_DIR": str(tmp)}), \
+                    mock.patch.object(images_worker, "ModelStaging", FakeParking), \
+                    mock.patch.object(images_worker, "force_cpu", return_value=False), \
+                    mock.patch.object(images_worker, "has_cuda", return_value=True), \
+                    mock.patch.object(images_worker, "has_package", return_value=True), \
+                    mock.patch.object(images_worker, "resolve_model_files", side_effect=resolve_files), \
+                    mock.patch.object(images_worker, "_dataset_images", return_value=["image.png"]), \
+                    mock.patch.object(images_worker, "text_encoder_names", return_value=[]), \
+                    mock.patch.object(images_worker, "_create_training_optimizer", return_value=(types.SimpleNamespace(step=lambda: None, zero_grad=lambda **_kw: None), "adamw")), \
+                    mock.patch.object(images_worker, "_conditioning_parameter", return_value="encoder_hidden_states"), \
+                    mock.patch.object(images_worker, "emit_progress"):
+                loss, _info = images_worker._train_diffusion(
+                    "req", {"dataset": {}}, {"rank": 4, "gradient_checkpointing": False, "lora_name": "Anna"},
+                    "base-model", 1, checkpoint, "new", None,
+                )
+                self.assertEqual(loss, 0.5)
+
+                self.assertTrue(checkpoint.is_file())
+                self.assertEqual(
+                    set(saved["state"]),
+                    {
+                        "transformer.blocks.0.attn.to_q.lora_A.weight",
+                        "transformer.blocks.0.attn.to_q.lora_B.weight",
+                    },
+                )
+                descriptor = json.loads((lora_dir / "meais-model.json").read_text(encoding="utf-8"))
+                self.assertEqual(descriptor["id"], "anna-lora")
+                self.assertEqual(descriptor["name"], "Anna")
+                self.assertEqual(descriptor["files"], [{"path": "weights.safetensors"}])
+
+                names = images_worker._apply_loras(load_pipe, [{"model_id": "anna-lora", "strength": 0.8}])
+
+        self.assertEqual(names, ["lora_0"])
+        load_pipe.load_lora_weights.assert_called_once_with(saved["state"], adapter_name="lora_0")
+        load_pipe.set_adapters.assert_called_once_with(["lora_0"], adapter_weights=[0.8])
+
+    def test_apply_loras_normalizes_legacy_prefix_and_supports_direct_paths(self):
+        for attribute, expected_prefix in (("transformer", "transformer."), ("unet", "unet.")):
+            with self.subTest(attribute=attribute), tempfile.TemporaryDirectory() as tmp:
+                weights_path = Path(tmp) / "legacy.safetensors"
+                weights_path.write_bytes(b"weights")
+                pipe = types.SimpleNamespace(load_lora_weights=mock.Mock(), set_adapters=mock.Mock())
+                setattr(pipe, attribute, object())
+                legacy_state = {
+                    "base_model.model.attn.to_q.lora_A.weight": "a",
+                    "base_model.model.attn.to_q.lora_B.weight": "b",
+                }
+                loader = mock.Mock(return_value=legacy_state)
+                with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=loader)}):
+                    names = images_worker._apply_loras(pipe, [{"path": str(weights_path), "strength": 0.5}])
+                    self.assertEqual(names, ["lora_0"])
+                    expected_state = {expected_prefix + "attn.to_q.lora_A.weight": "a", expected_prefix + "attn.to_q.lora_B.weight": "b"}
+                    pipe.load_lora_weights.assert_called_once_with(expected_state, adapter_name="lora_0")
+                    self.assertNotIn("base_model.model.", str(pipe.load_lora_weights.call_args))
+
+                    pipe.load_lora_weights.reset_mock()
+                    images_worker._apply_loras(pipe, [{"model_id": str(weights_path)}])
+                    pipe.load_lora_weights.assert_called_once_with(expected_state, adapter_name="lora_0")
+
+    def test_descriptor_is_not_written_or_overwritten_for_unrelated_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp) / "shared"
+            shared.mkdir()
+            checkpoint = shared / "mine.safetensors"
+            checkpoint.write_bytes(b"weights")
+            (shared / "unrelated.bin").write_bytes(b"other")
+
+            images_worker._write_lora_model_descriptor(checkpoint, {"meais.lora.name": "Mine"})
+            self.assertFalse((shared / "meais-model.json").exists())
+
+            unrelated_descriptor = shared / "meais-model.json"
+            original = {"id": "base-model", "files": [{"path": "model.safetensors"}]}
+            unrelated_descriptor.write_text(json.dumps(original), encoding="utf-8")
+            checkpoint_dir = Path(tmp) / "dedicated"
+            checkpoint_dir.mkdir()
+            own_checkpoint = checkpoint_dir / "own.safetensors"
+            own_checkpoint.write_bytes(b"weights")
+            images_worker._write_lora_model_descriptor(own_checkpoint, {})
+            self.assertEqual(json.loads((checkpoint_dir / "meais-model.json").read_text(encoding="utf-8"))["id"], "dedicated")
+            self.assertEqual(json.loads(unrelated_descriptor.read_text(encoding="utf-8")), original)
+
+            # Invalid parent folder names fall back to checkpoint.stem as the model id.
+            invalid_parent = Path(tmp) / "bad folder!"
+            invalid_parent.mkdir()
+            stem_checkpoint = invalid_parent / "my_lora.safetensors"
+            stem_checkpoint.write_bytes(b"weights")
+            images_worker._write_lora_model_descriptor(stem_checkpoint, {})
+            fallback = json.loads((invalid_parent / "meais-model.json").read_text(encoding="utf-8"))
+            self.assertEqual(fallback["id"], "my_lora")
+            self.assertEqual(fallback["name"], "my_lora")
 
 
 if __name__ == "__main__":

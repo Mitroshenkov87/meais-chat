@@ -372,8 +372,8 @@ fn dynamic_message(english: &str) -> Option<String> {
 const TRANSLATIONS: &[(&str, &str)] = &[
     ("Chat", "Чат"),
     ("Books", "Книги"),
-    ("Canvas Studio", "Canvas Studio"),
-    ("Model Forge", "Model Forge"),
+    ("Canvas Studio", "Холст"),
+    ("Model Forge", "Кузница"),
     ("Dubbing", "Дубляж"),
     ("Viewer", "Просмотр"),
     ("MEAIS Chat · local conversations", "MEAIS Chat · локальные диалоги"),
@@ -461,8 +461,8 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("? opens this guide only when no text field is active.", "Клавиша ? открывает справку, только если текстовое поле не активно."),
     ("Open Chat", "Открыть чат"),
     ("Open Books", "Открыть книги"),
-    ("Open Canvas Studio", "Открыть Canvas Studio"),
-    ("Open Model Forge", "Открыть Model Forge"),
+    ("Open Canvas Studio", "Открыть Холст"),
+    ("Open Model Forge", "Открыть Кузницу"),
     ("Open Dubbing", "Открыть дубляж"),
     ("Open Viewer", "Открыть просмотр"),
     ("Toggle Model Manager", "Переключить менеджер моделей"),
@@ -519,7 +519,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Russian stress dictionary", "Словарь русских ударений"),
     ("Unicode normalization", "Нормализация Unicode"),
     ("No voice profile", "Нет голосового профиля"),
-    ("Train voices in Model Forge", "Обучите голоса в Model Forge"),
+    ("Train voices in Model Forge", "Обучите голоса в Кузнице"),
     ("Chapters", "Главы"),
     ("Segment preview", "Предпросмотр фрагмента"),
     ("Normalization and stress are applied before synthesis", "Нормализация и ударения применяются перед синтезом"),
@@ -599,7 +599,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("CPU / low-memory fallback", "Резервный режим CPU / малого объёма памяти"),
     ("Recommended setup", "Рекомендуемая настройка"),
     ("Current setup", "Текущая настройка"),
-    ("Canvas Studio image generation", "Генерация изображений Canvas Studio"),
+    ("Canvas Studio image generation", "Генерация изображений в Холсте"),
     ("Voice training", "Обучение голоса"),
     ("Image LoRA training", "Обучение LoRA изображений"),
     ("Manual settings are active. Adjust the Advanced controls on the page.", "Включены ручные настройки. Измените дополнительные параметры на странице."),
@@ -1076,7 +1076,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Verify the source URL and the expected SHA-256, then remove or replace the mismatched destination or partial download before retrying.", "Проверьте URL и ожидаемый SHA-256, удалите или замените несовпадающий файл и повторите загрузку."),
     ("Check the network connection and source URL, then retry the download.", "Проверьте сетевое соединение и URL, затем повторите загрузку."),
     ("Check that the saved input, model, dataset, and output paths exist and are accessible, then retry.", "Проверьте доступность сохранённых путей к исходным файлам, модели, набору и результатам, затем повторите."),
-    ("Open Model Forge and correct the validation errors, including Model age, dataset, and training paths, before retrying.", "Откройте Model Forge и исправьте ошибки проверки: возраст модели, набор данных и пути обучения."),
+    ("Open Model Forge and correct the validation errors, including Model age, dataset, and training paths, before retrying.", "Откройте Кузницу и исправьте ошибки проверки: возраст модели, набор данных и пути обучения."),
     ("Check that Python, the MEAIS worker scripts, and the selected model are installed, then retry.", "Проверьте установку Python, скриптов MEAIS и выбранной модели, затем повторите."),
     ("Review the error and the saved input paths, correct the local environment, and then use Retry.", "Проверьте ошибку и сохранённые пути, исправьте локальное окружение и нажмите «Повторить»."),
     ("Restricted policy gate: ready", "Проверка ограниченного контента: готова"),
@@ -1138,7 +1138,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Load a short story prompt into Chat without sending it.", "Загрузить короткий запрос для рассказа в чат без отправки."),
     ("Load a short paragraph into Books without queuing narration.", "Загрузить короткий абзац в книги без постановки озвучания в очередь."),
     ("Load a landscape prompt and the recommended image settings without generating.", "Загрузить пейзажный запрос и рекомендуемые настройки изображения без генерации."),
-    ("Open a general Model Forge setup with Model age 18; no dataset is scanned and no training starts.", "Открыть обычную настройку Model Forge с возрастом модели 18; набор данных не проверяется и обучение не запускается."),
+    ("Open a general Model Forge setup with Model age 18; no dataset is scanned and no training starts.", "Открыть обычную настройку Кузницы с возрастом модели 18; набор данных не проверяется и обучение не запускается."),
     ("Open Dubbing with instructions for an existing local video.", "Открыть дубляж с инструкцией для существующего локального видео."),
     ("Generate and open a small local sample image in Viewer.", "Создать и открыть небольшой локальный пример изображения в просмотре."),
     ("Open example", "Открыть пример"),
@@ -1270,6 +1270,10 @@ mod tests {
     fn lookup_works_for_both_languages() {
         assert_eq!(t(Language::English, "Chat"), "Chat");
         assert_eq!(t(Language::Russian, "Chat"), "Чат");
+        assert_eq!(t(Language::Russian, "Canvas Studio"), "Холст");
+        assert_eq!(t(Language::Russian, "Model Forge"), "Кузница");
+        assert_eq!(t(Language::Russian, "Open Canvas Studio"), "Открыть Холст");
+        assert_eq!(t(Language::Russian, "Open Model Forge"), "Открыть Кузницу");
         assert_eq!(
             t(Language::Russian, "NSFW LoRA requires Model age 18 or more"),
             "Для NSFW LoRA возраст модели должен быть не менее 18"

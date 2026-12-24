@@ -365,6 +365,16 @@ fn apply_python_resolution(mut spec: WorkerSpec, resolved: ResolvedPython) -> Wo
     spec
 }
 
+fn python_worker_command(spec: &WorkerSpec) -> Command {
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .envs(&spec.env)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    command
+}
+
 async fn run_worker(
     spec: WorkerSpec,
     python_worker: bool,
@@ -390,10 +400,8 @@ async fn run_worker(
         None
     };
 
-    let mut command = Command::new(&spec.program);
+    let mut command = python_worker_command(&spec);
     command
-        .args(&spec.args)
-        .envs(&spec.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -523,10 +531,8 @@ struct WarmWorker {
 
 impl WarmWorker {
     async fn spawn(spec: &WorkerSpec, idle_timeout: Duration) -> Result<Self> {
-        let mut command = Command::new(&spec.program);
+        let mut command = python_worker_command(spec);
         command
-            .args(&spec.args)
-            .envs(&spec.env)
             .env("MEAIS_WORKER_KEEP_ALIVE", "1")
             .env(
                 "MEAIS_WORKER_IDLE_TIMEOUT_SECS",
@@ -906,6 +912,36 @@ mod tests {
         assert_eq!(worker_python_role(&tab_spec), "dubbing");
 
         assert_eq!(worker_python_role(&WorkerSpec::new("python3")), "default");
+    }
+
+    #[test]
+    fn python_worker_commands_force_utf8_env() {
+        let mut spec = WorkerSpec::new("python3");
+        spec.args = vec!["worker.py".into()];
+        spec.env.insert("PYTHONIOENCODING".into(), "cp1252".into());
+        spec.env.insert("MEAIS_WORKER_ROLE".into(), "images".into());
+
+        let command = python_worker_command(&spec);
+        let envs = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(envs.get("PYTHONUTF8").map(String::as_str), Some("1"));
+        assert_eq!(
+            envs.get("PYTHONIOENCODING").map(String::as_str),
+            Some("utf-8")
+        );
+        assert_eq!(
+            envs.get("MEAIS_WORKER_ROLE").map(String::as_str),
+            Some("images")
+        );
+        assert_eq!(command.as_std().get_args().count(), 1);
     }
 
     #[test]

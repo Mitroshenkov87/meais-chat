@@ -110,6 +110,81 @@ class PyannoteAudioInputTests(unittest.TestCase):
         sf.read.assert_called_once()
         self.assertEqual(payload["waveform"].array.dtype, np.float32)
 
+    def test_speaker_turns_unwraps_pyannote4_diarize_output(self):
+        data = np.zeros((8, 1), dtype=np.float32)
+        sf = types.ModuleType("soundfile")
+        sf.read = mock.Mock(return_value=(data, 16000))
+        torch = _fake_torch()
+
+        turn = types.SimpleNamespace(start=0.5, end=2.75)
+        annotation = types.SimpleNamespace(
+            itertracks=lambda yield_label: [(turn, None, "SPEAKER_00")] if yield_label else []
+        )
+        diarize_output = types.SimpleNamespace(speaker_diarization=annotation)
+        self.assertFalse(hasattr(diarize_output, "itertracks"))
+        pipeline = mock.Mock(return_value=diarize_output)
+        pipeline.to = mock.Mock()
+        pipeline_class = types.SimpleNamespace(from_pretrained=mock.Mock(return_value=pipeline))
+        pyannote_audio = types.ModuleType("pyannote.audio")
+        pyannote_audio.Pipeline = pipeline_class
+        pyannote_pkg = types.ModuleType("pyannote")
+        pyannote_pkg.audio = pyannote_audio
+
+        modules = {"torch": torch, "soundfile": sf, "pyannote": pyannote_pkg, "pyannote.audio": pyannote_audio}
+        with (
+            mock.patch.dict(sys.modules, modules),
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(dubbing_worker, "force_cpu", return_value=False),
+            mock.patch.object(dubbing_worker, "has_torch", return_value=True),
+            mock.patch.object(dubbing_worker, "has_package", return_value=True),
+            mock.patch.object(dubbing_worker, "resolve_model_files", return_value=[Path(tmp) / "model.bin"]),
+            mock.patch.object(dubbing_worker, "resolve_model_dir", return_value=Path(tmp)),
+        ):
+            (Path(tmp) / "config.yaml").write_text("pipeline: test", encoding="utf-8")
+            turns = dubbing_worker._speaker_turns("/tmp/audio.wav", "diar-model", "cuda:0")
+
+        self.assertEqual(turns, [{"start": 0.5, "end": 2.75, "speaker": "SPEAKER_00"}])
+
+
+
+    def test_empty_annotation_in_diarize_output_does_not_fall_back_to_wrapper(self):
+        class EmptyAnnotation:
+            def __bool__(self):
+                return False
+            def itertracks(self, yield_label=False):
+                return iter([])
+
+        class DiarizeOutput:
+            def __init__(self):
+                self.exclusive_speaker_diarization = EmptyAnnotation()
+                self.speaker_diarization = EmptyAnnotation()
+
+        class FakePipeline:
+            def to(self, device):
+                return self
+            def __call__(self, audio_input):
+                return DiarizeOutput()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "pyannote-speaker-diarization-community-1"
+            root.mkdir()
+            (root / "meais-model.json").write_text(json.dumps({"id": root.name, "files": [{"path": "config.yaml"}]}), encoding="utf-8")
+            (root / "config.yaml").write_text("pipeline: {}\n", encoding="utf-8")
+            audio = Path(tmp) / "silence.wav"
+            with wave.open(str(audio), "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000); wf.writeframes(b"\x00\x00" * 1600)
+            fake_pyannote = types.ModuleType("pyannote")
+            fake_pyannote_audio = types.ModuleType("pyannote.audio")
+            fake_pyannote_audio.Pipeline = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakePipeline())
+            fake_torch = types.SimpleNamespace(device=lambda d: d, from_numpy=lambda arr: arr)
+            with mock.patch.dict(os.environ, {"MEAIS_MODELS_DIR": tmp}, clear=False), \
+                 mock.patch.dict(sys.modules, {"pyannote": fake_pyannote, "pyannote.audio": fake_pyannote_audio, "torch": fake_torch}), \
+                 mock.patch.object(dubbing_worker, "force_cpu", return_value=False), \
+                 mock.patch.object(dubbing_worker, "has_torch", return_value=True), \
+                 mock.patch.object(dubbing_worker, "has_package", return_value=True):
+                turns = dubbing_worker._speaker_turns(str(audio), root.name, "cpu")
+                self.assertEqual(turns, [])
+
 
 if __name__ == "__main__":
     unittest.main()

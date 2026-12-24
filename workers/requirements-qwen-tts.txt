@@ -1,4 +1,6 @@
 # Qwen TTS environment. Keep this separate from requirements-diffusers.txt.
+# Windows + uv: install CUDA torch first (e.g. uv pip install --index-url https://download.pytorch.org/whl/cu128 "torch<2.16");
+# --extra-index-url alone can pull CPU-only torch from PyPI on Windows.
 # qwen-tts 0.1.1 also requires the SoX executable at runtime.
 qwen-tts==0.1.1
 # qwen-asr==0.0.6 needs transformers==4.57.6; installing it here requires --override workers/overrides-qwen-tts.txt.

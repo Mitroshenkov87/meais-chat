@@ -905,6 +905,34 @@ class PinnedBufferPoolTests(unittest.TestCase):
         pool.release(other_dtype)
         self.assertGreaterEqual(pool.allocated_count, allocated + 1)
 
+    def test_pool_does_not_collide_same_numel_different_shape_tensors(self):
+        class ShapeCheckedTensor(FakeTensor):
+            def copy_(self, source):
+                if self.shape != source.shape:
+                    raise RuntimeError(f"shape mismatch: {self.shape} vs {source.shape}")
+                return super().copy_(source)
+
+        pool = stage.PinnedBufferPool(max_bytes=10_000)
+        source_a = ShapeCheckedTensor(shape=(256, 512), dtype="float32")
+        source_b = ShapeCheckedTensor(shape=(512, 256), dtype="float32")
+        self.assertEqual(source_a.nbytes, source_b.nbytes)
+
+        buffer_a = pool.acquire(source_a)
+        self.assertIsNotNone(buffer_a)
+        self.assertEqual(buffer_a.shape, (256, 512))
+        pool.release(buffer_a)
+
+        buffer_b = pool.acquire(source_b)
+        self.assertIsNotNone(buffer_b)
+        self.assertIsNot(buffer_b, buffer_a)
+        self.assertEqual(buffer_b.shape, (512, 256))
+        pool.release(buffer_b)
+
+        reused_a = pool.acquire(source_a)
+        self.assertIs(reused_a, buffer_a)
+        self.assertEqual(pool.reuse_count, 1)
+        pool.release(reused_a)
+
     def test_pool_budget_and_max_buffers_are_bounded(self):
         pool = stage.PinnedBufferPool(max_bytes=200, max_buffers=2, max_idle_per_key=4)
         first = pool.acquire(FakeTensor())

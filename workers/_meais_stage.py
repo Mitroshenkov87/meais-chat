@@ -180,7 +180,8 @@ class PinnedBufferPool:
 
     @staticmethod
     def _key(tensor):
-        return (tensor_nbytes(tensor), str(getattr(tensor, "dtype", None)))
+        shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()) or ())
+        return (shape, tensor_nbytes(tensor), str(getattr(tensor, "dtype", None)))
 
     def _forget_locked(self, key_id):
         size = self._sizes.pop(key_id, 0)
