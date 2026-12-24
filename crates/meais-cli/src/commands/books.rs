@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use meais_books::audiobook::assembly::{AssemblyPlanner, AssemblySpec};
 use meais_books::audiobook::audio::inspect_audio;
+use meais_books::audiobook::cleanup::cleanup_intermediate_files;
 use meais_books::audiobook::export_run::{
     execute_export, execute_wav_files, ExportOptions, ExportRunResult,
 };
@@ -180,7 +181,26 @@ fn audiobook(
     let assembly = AssemblyPlanner::plan(spec.clone());
     let export_result = if execute {
         Some(if input_wavs.is_empty() {
-            execute_export(&spec).context("executing audiobook export")?
+            let result = execute_export(&spec).context("executing audiobook export")?;
+            if let Some(root) = spec.output_path.parent() {
+                let candidates = spec
+                    .chapters
+                    .iter()
+                    .flat_map(|chapter| {
+                        chapter
+                            .chapter_audio
+                            .iter()
+                            .map(|audio| audio.path.clone())
+                            .chain(chapter.paragraphs.iter().map(|p| p.path.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                let _ = cleanup_intermediate_files(
+                    root,
+                    &candidates,
+                    std::slice::from_ref(&result.output_path),
+                );
+            }
+            result
         } else {
             let mut options = ExportOptions::from_spec(&spec);
             options.use_loudnorm = !no_loudnorm;

@@ -31,8 +31,8 @@ impl Default for ExportOptions {
         Self {
             sample_rate: 48_000,
             channels: 2,
-            paragraph_silence_ms: 350,
-            chapter_silence_ms: 1_200,
+            paragraph_silence_ms: 850,
+            chapter_silence_ms: 1_800,
             normalize: true,
             loudness_target_lufs: -16.0,
             use_loudnorm: true,

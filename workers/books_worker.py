@@ -38,6 +38,45 @@ def _find_ref_sample(root):
     )
 
 
+def _adapter_reference_text(root):
+    if root is None:
+        return ""
+    for name in ("voice.json", "training_meta.json"):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8")).get("ref_sample_text", "")
+        except (OSError, ValueError, AttributeError):
+            value = ""
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _condition_synth_samples(samples, sample_rate):
+    import numpy as np
+
+    samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(samples) == 0:
+        return samples
+    # Remove DC offset to prevent boundary clicks/pops.
+    samples = samples - float(np.mean(samples))
+    # Smooth raised-cosine fade-in (10 ms) and fade-out (25 ms) so speech never
+    # ends abruptly ("valve-shut" cutoff) when joined with pauses.
+    fade_in = min(int(sample_rate * 0.010), len(samples) // 4)
+    fade_out = min(int(sample_rate * 0.025), len(samples) // 4)
+    if fade_in > 1:
+        ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_in, dtype=np.float32)))
+        samples[:fade_in] *= ramp_in
+    if fade_out > 1:
+        ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_out, dtype=np.float32)))
+        samples[-fade_out:] *= ramp_out
+    # Append a short 60 ms silent tail pad so trailing consonant decay is never clipped.
+    tail_pad = np.zeros(max(1, int(sample_rate * 0.060)), dtype=np.float32)
+    return np.concatenate([samples, tail_pad]).astype(np.float32)
+
+
 def _normalize_ref_audio(path, directory):
     if path.suffix.lower() == ".wav":
         return path
@@ -269,6 +308,8 @@ def _generate_with_references(model, data, text, language, references, request_i
             kwargs[key] = data[key]
         elif key in data.get("parameters", {}):
             kwargs[key] = data["parameters"][key]
+    if "max_new_tokens" not in kwargs:
+        kwargs["max_new_tokens"] = min(4096, max(1024, len(text) * 14))
     seed = data.get("seed")
     if seed is not None:
         import torch
@@ -286,9 +327,14 @@ def _generate_with_references(model, data, text, language, references, request_i
             adapter_root = resolve_model_dir(data["voice_model_id"])
             reference = _find_ref_sample(adapter_root)
             if reference is not None:
+                resolved_ref_text = (ref_text or "").strip() or _adapter_reference_text(adapter_root)
                 with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
                     reference = _normalize_ref_audio(reference, Path(temporary))
-                    prompt = model.create_voice_clone_prompt(ref_audio=str(reference), ref_text=ref_text or "")
+                    prompt = model.create_voice_clone_prompt(
+                        ref_audio=str(reference),
+                        ref_text=resolved_ref_text,
+                        x_vector_only_mode=not bool(resolved_ref_text),
+                    )
         if prompt is None and not references:
             return _generate_without_reference(model, data, text, language, kwargs, request_id)
         return model.generate_voice_clone(
@@ -373,6 +419,7 @@ def synthesize(request_id, data, parameters=None):
                 length = max(1, round(len(samples) / speed))
                 samples = np.interp(np.linspace(0, len(samples) - 1, length), np.arange(len(samples)), samples).astype(np.float32)
             samples = resample_samples(samples, native_rate, sample_rate)
+            samples = _condition_synth_samples(samples, sample_rate)
             audio_info = _write_synth_audio(output_path, samples, sample_rate)
         except DomainError:
             raise

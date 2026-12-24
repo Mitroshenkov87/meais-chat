@@ -466,10 +466,42 @@ pub struct TrimConfig {
 impl Default for TrimConfig {
     fn default() -> Self {
         Self {
-            threshold_dbfs: -48.0,
-            padding_ms: 40,
+            threshold_dbfs: -54.0,
+            padding_ms: 85,
             frame_ms: 10,
-            fade_ms: 8,
+            fade_ms: 25,
+        }
+    }
+}
+
+fn apply_raised_cosine_fades(
+    samples: &mut [f32],
+    channels: usize,
+    sample_rate: u32,
+    fade_in_ms: u64,
+    fade_out_ms: u64,
+) {
+    if channels == 0 || sample_rate == 0 {
+        return;
+    }
+    let frames = samples.len() / channels;
+    if frames < 4 {
+        return;
+    }
+    let fade_in = ((sample_rate as u64 * fade_in_ms / 1_000) as usize).min(frames / 2);
+    let fade_out = ((sample_rate as u64 * fade_out_ms / 1_000) as usize).min(frames / 2);
+    for index in 0..fade_in {
+        let phase = std::f32::consts::PI * index as f32 / fade_in.max(1) as f32;
+        let gain = 0.5 * (1.0 - phase.cos());
+        for channel in 0..channels {
+            samples[index * channels + channel] *= gain;
+        }
+    }
+    for index in 0..fade_out {
+        let phase = std::f32::consts::PI * index as f32 / fade_out.max(1) as f32;
+        let gain = 0.5 * (1.0 - phase.cos());
+        for channel in 0..channels {
+            samples[(frames - 1 - index) * channels + channel] *= gain;
         }
     }
 }
@@ -543,16 +575,13 @@ pub fn trim_silence_detailed(audio: &AudioBuffer, config: TrimConfig) -> Result<
     let start = first.saturating_sub(padding);
     let end = (speech_end + padding).min(frames);
     let mut samples = audio.samples[start * channels..end * channels].to_vec();
-    let output_frames = end - start;
-    let fade =
-        ((audio.sample_rate as u64 * config.fade_ms / 1_000) as usize).min(output_frames / 2);
-    for index in 0..fade {
-        let gain = index as f32 / fade.max(1) as f32;
-        for channel in 0..channels {
-            samples[index * channels + channel] *= gain;
-            samples[(output_frames - 1 - index) * channels + channel] *= gain;
-        }
-    }
+    apply_raised_cosine_fades(
+        &mut samples,
+        channels,
+        audio.sample_rate,
+        config.fade_ms,
+        config.fade_ms,
+    );
     Ok(TrimmedAudio {
         audio: AudioBuffer {
             samples,
@@ -751,7 +780,17 @@ pub fn concat_buffers(
                 .unwrap_or(0);
             samples.extend(silence_ms(gap, sample_rate, channels).samples);
         }
-        samples.extend(convert_audio(buffer, sample_rate, channels)?.samples);
+        let mut converted = convert_audio(buffer, sample_rate, channels)?;
+        if converted.frame_count() >= 64 {
+            apply_raised_cosine_fades(
+                &mut converted.samples,
+                usize::from(channels),
+                sample_rate,
+                10,
+                20,
+            );
+        }
+        samples.extend(converted.samples);
     }
     AudioBuffer::new(samples, sample_rate, channels)
 }
@@ -1078,7 +1117,7 @@ mod tests {
         let audio = AudioBuffer::new(samples, 24_000, 1).unwrap();
         let trimmed = trim_silence(&audio, TrimConfig::default()).unwrap();
         assert!(trimmed.frame_count() >= 24_000);
-        assert!(trimmed.frame_count() < 26_000);
+        assert!(trimmed.frame_count() < 29_000);
         let normalized = normalize_peak(&trimmed, -3.0);
         assert!((peak_dbfs(&normalized.samples) + 3.0).abs() < 0.01);
         let rms = normalize_rms(&trimmed, -18.0);
@@ -1094,6 +1133,9 @@ mod tests {
         assert_eq!(joined.channels, 2);
         assert!((joined.duration_seconds() - 2.0).abs() < 0.002);
         assert_eq!(joined.samples[16_000 * 2], 0.0);
+        // Edge fade-out prevents abrupt "valve-shut" cutoff before the gap.
+        let last_before_gap = joined.samples[16_000 * 2 - 1].abs();
+        assert!(last_before_gap < 0.01, "expected smooth fade-out before gap, got {last_before_gap}");
     }
 
     #[test]

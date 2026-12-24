@@ -68,5 +68,25 @@ class BooksVoiceAudioTests(unittest.TestCase):
                 source.unlink()
 
 
+    def test_condition_synth_samples_removes_dc_fades_edges_and_pads_tail(self):
+        sr = 24_000
+        raw = np.full(sr // 2, 0.35, dtype=np.float32) + 0.25 * np.sin(
+            np.linspace(0, 100, sr // 2, dtype=np.float32)
+        )
+        out = books_worker._condition_synth_samples(raw, sr)
+        self.assertEqual(len(out), len(raw) + int(sr * 0.060))
+        self.assertLess(abs(float(out[0])), 1e-4)
+        self.assertLess(abs(float(out[len(raw) - 1])), 1e-4)
+        self.assertTrue(np.allclose(out[len(raw):], 0.0))
+
+    def test_adapter_reference_text_reads_training_meta(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "training_meta.json").write_text(
+                '{"ref_sample_text": "Привет, мир!"}', encoding="utf-8"
+            )
+            self.assertEqual(books_worker._adapter_reference_text(root), "Привет, мир!")
+
+
 if __name__ == "__main__":
     unittest.main()

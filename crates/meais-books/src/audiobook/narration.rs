@@ -25,6 +25,12 @@ pub struct NarrationSettings {
     pub sample_rate: u32,
     pub limits: ChunkLimits,
     pub pauses: PauseSettings,
+    #[serde(default)]
+    pub reference_audio: Vec<PathBuf>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub voice_model_id: Option<String>,
 }
 
 impl NarrationSettings {
@@ -37,6 +43,9 @@ impl NarrationSettings {
             sample_rate: 24_000,
             limits: ChunkLimits::default(),
             pauses: PauseSettings::default(),
+            reference_audio: Vec::new(),
+            reference_text: None,
+            voice_model_id: None,
         }
     }
 
@@ -286,6 +295,14 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
             fs::create_dir_all(parent)
                 .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
         }
+        let mut parameters = std::collections::BTreeMap::new();
+        parameters.insert("model_id".to_owned(), serde_json::json!(settings.model_id));
+        if let Some(ref_text) = settings.reference_text.as_ref().filter(|v| !v.trim().is_empty()) {
+            parameters.insert("reference_text".to_owned(), serde_json::json!(ref_text));
+        }
+        if let Some(voice_model_id) = settings.voice_model_id.as_ref().filter(|v| !v.trim().is_empty()) {
+            parameters.insert("voice_model_id".to_owned(), serde_json::json!(voice_model_id));
+        }
         let request = TtsSynthesisRequest {
             id: Uuid::new_v4(),
             chapter_id: chapter.id,
@@ -295,12 +312,12 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
                 .map_or(Uuid::nil(), |paragraph| paragraph.id),
             text: chunk.text.clone(),
             voice_id: settings.voice_id,
-            reference_audio: Vec::new(),
+            reference_audio: settings.reference_audio.clone(),
             language: settings.language.clone(),
             speed: settings.speed,
             sample_rate: settings.sample_rate,
             output_path: path.clone(),
-            parameters: Default::default(),
+            parameters,
         };
         request.validate()?;
         synthesizer
