@@ -17,8 +17,13 @@ use meais_books::audiobook::model::{AudioSegmentRef, BookProject, Chapter, Expor
 use meais_books::audiobook::narration::{
     narrate_chapter_with, ChunkSynthesizer, NarrationCache, NarrationRunResult, NarrationSettings,
 };
-use meais_books::audiobook::russian::StressDictionary;
+use meais_books::audiobook::russian::{
+    from_plus, normalize_explicit_stress, preserve_user_stress, StressDictionary,
+};
 use meais_books::audiobook::tts_worker::{TtsSynthesisRequest, TtsSynthesisResult};
+use meais_books::audiobook::voice_training::{
+    is_russian_language, select_voice_tts_model, DEFAULT_ACCENTOR_MODEL, DEFAULT_RUSSIAN_TTS_MODEL,
+};
 use meais_books::plotweaver::bible::PlotProject;
 use meais_books::plotweaver::continuity::ContinuityChecker;
 use meais_books::plotweaver::export::render_markdown;
@@ -27,13 +32,12 @@ use meais_books::BooksError;
 use meais_chat_engine::client::CancellationToken;
 use meais_core::gpu_lock::GpuLock;
 use meais_core::mdl::ModelStore;
-use meais_core::worker::{PersistentWorkerPool, WorkerSpec};
+use meais_core::worker::{PersistentWorkerPool, WorkerRequest, WorkerSpec};
 use meais_core::MeaisPaths;
 use serde_json::json;
 use uuid::Uuid;
 
 use super::python_worker_spec;
-use super::voices::DEFAULT_VOICE_TTS_MODEL;
 use crate::output::emit;
 
 #[derive(Debug, Args)]
@@ -52,6 +56,8 @@ enum BooksCommand {
         format: String,
         #[arg(long)]
         russian_stress: bool,
+        #[arg(long, help = "Disable neural Russian stress marking")]
+        no_russian_stress: bool,
         #[arg(long, help = "Execute audio export instead of only planning it")]
         execute: bool,
         #[arg(
@@ -80,8 +86,8 @@ enum BooksCommand {
         voice: Option<String>,
         #[arg(long)]
         reference_text: Option<String>,
-        #[arg(long, default_value = DEFAULT_VOICE_TTS_MODEL)]
-        tts_model: String,
+        #[arg(long)]
+        tts_model: Option<String>,
         #[arg(long, default_value = "ru")]
         language: String,
         #[arg(long)]
@@ -96,8 +102,8 @@ enum BooksCommand {
         voice: String,
         #[arg(long)]
         reference_text: Option<String>,
-        #[arg(long, default_value = DEFAULT_VOICE_TTS_MODEL)]
-        tts_model: String,
+        #[arg(long)]
+        tts_model: Option<String>,
         #[arg(long, help = "Directory for narrated chapter audio and exports")]
         output_dir: Option<PathBuf>,
         #[arg(long)]
@@ -108,6 +114,8 @@ enum BooksCommand {
         language: String,
         #[arg(long)]
         russian_stress: bool,
+        #[arg(long, help = "Disable neural Russian stress marking")]
+        no_russian_stress: bool,
         #[arg(long)]
         keep_intermediates: bool,
     },
@@ -132,6 +140,7 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
             output,
             format,
             russian_stress,
+            no_russian_stress,
             execute,
             input_wavs,
             project,
@@ -151,6 +160,7 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
                     output,
                     format,
                     russian_stress,
+                    no_russian_stress,
                     execute,
                     input_wavs,
                     project,
@@ -178,6 +188,7 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
             export_opus,
             language,
             russian_stress,
+            no_russian_stress,
             keep_intermediates,
         } => {
             narrate_book(NarrateBookOptions {
@@ -191,6 +202,7 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
                 export_opus,
                 language,
                 russian_stress,
+                no_russian_stress,
                 keep_intermediates,
                 paths,
                 json_output,
@@ -220,6 +232,7 @@ struct AudiobookOptions {
     output: PathBuf,
     format: String,
     russian_stress: bool,
+    no_russian_stress: bool,
     execute: bool,
     input_wavs: Vec<PathBuf>,
     project: Option<PathBuf>,
@@ -228,7 +241,7 @@ struct AudiobookOptions {
     narrate: bool,
     voice: Option<String>,
     reference_text: Option<String>,
-    tts_model: String,
+    tts_model: Option<String>,
     language: String,
     keep_intermediates: bool,
 }
@@ -257,9 +270,13 @@ async fn audiobook(paths: &MeaisPaths, options: AudiobookOptions, json_output: b
         &project,
         &voice,
         options.reference_text.clone(),
-        &options.tts_model,
+        options.tts_model.as_deref(),
         &options.language,
-        options.russian_stress,
+        russian_stress_enabled(
+            &options.language,
+            options.russian_stress,
+            options.no_russian_stress,
+        ),
         &work_root.join("cache"),
         &work_root.join("chapters"),
     )
@@ -301,7 +318,7 @@ async fn audiobook(paths: &MeaisPaths, options: AudiobookOptions, json_output: b
         "kept_intermediates": options.keep_intermediates,
         "work_dir": work_root,
         "voice": voice,
-        "tts_model": options.tts_model,
+        "tts_model": summary.tts_model,
         "language": options.language,
     });
     emit(json_output, "books audiobook", value, human)
@@ -417,7 +434,9 @@ fn audiobook_existing(options: AudiobookOptions, json_output: bool) -> Result<()
         .and_then(|chapter| chapter.paragraphs.first())
         .map(|paragraph| {
             if russian_stress {
-                StressDictionary::russian_defaults().apply_pronunciation(&paragraph.text)
+                from_plus(&normalize_explicit_stress(
+                    &StressDictionary::russian_defaults().apply_stress(&paragraph.text),
+                ))
             } else {
                 paragraph.text.clone()
             }
@@ -453,12 +472,13 @@ struct NarrateBookOptions<'a> {
     input: Option<PathBuf>,
     voice: String,
     reference_text: Option<String>,
-    tts_model: String,
+    tts_model: Option<String>,
     output_dir: Option<PathBuf>,
     export_m4b: Option<PathBuf>,
     export_opus: Option<PathBuf>,
     language: String,
     russian_stress: bool,
+    no_russian_stress: bool,
     keep_intermediates: bool,
     paths: &'a MeaisPaths,
     json_output: bool,
@@ -487,9 +507,13 @@ async fn narrate_book(options: NarrateBookOptions<'_>) -> Result<()> {
         &project,
         &options.voice,
         options.reference_text.clone(),
-        &options.tts_model,
+        options.tts_model.as_deref(),
         &options.language,
-        options.russian_stress,
+        russian_stress_enabled(
+            &options.language,
+            options.russian_stress,
+            options.no_russian_stress,
+        ),
         &cache_dir,
         &chapters_dir,
     )
@@ -558,7 +582,7 @@ async fn narrate_book(options: NarrateBookOptions<'_>) -> Result<()> {
     let value = json!({
         "title": project.metadata.title,
         "voice": options.voice,
-        "tts_model": options.tts_model,
+        "tts_model": summary.tts_model,
         "language": options.language,
         "output_dir": output_dir,
         "chapters_dir": chapters_dir,
@@ -592,6 +616,7 @@ fn load_book_project(project: Option<&PathBuf>, input: Option<&PathBuf>) -> Resu
 struct BookNarrationSummary {
     runs: Vec<NarrationRunResult>,
     export_chapters: Vec<ExportChapter>,
+    tts_model: String,
 }
 
 struct PoolTtsSynthesizer {
@@ -642,13 +667,48 @@ impl ChunkSynthesizer for PoolTtsSynthesizer {
     }
 }
 
+fn russian_stress_enabled(language: &str, legacy_flag: bool, disabled: bool) -> bool {
+    !disabled && (legacy_flag || is_russian_language(language))
+}
+
+fn dictionary_stress(dictionary: &StressDictionary, text: &str) -> String {
+    from_plus(&normalize_explicit_stress(&dictionary.apply_stress(text)))
+}
+
+fn accentuation_request(text: &str) -> WorkerRequest {
+    WorkerRequest {
+        operation: "books.accentuate".into(),
+        model_id: Some(DEFAULT_ACCENTOR_MODEL.into()),
+        input: json!({"text": text, "model_id": DEFAULT_ACCENTOR_MODEL}),
+        parameters: Default::default(),
+    }
+}
+
+async fn accentuate_russian(
+    pool: &PersistentWorkerPool,
+    spec: &WorkerSpec,
+    text: &str,
+) -> Result<String> {
+    let mut spec = spec.clone();
+    spec.model_id = Some(DEFAULT_ACCENTOR_MODEL.into());
+    let response = pool.execute(spec, accentuation_request(text)).await?;
+    response
+        .result
+        .output
+        .get("accentuated_text")
+        .or_else(|| response.result.output.get("text"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("RUAccent worker returned no accentuated text"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_book_narration(
     paths: &MeaisPaths,
     project: &BookProject,
     voice: &str,
     reference_text: Option<String>,
-    tts_model: &str,
+    tts_model: Option<&str>,
     language: &str,
     russian_stress: bool,
     cache_dir: &Path,
@@ -662,20 +722,32 @@ async fn run_book_narration(
         .with_context(|| format!("creating {}", cache_dir.display()))?;
 
     let voice_path = PathBuf::from(voice);
-    let (reference_audio, voice_model_id) = if voice_path.is_file() {
-        (vec![voice_path], None)
+    let store = ModelStore::new(paths.models());
+    let (reference_audio, voice_model_id, voice_base_model) = if voice_path.is_file() {
+        (vec![voice_path], None, None)
     } else {
-        let store = ModelStore::new(paths.models());
         let descriptor = store.read_model(voice).with_context(|| {
             format!(
                 "`{voice}` is neither an existing reference audio file nor a registered voice model in {}",
                 paths.models().display()
             )
         })?;
-        (Vec::new(), Some(descriptor.id.clone()))
+        let base_model = descriptor
+            .metadata
+            .get("base_model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        (Vec::new(), Some(descriptor.id.clone()), base_model)
     };
+    let russian_stress_available = store.read_model(DEFAULT_RUSSIAN_TTS_MODEL).is_ok();
+    let tts_model = select_voice_tts_model(
+        language,
+        tts_model,
+        voice_base_model.as_deref(),
+        russian_stress_available,
+    )?;
 
-    let mut settings = NarrationSettings::new(Uuid::new_v4(), tts_model);
+    let mut settings = NarrationSettings::new(Uuid::new_v4(), tts_model.clone());
     settings.language = language.to_owned();
     settings.sample_rate = 24_000;
     settings.reference_audio = reference_audio;
@@ -696,12 +768,13 @@ async fn run_book_narration(
 
     let pool = Arc::new(PersistentWorkerPool::new().with_gpu_lock(GpuLock::from_paths(paths)));
     let synthesizer = PoolTtsSynthesizer {
-        spec,
+        spec: spec.clone(),
         model_id: tts_model.to_owned(),
         pool: pool.clone(),
     };
     let cache = NarrationCache::new(cache_dir);
     let stress = StressDictionary::russian_defaults();
+    let mut use_neural_stress = russian_stress;
 
     let narration_result: Result<Vec<(String, NarrationRunResult)>> = async {
         let mut results = Vec::new();
@@ -712,7 +785,21 @@ async fn run_book_narration(
                 .retain(|paragraph| !paragraph.text.trim().is_empty());
             if russian_stress {
                 for paragraph in &mut chapter.paragraphs {
-                    paragraph.text = stress.apply_pronunciation(&paragraph.text);
+                    if use_neural_stress {
+                        match accentuate_russian(&pool, &spec, &paragraph.text).await {
+                            Ok(accentuated) => {
+                                paragraph.text = preserve_user_stress(&paragraph.text, &accentuated);
+                                continue;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "RUAccent is unavailable; using the Russian stress dictionary: {error}"
+                                );
+                                use_neural_stress = false;
+                            }
+                        }
+                    }
+                    paragraph.text = dictionary_stress(&stress, &paragraph.text);
                 }
             }
             if chapter.paragraphs.is_empty() {
@@ -747,6 +834,7 @@ async fn run_book_narration(
     Ok(BookNarrationSummary {
         runs,
         export_chapters,
+        tts_model,
     })
 }
 
@@ -890,5 +978,37 @@ fn safe_file_stem(value: &str) -> String {
         "manuscript".into()
     } else {
         stem
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn russian_stress_defaults_on_with_opt_out_and_legacy_flag() {
+        assert!(russian_stress_enabled("ru", false, false));
+        assert!(russian_stress_enabled("ru-RU", false, false));
+        assert!(!russian_stress_enabled("ru", false, true));
+        assert!(!russian_stress_enabled("en", false, false));
+        assert!(russian_stress_enabled("en", true, false));
+    }
+
+    #[test]
+    fn ruaccent_request_and_dictionary_fallback_use_combining_acute() {
+        let request = accentuation_request("молоко");
+        assert_eq!(request.operation, "books.accentuate");
+        assert_eq!(request.model_id.as_deref(), Some(DEFAULT_ACCENTOR_MODEL));
+        assert_eq!(request.input["model_id"], DEFAULT_ACCENTOR_MODEL);
+        let stressed = dictionary_stress(
+            &StressDictionary::russian_defaults(),
+            "молоко и замо\u{301}к",
+        );
+        assert_eq!(stressed, "молоко\u{301} и замо\u{301}к");
+        let worker = "О\u{301}н сказа\u{301}л замок";
+        assert_eq!(
+            preserve_user_stress("Он сказал замо\u{301}к", worker),
+            "О\u{301}н сказа\u{301}л замо\u{301}к"
+        );
     }
 }

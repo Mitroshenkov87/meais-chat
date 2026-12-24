@@ -90,6 +90,12 @@ def _duration_ms(path, default=500):
     return default
 
 
+def _default_tts_model(language):
+    from books_worker import _default_tts_model as default_model
+
+    return default_model(language)
+
+
 def _secondary_model_id(data, parameters, name, default):
     for container in (data, parameters):
         if isinstance(container, dict):
@@ -162,14 +168,21 @@ def stem_separate(request_id, data, parameters=None):
     accompaniment = _path(data.get("accompaniment_output"), "accompaniment_output")
     if vocals == accompaniment:
         raise InvalidRequest("vocals and accompaniment outputs must differ")
-    model_id = request_model_id(data, parameters, "model_id", default="")
-    real = _tiger_separate(request_id, data, model_id) if model_id else None
+    model_id = request_model_id(data, parameters, "model_id", default="mirror-tiger-dnr")
+    unavailable = (
+        force_cpu()
+        or not has_torch()
+        or not has_package("look2hear")
+        or not resolve_model_files(model_id, (".json", ".safetensors"))
+    ) if model_id else True
+    real = _tiger_separate(request_id, data, model_id) if model_id and not unavailable else None
     if real is None:
-        if model_id:
+        if model_id and model_id != "mirror-tiger-dnr":
             raise DomainError(
                 f"stem separation model `{model_id}` is unavailable; no output was written"
             )
-        emit_progress(request_id, 0.25, "separating", "original audio passthrough; no separation model selected")
+        detail = f" (`{model_id}` is unavailable)" if model_id else ""
+        emit_progress(request_id, 0.25, "separating", f"original audio passthrough{detail}; background will be preserved during mixing")
         samples, rate = read_audio_samples(data.get("input_audio"), 44100)
         _write_audio_samples(vocals, samples, rate)
         accompaniment.unlink(missing_ok=True)
@@ -242,6 +255,24 @@ def _mfcc_features(samples, rate, start, end):
     return np.concatenate([features, [energy]]).astype(np.float32)
 
 
+def _snap_segments_to_turns(segments, turns, tolerance=0.3):
+    if not turns:
+        return
+    for segment in segments:
+        overlaps = []
+        for turn in turns:
+            overlap = max(0.0, min(segment["end"], turn["end"]) - max(segment["start"], turn["start"]))
+            if overlap > 0:
+                overlaps.append((overlap, turn))
+        if not overlaps:
+            continue
+        turn = max(overlaps, key=lambda item: item[0])[1]
+        if abs(segment["start"] - turn["start"]) <= tolerance:
+            segment["start"] = turn["start"]
+        if abs(segment["end"] - turn["end"]) <= tolerance:
+            segment["end"] = turn["end"]
+
+
 def _assign_speakers(path, segments, turns):
     import numpy as np
 
@@ -271,18 +302,78 @@ def _assign_speakers(path, segments, turns):
         segment["speaker"] = f"speaker-{best}"
 
 
-def _qwen_segments(result, duration):
-    timestamps = getattr(result, "time_stamps", None) or []
-    timed = []
+def _timestamp_value(item, name, default=None):
+    return item.get(name, default) if isinstance(item, dict) else getattr(item, name, default)
+
+
+def _timestamp_words(result):
+    timestamps = _timestamp_value(result, "time_stamps", None) or []
+    words = []
     for item in timestamps:
-        text = str(getattr(item, "text", "")).strip()
-        start = float(getattr(item, "start_time", 0.0))
-        end = float(getattr(item, "end_time", start))
-        if text and end > start:
-            timed.append({"start": start, "end": min(end, duration), "text": text, "words": []})
-    if timed:
-        return timed
-    text = str(getattr(result, "text", "")).strip()
+        nested = (
+            _timestamp_value(item, "words", None)
+            or _timestamp_value(item, "word_timestamps", None)
+            or []
+        )
+        candidates = nested or [item]
+        for candidate in candidates:
+            text = str(_timestamp_value(candidate, "text", _timestamp_value(candidate, "word", "")) or "").strip()
+            try:
+                start = float(_timestamp_value(candidate, "start_time", _timestamp_value(candidate, "start", 0.0)))
+                end = float(_timestamp_value(candidate, "end_time", _timestamp_value(candidate, "end", start)))
+            except (TypeError, ValueError):
+                continue
+            if text and end > start:
+                words.append({"text": text, "start": start, "end": end})
+    return words
+
+
+def _sentence_from_words(words, duration):
+    raw_texts = [word["text"] for word in words]
+    text = "".join(raw_texts) if any(text[:1].isspace() for text in raw_texts) else " ".join(raw_texts)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+([,.;:!?…。！？])", r"\1", text)
+    return {
+        "start": max(0.0, words[0]["start"]),
+        "end": min(duration, words[-1]["end"]),
+        "text": text,
+        "words": [
+            {
+                "word": word["text"],
+                "w": word["text"],
+                "start": word["start"],
+                "end": word["end"],
+                "start_ms": round(word["start"] * 1000),
+                "end_ms": round(word["end"] * 1000),
+            }
+            for word in words
+        ],
+    }
+
+
+def _qwen_segments(result, duration, request_id=None):
+    words = _timestamp_words(result)
+    if words:
+        segments = []
+        current = []
+        for index, word in enumerate(words):
+            current.append(word)
+            sentence_end = re.search(r"[.!?…。！？][\"'”’»)]*$", word["text"])
+            next_word = words[index + 1] if index + 1 < len(words) else None
+            long_pause = next_word is not None and next_word["start"] - word["end"] >= 0.8
+            if sentence_end or long_pause or next_word is None:
+                segment = _sentence_from_words(current, duration)
+                if segment["text"] and segment["end"] > segment["start"]:
+                    segments.append(segment)
+                current = []
+        if segments:
+            return segments
+    if request_id is not None:
+        emit_progress(
+            request_id, 0.7, "transcribing",
+            "WARNING: forced-aligner word timestamps are unavailable; using proportional sentence timing as a last resort",
+        )
+    text = str(_timestamp_value(result, "text", "") or "").strip()
     parts = [part.strip() for part in re.split(r"(?:\r?\n)+|(?<=[.!?…。！？])\s+", text) if part.strip()]
     total = sum(len(part) for part in parts)
     if not total:
@@ -296,7 +387,7 @@ def _qwen_segments(result, duration):
     return segments
 
 
-def _qwen_asr(request_id, data, asr_id, diar_id):
+def _qwen_asr(request_id, data, asr_id, diar_id, forced_aligner_id):
     if force_cpu() or not has_torch() or not has_package("qwen_asr") or not resolve_model_files(asr_id):
         return None
     model = None
@@ -305,18 +396,23 @@ def _qwen_asr(request_id, data, asr_id, diar_id):
         from qwen_asr import Qwen3ASRModel
 
         device = "cuda" if has_cuda() else "cpu"
+        aligner_root = resolve_model_dir(forced_aligner_id) if forced_aligner_id and resolve_model_files(forced_aligner_id) else None
+        load_kwargs = {}
+        if aligner_root is not None:
+            load_kwargs["forced_aligner"] = str(aligner_root)
         model = Qwen3ASRModel.from_pretrained(
             str(resolve_model_dir(asr_id)), device_map="cuda:0" if device == "cuda" else "cpu",
             dtype=torch.bfloat16 if device == "cuda" else torch.float32,
-            local_files_only=True, max_new_tokens=4096,
+            local_files_only=True, max_new_tokens=4096, **load_kwargs,
         )
         source = str(data.get("source_language") or "").lower()
         language = {"en": "English", "ru": "Russian", "de": "German"}.get(source) or None
-        results = model.transcribe(audio=str(data["vocals_path"]), language=language)
+        transcribe_kwargs = {"return_time_stamps": True} if aligner_root is not None else {}
+        results = model.transcribe(audio=str(data["vocals_path"]), language=language, **transcribe_kwargs)
         check_cancelled()
         result = results[0] if results else None
         duration = _duration_ms(Path(data["vocals_path"])) / 1000
-        raw = _qwen_segments(result, duration) if result is not None else []
+        raw = _qwen_segments(result, duration, request_id) if result is not None else []
         detected = str(getattr(result, "language", "") or data.get("source_language") or "").lower()
         detected = {"english": "en", "russian": "ru", "german": "de"}.get(detected, detected)
         inner = getattr(model, "model", model)
@@ -325,6 +421,7 @@ def _qwen_asr(request_id, data, asr_id, diar_id):
             torch.cuda.empty_cache()
         model = None
         turns = _speaker_turns(data["vocals_path"], diar_id, device)
+        _snap_segments_to_turns(raw, turns)
         _assign_speakers(data["vocals_path"], raw, turns)
         emit_progress(request_id, 0.8, "transcribing", asr_id)
         return raw, [], types.SimpleNamespace(language=detected), device, asr_id, turns is not None
@@ -342,8 +439,9 @@ def _qwen_asr(request_id, data, asr_id, diar_id):
 def _real_asr(request_id, data, parameters):
     asr_id = request_model_id(data, parameters, "asr_model_id", "model_id", default="mirror-qwen3-asr-0.6b")
     diar_id = _secondary_model_id(data, parameters, "diarization_model_id", "pyannote-speaker-diarization-community-1")
+    forced_aligner_id = _secondary_model_id(data, parameters, "forced_aligner_model_id", "mirror-qwen3-forcedaligner-0.6b")
     if asr_id == "mirror-qwen3-asr-0.6b":
-        return _qwen_asr(request_id, data, asr_id, diar_id)
+        return _qwen_asr(request_id, data, asr_id, diar_id, forced_aligner_id)
     if force_cpu() or not has_package("faster_whisper") or not resolve_model_files(asr_id):
         return None
     try:
@@ -503,7 +601,7 @@ def _qwen_clone(request_id, data, model_id):
         adapter_id = None
         speaker_name = None
         if voice_model_id:
-            adapter_id = _apply_voice_adapter(model, {"voice_model_id": voice_model_id})
+            adapter_id = _apply_voice_adapter(model, {"voice_model_id": voice_model_id, "model_id": model_id})
         elif isinstance(voice, str) and voice.strip():
             speaker_name = voice.strip()
 
@@ -570,7 +668,7 @@ def synthesize_tts(request_id, data, parameters=None):
     sample_rate = data.get("sample_rate", 24000)
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
         raise InvalidRequest("sample_rate must be a positive integer")
-    model_id = request_model_id(data, parameters, "model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
+    model_id = request_model_id(data, parameters, "model_id", default=_default_tts_model(data.get("target_language")))
     real = _qwen_clone(request_id, data, model_id)
     if real is None:
         raise DomainError(
@@ -739,6 +837,10 @@ def translate(request_id, data, parameters=None):
 
 
 def dispatch(request_id, operation, data, parameters):
+    if operation == "books.accentuate":
+        from books_worker import accentuate
+
+        return accentuate(data, parameters)
     if operation == "stem_separate":
         return stem_separate(request_id, data, parameters)
     if operation == "asr_diarize":

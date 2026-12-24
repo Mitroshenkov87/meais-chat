@@ -22,8 +22,9 @@ use crate::MeaisPaths;
 
 pub const SETUP_MARKER_SCHEMA: &str = "meais-setup-wizard/1";
 pub const DEFAULT_CHAT_MODEL_ID: &str = "t-lite-it-2.1";
-pub const DEFAULT_DUBBING_MODEL_IDS: [&str; 4] = [
+pub const DEFAULT_DUBBING_MODEL_IDS: [&str; 5] = [
     "mirror-qwen3-asr-0.6b",
+    "mirror-qwen3-forcedaligner-0.6b",
     "pyannote-speaker-diarization-community-1",
     "mirror-qwen3-tts-12hz-1.7b-base",
     "mirror-opus-mt-en-ru",

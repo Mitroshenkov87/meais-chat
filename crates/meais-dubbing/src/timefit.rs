@@ -93,6 +93,12 @@ pub fn plan_timefit(
     total_duration_sec: Option<f64>,
 ) -> Result<TimeFitPlan> {
     config.validate()?;
+    if total_duration_sec.is_some_and(|duration| !duration.is_finite() || duration <= 0.0) {
+        return Err(DubbingError::invalid_input(
+            "time fitting",
+            "media duration must be finite and positive",
+        ));
+    }
     let mut order: Vec<_> = lines
         .iter()
         .filter(|line| natural_durations.contains_key(&line.id))
@@ -122,11 +128,18 @@ pub fn plan_timefit(
             .max(line.start_sec - config.max_shift_ms as f64 / 1_000.0);
         let latest = line.start_sec + config.max_shift_ms as f64 / 1_000.0;
         let start = line.start_sec.max(earliest).min(latest.max(earliest));
-        let placement = if is_short_interjection(line) {
+        let mut placement = if is_short_interjection(line) {
             place_interjection(line, duration, earliest, start, next_start, config)
         } else {
             place_standard(line, duration, earliest, latest, start, next_start, config)
         };
+        if let Some(total_duration_sec) = total_duration_sec {
+            placement.start_sec = placement
+                .start_sec
+                .min((total_duration_sec - 0.001).max(0.0));
+            let minimum_end = (placement.start_sec + 0.001).min(total_duration_sec);
+            placement.end_sec = placement.end_sec.clamp(minimum_end, total_duration_sec);
+        }
         previous_end = placement.end_sec;
         placements.push(placement);
     }
@@ -321,6 +334,38 @@ pub fn time_stretch_command(
     Ok(command)
 }
 
+pub fn time_fit_audio_command(
+    program: impl Into<std::path::PathBuf>,
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    rate: f64,
+    maximum_duration_sec: f64,
+) -> Result<CommandSpec> {
+    if !maximum_duration_sec.is_finite() || maximum_duration_sec <= 0.0 {
+        return Err(DubbingError::invalid_input(
+            "time fitting",
+            "maximum audio duration must be finite and positive",
+        ));
+    }
+    let chain = build_atempo_chain(rate)?;
+    let mut command = CommandSpec::new(program);
+    command.argv = vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        input.as_ref().as_os_str().into(),
+        "-filter:a".into(),
+        format!(
+            "silenceremove=stop_periods=-1:stop_duration=0.10:stop_threshold=-50dB,{chain},atrim=duration={maximum_duration_sec:.6},asetpts=N/SR/TB"
+        )
+        .into(),
+        "-c:a".into(),
+        "flac".into(),
+        output.as_ref().as_os_str().into(),
+    ];
+    Ok(command)
+}
+
 pub async fn run_time_stretch(
     spec: CommandSpec,
     cancellation: CancellationToken,
@@ -456,6 +501,37 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(plan.get(1).expect("line").verdict, FitVerdict::TooLong);
+    }
+
+    #[test]
+    fn overlong_last_line_is_clamped_to_media_end() {
+        let lines = vec![line(1, 8.0, 9.0, "A final line with too much speech")];
+        let plan =
+            plan_timefit(&lines, &BTreeMap::from([(1, 8.0)]), &config(), Some(10.0)).expect("plan");
+        let placement = plan.get(1).expect("placement");
+        assert_eq!(placement.verdict, FitVerdict::TooLong);
+        assert_eq!(placement.stretch_rate, 1.25);
+        assert!(placement.end_sec <= 10.0);
+        assert!(placement.end_sec > placement.start_sec);
+    }
+
+    #[test]
+    fn overlong_audio_command_trims_trailing_silence_and_duration() {
+        let command = time_fit_audio_command("ffmpeg", "in.flac", "out.flac", 1.25, 2.0)
+            .expect("time-fit command");
+        let args = command
+            .argv
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>();
+        let filter = args
+            .windows(2)
+            .find(|pair| pair[0] == "-filter:a")
+            .expect("filter")[1]
+            .as_ref();
+        assert!(filter.contains("silenceremove=stop_periods=-1"));
+        assert!(filter.contains("atempo=1.250000"));
+        assert!(filter.contains("atrim=duration=2.000000"));
     }
 
     #[test]

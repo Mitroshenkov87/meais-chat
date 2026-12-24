@@ -302,7 +302,7 @@ pub fn ffmpeg_export_command(plan: &AssemblyPlan) -> Result<ExportCommandSpec> {
         ));
     }
     filters.push(format!(
-        "{}concat=n={}:v=0:a=1,loudnorm=I={}:TP=-1.5:LRA=11[output]",
+        "{}concat=n={}:v=0:a=1,loudnorm=I={}:TP=-1.5:LRA=11,aresample=48000[output]",
         input_labels.concat(),
         plan.items.len(),
         spec.loudness_target_lufs
@@ -316,6 +316,12 @@ pub fn ffmpeg_export_command(plan: &AssemblyPlan) -> Result<ExportCommandSpec> {
         metadata_index.to_string(),
         "-map_chapters".into(),
         metadata_index.to_string(),
+    ]);
+    args.extend([
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        spec.channels.to_string(),
     ]);
     args.extend(codec_arguments(spec.format));
     args.push(spec.output_path.to_string_lossy().into_owned());

@@ -7,6 +7,7 @@ use meais_books::audiobook::model::BookProject;
 use meais_books::audiobook::model::ExportFormat;
 use meais_books::audiobook::playback::PlaybackState;
 use meais_books::audiobook::playback::PlaybackStatus;
+use meais_books::audiobook::russian::from_plus;
 use meais_books::audiobook::russian::normalize_explicit_stress;
 use meais_books::audiobook::russian::StressDictionary;
 use meais_books::audiobook::tts_worker::NarrationQueue;
@@ -45,7 +46,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-const TTS_MODEL_ID: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
+const TTS_MODEL_ID: &str = "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,7 +181,9 @@ impl BooksViewState {
             text.to_owned()
         };
         if self.apply_russian_stress {
-            normalize_explicit_stress(&StressDictionary::russian_defaults().apply_stress(&text))
+            from_plus(&normalize_explicit_stress(
+                &StressDictionary::russian_defaults().apply_stress(&text),
+            ))
         } else {
             text
         }
@@ -919,5 +922,17 @@ mod live_execution_tests {
             state.playback_pending,
             Some(crate::jobs::PlaybackCommand::Stop)
         );
+    }
+}
+
+#[cfg(test)]
+mod model_default_tests {
+    #[test]
+    fn narration_uses_the_russian_stress_clone_model() {
+        assert_eq!(
+            super::TTS_MODEL_ID,
+            "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf"
+        );
+        assert!(!super::TTS_MODEL_ID.contains("0.6b"));
     }
 }

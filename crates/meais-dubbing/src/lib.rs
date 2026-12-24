@@ -65,7 +65,8 @@ pub use vxdub::{
     DubArchive, DubArchiveApp, DubArchiveEntry, DubArchiveInspection, DubArchiveManifest,
 };
 pub use worker::{
-    AsrDiarizeRequest, AsrDiarizeResponse, DubbingWorkerBridge, StemSeparateRequest,
-    StemSeparateResponse, SynthesizeTtsRequest, SynthesizeTtsResponse, TimeStretchAlignRequest,
-    TimeStretchAlignResponse, TranslateRequest, TranslateResponse,
+    AccentuateRequest, AccentuateResponse, AsrDiarizeRequest, AsrDiarizeResponse,
+    DubbingWorkerBridge, StemSeparateRequest, StemSeparateResponse, SynthesizeTtsRequest,
+    SynthesizeTtsResponse, TimeStretchAlignRequest, TimeStretchAlignResponse, TranslateRequest,
+    TranslateResponse,
 };

@@ -18,8 +18,8 @@ pub const TURBO_BF16_MODEL: &str = "z-image-turbo-bf16";
 pub const TURBO_BF16_PRECISION: &str = "bf16";
 pub const LORA_BASE_MODEL: &str = TURBO_16GB_MODEL;
 pub const FULL_PRECISION_TURBO_MODEL: &str = "z-image-turbo";
-pub const SMALL_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-0.6b-base";
-pub const LARGE_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-base";
+pub const SMALL_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-base";
+pub const LARGE_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HardwareTier {
@@ -279,7 +279,6 @@ pub struct VoicePreset {
 
 #[derive(Debug, Clone, Copy)]
 struct VoiceTierPreset {
-    large_model: bool,
     rank: u32,
     alpha: u32,
     lr: f64,
@@ -289,10 +288,9 @@ struct VoiceTierPreset {
 }
 
 const CPU_VOICE: VoiceTierPreset = VoiceTierPreset {
-    large_model: false,
-    rank: 16,
-    alpha: 32,
-    lr: 0.000002,
+    rank: 32,
+    alpha: 128,
+    lr: 0.00001,
     epochs: 2,
     batch_size: 1,
     grad_accum: 16,
@@ -302,19 +300,17 @@ const VRAM_8_VOICE: VoiceTierPreset = VoiceTierPreset {
     ..CPU_VOICE
 };
 const VRAM_12_VOICE: VoiceTierPreset = VoiceTierPreset {
-    large_model: true,
     rank: 32,
-    alpha: 64,
-    lr: 0.000003,
+    alpha: 128,
+    lr: 0.00001,
     epochs: 2,
     batch_size: 1,
     grad_accum: 8,
 };
 const VRAM_16_VOICE: VoiceTierPreset = VoiceTierPreset {
-    large_model: true,
-    rank: 64,
+    rank: 32,
     alpha: 128,
-    lr: 0.000005,
+    lr: 0.00001,
     epochs: 3,
     batch_size: 1,
     grad_accum: 4,
@@ -332,11 +328,7 @@ pub fn voice_preset(tier: HardwareTier) -> VoicePreset {
         HardwareTier::Vram16 => VRAM_16_VOICE,
         HardwareTier::Vram24Plus => VRAM_24_VOICE,
     };
-    let base_model_id = if values.large_model {
-        LARGE_TTS_MODEL
-    } else {
-        SMALL_TTS_MODEL
-    };
+    let base_model_id = LARGE_TTS_MODEL;
     VoicePreset {
         base_model_id,
         rank: values.rank,
@@ -348,7 +340,7 @@ pub fn voice_preset(tier: HardwareTier) -> VoicePreset {
         reason: format!(
             "{} uses the mirrored {} TTS base, rank {}, batch {}, and {} epochs to balance quality and memory.",
             tier.label(),
-            if values.large_model { "1.7B" } else { "0.6B" },
+            "1.7B",
             values.rank,
             values.batch_size,
             values.epochs
@@ -405,8 +397,8 @@ mod tests {
     use super::{
         classify_hardware, generation_preset, lora_preset, voice_preset, HardwareTier,
         BF16_RAM_MIN_MB, FULL_PRECISION_TURBO_MODEL, LARGE_TTS_MODEL, LOW_RAM_THRESHOLD_MB,
-        SMALL_TTS_MODEL, TURBO_16GB_MODEL, TURBO_BF16_MODEL, VRAM_12_GIB_MB, VRAM_16_GIB_MB,
-        VRAM_24_MIN_MB, VRAM_8_GIB_MB,
+        TURBO_16GB_MODEL, TURBO_BF16_MODEL, VRAM_12_GIB_MB, VRAM_16_GIB_MB, VRAM_24_MIN_MB,
+        VRAM_8_GIB_MB,
     };
     use crate::mdl::suite_index::{SuiteModelDescriptor, SuiteTier};
 
@@ -523,12 +515,11 @@ mod tests {
     fn voice_presets_choose_mirrored_bases_and_valid_ranges() {
         for tier in TIERS {
             let preset = voice_preset(tier);
-            let expected = if matches!(tier, HardwareTier::CpuOnly | HardwareTier::Vram8) {
-                SMALL_TTS_MODEL
-            } else {
-                LARGE_TTS_MODEL
-            };
-            assert_eq!(preset.base_model_id, expected);
+            assert_eq!(preset.base_model_id, LARGE_TTS_MODEL);
+            assert!(!preset.base_model_id.contains("0.6b"));
+            assert_eq!(preset.rank, 32);
+            assert_eq!(preset.alpha, 128);
+            assert_eq!(preset.lr, 0.00001);
             assert!(preset.rank > 0 && preset.alpha >= preset.rank);
             assert!(preset.lr >= 0.000001 && preset.epochs > 0);
             assert!(preset.batch_size > 0 && preset.grad_accum > 0);

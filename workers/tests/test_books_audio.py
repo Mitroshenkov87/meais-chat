@@ -9,6 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import books_worker
+from _meais_wire import DomainError
 
 
 class BooksVoiceAudioTests(unittest.TestCase):
@@ -26,7 +27,7 @@ class BooksVoiceAudioTests(unittest.TestCase):
             (voice / "ref_sample.flac").write_bytes(b"encoded reference")
             self.assertEqual(books_worker._find_ref_sample(voice), voice / "ref_sample.flac")
 
-    def test_compressed_reference_is_normalized_to_24_khz_stereo_wav(self):
+    def test_compressed_reference_is_normalized_to_24_khz_mono_wav(self):
         for extension in (".flac", ".opus"):
             with self.subTest(extension=extension), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -37,7 +38,7 @@ class BooksVoiceAudioTests(unittest.TestCase):
 
                 def decode(arguments, **kwargs):
                     with wave.open(arguments[-1], "wb") as writer:
-                        writer.setnchannels(2)
+                        writer.setnchannels(1)
                         writer.setsampwidth(2)
                         writer.setframerate(24_000)
                         writer.writeframes(np.zeros(48_000, dtype="<i2").tobytes())
@@ -49,12 +50,12 @@ class BooksVoiceAudioTests(unittest.TestCase):
                     self.assertEqual(books_worker._normalize_ref_audio(reference, output.parent), output)
                 with wave.open(str(output), "rb") as reader:
                     self.assertEqual(reader.getframerate(), 24_000)
-                    self.assertEqual(reader.getnchannels(), 2)
+                    self.assertEqual(reader.getnchannels(), 1)
                 arguments = run.call_args.args[0]
                 self.assertIn("-ar", arguments)
                 self.assertEqual(arguments[arguments.index("-ar") + 1], "24000")
                 self.assertIn("-ac", arguments)
-                self.assertEqual(arguments[arguments.index("-ac") + 1], "2")
+                self.assertEqual(arguments[arguments.index("-ac") + 1], "1")
 
     def test_adapter_keeps_original_reference_extension(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -86,6 +87,50 @@ class BooksVoiceAudioTests(unittest.TestCase):
                 '{"ref_sample_text": "Привет, мир!"}', encoding="utf-8"
             )
             self.assertEqual(books_worker._adapter_reference_text(root), "Привет, мир!")
+    def test_language_defaults_and_training_step_plan(self):
+        self.assertEqual(
+            books_worker._default_tts_model("ru"),
+            "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf",
+        )
+        self.assertEqual(
+            books_worker._default_tts_model("en"),
+            "mirror-qwen3-tts-12hz-1.7b-base",
+        )
+        self.assertNotIn("0.6b", books_worker._default_tts_model("ru"))
+        self.assertEqual(books_worker._training_step_plan(30, 0, 2, 8), (4096, 512))
+        self.assertEqual(books_worker._training_step_plan(30, 100, 2, 8), (100, 13))
+        total, optimizer_steps = books_worker._training_step_plan(5000, 0, 2, 8)
+        self.assertGreaterEqual(total, 5000)
+        self.assertGreaterEqual(optimizer_steps, 512)
+
+    def test_voice_centroid_selects_closest_reference_clip(self):
+        rows = [(Path(f"clip-{index}.wav"), f"text {index}") for index in range(3)]
+        embeddings = iter([
+            np.array([1.0, 0.0], dtype=np.float32),
+            np.array([0.9, 0.1], dtype=np.float32),
+            np.array([0.0, 1.0], dtype=np.float32),
+        ])
+        with mock.patch.object(books_worker, "read_audio_samples", return_value=(np.zeros(72000, dtype=np.float32), 24000)), \
+                mock.patch.object(books_worker, "_voice_embedding", side_effect=lambda *_args: next(embeddings)):
+            centroid, reference_index = books_worker._voice_centroid(object(), rows, "cpu", "float32")
+        self.assertEqual(reference_index, 1)
+        self.assertEqual(centroid.shape, (2,))
+
+    def test_voice_adapter_manifest_base_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "meais-model.json").write_text(
+                '{"metadata":{"base_model":"mirror-qwen3-tts-12hz-1.7b-base"}}',
+                encoding="utf-8",
+            )
+            with mock.patch.object(books_worker, "has_package", return_value=True), \
+                    mock.patch.object(books_worker, "resolve_model_files", return_value=[root / "adapter.safetensors"]), \
+                    mock.patch.object(books_worker, "resolve_model_dir", return_value=root):
+                with self.assertRaisesRegex(DomainError, "voice LoRA/base model mismatch.*1.7b-base.*ru-stress-cf"):
+                    books_worker._apply_voice_adapter(object(), {
+                        "voice_model_id": "voice-a",
+                        "model_id": "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf",
+                    })
 
 
 if __name__ == "__main__":

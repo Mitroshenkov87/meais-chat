@@ -828,8 +828,9 @@ mod tests {
                 recommendation.dubbing_model_ids,
                 vec![
                     defaults.asr,
+                    defaults.forced_aligner,
                     defaults.diarization,
-                    defaults.tts,
+                    meais_core::automode::SMALL_TTS_MODEL.into(),
                     defaults.translation,
                 ]
             );

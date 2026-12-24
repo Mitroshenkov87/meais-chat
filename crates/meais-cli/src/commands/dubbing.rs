@@ -4,8 +4,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use meais_books::audiobook::export_run::discover_ffmpeg;
+use meais_books::audiobook::voice_training::{select_voice_tts_model, DEFAULT_RUSSIAN_TTS_MODEL};
 use meais_chat_engine::client::CancellationToken;
 use meais_core::gpu_lock::GpuLock;
+use meais_core::mdl::ModelStore;
 use meais_core::worker::PersistentWorkerPool;
 use meais_core::MeaisPaths;
 use meais_dubbing::cleanup::cleanup_intermediate_audio;
@@ -18,7 +20,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::python_worker_spec;
-use super::voices::{DEFAULT_VOICE_ASR_MODEL, DEFAULT_VOICE_TTS_MODEL};
+use super::voices::DEFAULT_VOICE_ASR_MODEL;
 use crate::output::emit;
 
 #[derive(Debug, Args)]
@@ -51,34 +53,43 @@ enum DubbingCommand {
     Resume {
         checkpoint: PathBuf,
     },
-    Run {
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value = "en")]
-        source_lang: String,
-        #[arg(long, default_value = "ru")]
-        target_lang: String,
-        #[arg(long)]
-        voice: Option<String>,
-        #[arg(long)]
-        reference_audio: Option<PathBuf>,
-        #[arg(long)]
-        reference_text: Option<String>,
-        #[arg(long, default_value = DEFAULT_VOICE_ASR_MODEL)]
-        asr_model: String,
-        #[arg(long)]
-        diarization_model: Option<String>,
-        #[arg(long)]
-        translation_model: Option<String>,
-        #[arg(long, default_value = DEFAULT_VOICE_TTS_MODEL)]
-        tts_model: String,
-        #[arg(long)]
-        work_dir: Option<PathBuf>,
-        #[arg(long)]
-        keep_intermediates: bool,
-    },
+    Run(Box<DubbingRunArgs>),
+}
+
+#[derive(Debug, Args)]
+struct DubbingRunArgs {
+    #[arg(long)]
+    input: PathBuf,
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long, default_value = "en")]
+    source_lang: String,
+    #[arg(long, default_value = "ru")]
+    target_lang: String,
+    #[arg(long)]
+    voice: Option<String>,
+    #[arg(long)]
+    reference_audio: Option<PathBuf>,
+    #[arg(long)]
+    reference_text: Option<String>,
+    #[arg(long, default_value = DEFAULT_VOICE_ASR_MODEL)]
+    asr_model: String,
+    #[arg(long)]
+    diarization_model: Option<String>,
+    #[arg(long)]
+    translation_model: Option<String>,
+    #[arg(long, default_value = "mirror-tiger-dnr")]
+    separation_model: String,
+    #[arg(long, default_value = "mirror-qwen3-forcedaligner-0.6b")]
+    forced_aligner_model: String,
+    #[arg(long)]
+    tts_model: Option<String>,
+    #[arg(long, help = "Disable neural Russian stress marking")]
+    no_russian_stress: bool,
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    #[arg(long)]
+    keep_intermediates: bool,
 }
 
 pub async fn run(args: DubbingArgs, paths: &MeaisPaths, json_output: bool) -> Result<()> {
@@ -177,21 +188,25 @@ pub async fn run(args: DubbingArgs, paths: &MeaisPaths, json_output: bool) -> Re
             );
             emit(json_output, "dubbing resume", value, human)
         }
-        DubbingCommand::Run {
-            input,
-            output,
-            source_lang,
-            target_lang,
-            voice,
-            reference_audio,
-            reference_text,
-            asr_model,
-            diarization_model,
-            translation_model,
-            tts_model,
-            work_dir,
-            keep_intermediates,
-        } => {
+        DubbingCommand::Run(options) => {
+            let DubbingRunArgs {
+                input,
+                output,
+                source_lang,
+                target_lang,
+                voice,
+                reference_audio,
+                reference_text,
+                asr_model,
+                diarization_model,
+                translation_model,
+                separation_model,
+                forced_aligner_model,
+                tts_model,
+                no_russian_stress,
+                work_dir,
+                keep_intermediates,
+            } = *options;
             run_dubbing(
                 DubbingRunOptions {
                     input,
@@ -204,7 +219,10 @@ pub async fn run(args: DubbingArgs, paths: &MeaisPaths, json_output: bool) -> Re
                     asr_model,
                     diarization_model,
                     translation_model,
+                    separation_model,
+                    forced_aligner_model,
                     tts_model,
+                    no_russian_stress,
                     work_dir,
                     keep_intermediates,
                 },
@@ -227,7 +245,10 @@ struct DubbingRunOptions {
     asr_model: String,
     diarization_model: Option<String>,
     translation_model: Option<String>,
-    tts_model: String,
+    separation_model: String,
+    forced_aligner_model: String,
+    tts_model: Option<String>,
+    no_russian_stress: bool,
     work_dir: Option<PathBuf>,
     keep_intermediates: bool,
 }
@@ -257,9 +278,27 @@ async fn run_dubbing(
         .await
         .with_context(|| format!("creating work directory {}", work_dir.display()))?;
 
+    let store = ModelStore::new(paths.models());
+    let voice_base_model = options.voice.as_deref().and_then(|voice| {
+        store.read_model(voice).ok().and_then(|descriptor| {
+            descriptor
+                .metadata
+                .get("base_model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+    });
+    let tts_model = select_voice_tts_model(
+        &options.target_lang,
+        options.tts_model.as_deref(),
+        voice_base_model.as_deref(),
+        store.read_model(DEFAULT_RUSSIAN_TTS_MODEL).is_ok(),
+    )?;
     let mut models = DubbingModelIds {
-        tts: options.tts_model.clone(),
+        tts: tts_model,
         asr: options.asr_model.clone(),
+        separation: options.separation_model.clone(),
+        forced_aligner: options.forced_aligner_model.clone(),
         ..DubbingModelIds::default()
     };
     if let Some(diarization) = options
@@ -285,6 +324,7 @@ async fn run_dubbing(
     );
     config.source_language = Some(source.clone());
     config.models = models;
+    config.russian_stress = !options.no_russian_stress;
     config.validate().context("validating dubbing job")?;
 
     let mut spec = python_worker_spec("dubbing_worker.py");

@@ -345,30 +345,7 @@ fn run_ffmpeg(
             options.loudness_target_lufs
         ));
     }
-    match format {
-        ExportFormat::Mp3 => {
-            command.args(["-c:a", "libmp3lame", "-q:a", "2"]);
-        }
-        ExportFormat::Opus => {
-            command.args(["-c:a", "libopus", "-b:a", "96k"]);
-        }
-        ExportFormat::Flac => {
-            command.args(["-c:a", "flac"]);
-        }
-        ExportFormat::M4b => {
-            command.args([
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-f",
-                "ipod",
-                "-movflags",
-                "+faststart",
-            ]);
-        }
-        ExportFormat::Wav => unreachable!("WAV export does not invoke ffmpeg"),
-    }
+    command.args(encoding_arguments(format, options));
     let result = command.arg(output).output();
     let _ = fs::remove_file(&temporary_audio);
     let _ = fs::remove_file(&metadata);
@@ -388,6 +365,42 @@ fn run_ffmpeg(
         ));
     }
     Ok(())
+}
+
+fn encoding_arguments(format: ExportFormat, options: &ExportOptions) -> Vec<String> {
+    let mut arguments = Vec::new();
+    if matches!(format, ExportFormat::M4b | ExportFormat::Opus) {
+        arguments.extend([
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            options.channels.to_string(),
+        ]);
+    }
+    match format {
+        ExportFormat::Mp3 => arguments.extend([
+            "-c:a".into(),
+            "libmp3lame".into(),
+            "-q:a".into(),
+            "2".into(),
+        ]),
+        ExportFormat::Opus => {
+            arguments.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "96k".into()])
+        }
+        ExportFormat::Flac => arguments.extend(["-c:a".into(), "flac".into()]),
+        ExportFormat::M4b => arguments.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "128k".into(),
+            "-f".into(),
+            "ipod".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+        ]),
+        ExportFormat::Wav => unreachable!("WAV export does not invoke ffmpeg"),
+    }
+    arguments
 }
 
 pub fn ffmetadata(markers: &[ChapterMarker]) -> String {
@@ -641,6 +654,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("input audio file"));
+    }
+
+    #[test]
+    fn m4b_and_opus_encoding_forces_48_khz_and_configured_channels() {
+        let options = ExportOptions {
+            channels: 1,
+            ..ExportOptions::default()
+        };
+        for format in [ExportFormat::M4b, ExportFormat::Opus] {
+            let arguments = encoding_arguments(format, &options);
+            assert!(arguments.windows(2).any(|pair| pair == ["-ar", "48000"]));
+            assert!(arguments.windows(2).any(|pair| pair == ["-ac", "1"]));
+            let rate = arguments
+                .iter()
+                .position(|argument| argument == "-ar")
+                .unwrap();
+            let codec = arguments
+                .iter()
+                .position(|argument| argument == "-c:a")
+                .unwrap();
+            assert!(
+                rate < codec,
+                "resampling must follow loudnorm and precede encoding"
+            );
+        }
     }
 
     #[test]

@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use meais_books::audiobook::voice_training::{
-    dataset_needs_preparation, prepare_voice_dataset, register_voice_lora_in_mdl_store,
-    VoicePrepareRequest,
+    dataset_needs_preparation, default_tts_model_for_language, prepare_voice_dataset,
+    register_voice_lora_in_mdl_store, VoicePrepareRequest, DEFAULT_BASE_MODEL,
+    DEFAULT_RUSSIAN_TTS_MODEL,
 };
 use meais_core::gpu_lock::GpuLock;
 use meais_core::mdl::types::{validate_model_id, ModelKind, MODEL_DESCRIPTOR_FILE};
@@ -18,7 +19,8 @@ use serde_json::{json, Value};
 use super::python_worker_spec;
 use crate::output::emit;
 
-pub const DEFAULT_VOICE_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-0.6b-base";
+pub const DEFAULT_VOICE_TTS_MODEL: &str = DEFAULT_RUSSIAN_TTS_MODEL;
+pub const DEFAULT_NON_RUSSIAN_TTS_MODEL: &str = DEFAULT_BASE_MODEL;
 pub const DEFAULT_VOICE_ASR_MODEL: &str = "mirror-qwen3-asr-0.6b";
 
 #[derive(Debug, Args)]
@@ -56,10 +58,13 @@ pub enum VoicesCommand {
         notes: Option<String>,
         #[arg(long, help = "Prepared dataset directory or raw audio file/folder")]
         dataset: PathBuf,
-        #[arg(long, default_value = DEFAULT_VOICE_TTS_MODEL)]
-        base_model: String,
-        #[arg(long, default_value_t = 100)]
-        steps: u32,
+        #[arg(long)]
+        base_model: Option<String>,
+        #[arg(
+            long,
+            help = "Training clip steps; defaults to at least 512 optimizer updates"
+        )]
+        steps: Option<u32>,
         #[arg(long, default_value = "ru")]
         language: String,
         #[arg(long)]
@@ -109,6 +114,18 @@ pub async fn run(args: VoicesArgs, paths: &MeaisPaths, json_output: bool) -> Res
             auto_prepare,
             asr_model,
         } => {
+            let base_model = base_model.unwrap_or_else(|| {
+                let preferred = default_tts_model_for_language(&language);
+                if preferred == DEFAULT_VOICE_TTS_MODEL
+                    && ModelStore::new(paths.models())
+                        .read_model(preferred)
+                        .is_err()
+                {
+                    DEFAULT_NON_RUSSIAN_TTS_MODEL.into()
+                } else {
+                    preferred.into()
+                }
+            });
             train(
                 paths,
                 TrainOptions {
@@ -192,7 +209,7 @@ struct TrainOptions {
     notes: Option<String>,
     dataset: PathBuf,
     base_model: String,
-    steps: u32,
+    steps: Option<u32>,
     language: String,
     auto_prepare: bool,
     asr_model: String,
@@ -203,7 +220,7 @@ async fn train(paths: &MeaisPaths, options: TrainOptions, json_output: bool) -> 
     if options.name.trim().is_empty() {
         anyhow::bail!("--name must not be empty");
     }
-    if options.steps == 0 {
+    if options.steps == Some(0) {
         anyhow::bail!("--steps must be at least 1");
     }
     if !options.dataset.exists() {
@@ -274,7 +291,7 @@ async fn train(paths: &MeaisPaths, options: TrainOptions, json_output: bool) -> 
             "models_dir": paths.models().to_string_lossy().into_owned(),
             "base_model_id": options.base_model,
             "model_id": options.base_model,
-            "steps": options.steps,
+            "steps": options.steps.unwrap_or(0),
             "language": options.language,
         }),
         parameters: Default::default(),
@@ -314,7 +331,7 @@ async fn train(paths: &MeaisPaths, options: TrainOptions, json_output: bool) -> 
     let steps_completed = output
         .get("steps_completed")
         .and_then(Value::as_u64)
-        .unwrap_or(u64::from(options.steps));
+        .unwrap_or_else(|| options.steps.map_or(0, u64::from));
     let final_loss = output.get("final_loss").and_then(Value::as_f64);
 
     let human = format!(

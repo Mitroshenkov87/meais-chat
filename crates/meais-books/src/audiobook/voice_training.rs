@@ -18,6 +18,53 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_BASE_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-base";
+pub const DEFAULT_RUSSIAN_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf";
+pub const DEFAULT_ACCENTOR_MODEL: &str = "mirror-ruaccent-accentuator";
+
+pub fn is_russian_language(language: &str) -> bool {
+    language
+        .split(['-', '_'])
+        .next()
+        .is_some_and(|language| language.eq_ignore_ascii_case("ru"))
+}
+
+pub fn default_tts_model_for_language(language: &str) -> &'static str {
+    if is_russian_language(language) {
+        DEFAULT_RUSSIAN_TTS_MODEL
+    } else {
+        DEFAULT_BASE_MODEL
+    }
+}
+
+pub fn select_voice_tts_model(
+    language: &str,
+    requested: Option<&str>,
+    voice_base_model: Option<&str>,
+    russian_stress_available: bool,
+) -> Result<String> {
+    let requested = requested.filter(|model| !model.trim().is_empty());
+    let voice_base_model = voice_base_model.filter(|model| !model.trim().is_empty());
+    if let Some(base_model) = voice_base_model {
+        if let Some(requested) = requested {
+            if requested != base_model {
+                return Err(BooksError::invalid_input(
+                    "voice LoRA/base model mismatch",
+                    format!(
+                        "the selected voice LoRA requires base model `{base_model}`, but `{requested}` was selected; omit --tts-model to use the matching base model"
+                    ),
+                ));
+            }
+        }
+        return Ok(base_model.to_owned());
+    }
+    Ok(requested.map(str::to_owned).unwrap_or_else(|| {
+        if is_russian_language(language) && !russian_stress_available {
+            DEFAULT_BASE_MODEL.to_owned()
+        } else {
+            default_tts_model_for_language(language).to_owned()
+        }
+    }))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,10 +87,10 @@ impl Default for VoiceTrainingConfig {
         Self {
             voice_name: String::new(),
             dataset_dir: PathBuf::new(),
-            base_model_id: DEFAULT_BASE_MODEL.into(),
+            base_model_id: DEFAULT_RUSSIAN_TTS_MODEL.into(),
             rank: 32,
             alpha: 128,
-            lr: 2e-6,
+            lr: 1e-5,
             epochs: 2,
             batch_size: 1,
             grad_accum: 8,
@@ -786,6 +833,39 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn tts_defaults_are_language_aware_and_lora_bases_are_enforced() {
+        assert_eq!(
+            default_tts_model_for_language("ru-RU"),
+            "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf"
+        );
+        assert_eq!(
+            default_tts_model_for_language("en"),
+            "mirror-qwen3-tts-12hz-1.7b-base"
+        );
+        assert!(!default_tts_model_for_language("ru").contains("0.6b"));
+        assert!(!default_tts_model_for_language("de").contains("0.6b"));
+        assert_eq!(VoiceTrainingConfig::default().lr, 1e-5);
+        assert_eq!(
+            select_voice_tts_model("ru", None, None, false).unwrap(),
+            DEFAULT_BASE_MODEL
+        );
+        assert_eq!(
+            select_voice_tts_model("ru", None, Some("mirror-qwen3-tts-12hz-1.7b-base"), true,)
+                .unwrap(),
+            DEFAULT_BASE_MODEL
+        );
+        let error = select_voice_tts_model(
+            "ru",
+            Some(DEFAULT_RUSSIAN_TTS_MODEL),
+            Some(DEFAULT_BASE_MODEL),
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("voice LoRA/base model mismatch"));
+        assert!(error.to_string().contains(DEFAULT_BASE_MODEL));
+    }
+
+    #[test]
     fn dry_run_manifest_is_deterministic_and_complete() {
         let directory = std::env::temp_dir().join(format!("meais-training-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
@@ -817,7 +897,7 @@ mod tests {
         assert_eq!(first.clips[0].audio.file_stem().unwrap(), "a");
         assert_eq!(first.total_minutes, 0.03);
         assert_eq!(first.optimizer_steps, 2);
-        assert_eq!(first.needed_models, vec![DEFAULT_BASE_MODEL]);
+        assert_eq!(first.needed_models, vec![DEFAULT_RUSSIAN_TTS_MODEL]);
         assert!(first.vram_estimate_gb > 4.0);
         assert_eq!(voice_id(" Test Voice! "), "test-voice");
         fs::remove_dir_all(directory).unwrap();
@@ -940,6 +1020,14 @@ mod tests {
             meais_core::mdl::types::ModelKind::Lora
         );
         assert_eq!(listed[0].descriptor.files.len(), 3);
+        assert_eq!(
+            listed[0]
+                .descriptor
+                .metadata
+                .get("base_model")
+                .and_then(|value| value.as_str()),
+            Some(DEFAULT_BASE_MODEL)
+        );
         for file in &listed[0].descriptor.files {
             let path = installed_dir.join(&file.path);
             let bytes = fs::read(&path).unwrap();

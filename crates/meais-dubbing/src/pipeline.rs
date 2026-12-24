@@ -6,6 +6,10 @@ use std::{
     sync::Arc,
 };
 
+use meais_books::audiobook::{
+    russian::{from_plus, normalize_explicit_stress, preserve_user_stress, StressDictionary},
+    voice_training::{is_russian_language, DEFAULT_ACCENTOR_MODEL},
+};
 use meais_chat_engine::CancellationToken;
 use meais_core::{
     mdl::LicenseInfo,
@@ -18,8 +22,8 @@ use crate::{
     cleanup::cleanup_intermediate_audio,
     config::{DubbingJobConfig, SubtitleFormat, TimeStretchMode},
     media::{
-        audio_extraction_command, inspect_media, mkv_mux_command, run_command, stem_mix_command,
-        CommandSpec, MediaProbeResult,
+        audio_extraction_command, inspect_media, mix_dialogue_windows_command, mkv_mux_command,
+        run_command, stem_mix_command, CommandSpec, MediaProbeResult,
     },
     script::ScriptLine,
     segments::{
@@ -27,11 +31,11 @@ use crate::{
         ReferenceClipSelector, SpeakerId,
     },
     state::{DubbingJobState, DubbingProgressEvent, PipelineStage, StageArtifacts, StageStatus},
-    timefit::{plan_timefit, time_stretch_command},
+    timefit::{plan_timefit, time_fit_audio_command},
     translate::DubbingTranslator,
     worker::{
-        AsrDiarizeRequest, DubbingWorkerBridge, StemSeparateRequest, SynthesizeTtsRequest,
-        TimeStretchAlignRequest,
+        AccentuateRequest, AsrDiarizeRequest, DubbingWorkerBridge, StemSeparateRequest,
+        SynthesizeTtsRequest, TimeStretchAlignRequest,
     },
     DubbingError, Result,
 };
@@ -344,6 +348,7 @@ impl DubbingPipeline {
             .asr_diarize(
                 AsrDiarizeRequest {
                     asr_model_id: state.config.models.asr.clone(),
+                    forced_aligner_model_id: state.config.models.forced_aligner.clone(),
                     diarization_model_id: state.config.models.diarization.clone(),
                     vocals_path: vocals,
                     work_dir: state.config.work_dir.join("reference-clips"),
@@ -364,15 +369,20 @@ impl DubbingPipeline {
         cancellation: CancellationToken,
     ) -> Result<StageArtifacts> {
         let transcript = required_transcript(state)?;
-        let translated_segments = self
+        let mut translated_segments = self
             .translator
             .translate_with_model(
                 transcript,
                 &state.config.target_language,
                 &state.config.models.translation,
-                cancellation,
+                cancellation.clone(),
             )
             .await?;
+        if state.config.russian_stress && is_russian_language(state.config.target_language.as_str())
+        {
+            accentuate_translations(&self.worker, &mut translated_segments, cancellation.clone())
+                .await;
+        }
         for segment in &translated_segments {
             segment.validate()?;
         }
@@ -462,6 +472,7 @@ impl DubbingPipeline {
                         output_path: output_dir
                             .join(format!("{}.flac", translated.source_segment_id)),
                         time_fit: state.config.time_fit,
+                        media_duration_ms: Some(required_probe(state)?.duration_ms),
                     },
                     cancellation.clone(),
                 )
@@ -514,9 +525,14 @@ impl DubbingPipeline {
                 })?;
             durations.insert(index + 1, audio.natural_duration_ms as f64 / 1_000.0);
         }
-        let total_sec = required_probe(state)
-            .ok()
-            .map(|probe| probe.duration_ms as f64 / 1_000.0);
+        let media_duration_ms = required_probe(state)?.duration_ms;
+        if media_duration_ms == 0 {
+            return Err(DubbingError::invalid_input(
+                "time alignment",
+                "source media duration must be positive",
+            ));
+        }
+        let total_sec = Some(media_duration_ms as f64 / 1_000.0);
         let plan = plan_timefit(&script, &durations, &state.config.time_fit, total_sec)?;
         let mut aligned_segments = Vec::with_capacity(translated.len());
         for (index, translated) in translated.iter().enumerate() {
@@ -528,7 +544,11 @@ impl DubbingPipeline {
                 DubbingError::InvalidState(format!("line {} has no time-fit placement", index + 1))
             })?;
             let output = output_dir.join(format!("{}.flac", translated.source_segment_id));
-            if (placed.stretch_rate - 1.0).abs() < 0.001 {
+            let placed_duration = placed.end_sec - placed.start_sec;
+            let fitted_natural_duration = placed.natural_duration_sec / placed.stretch_rate;
+            if (placed.stretch_rate - 1.0).abs() < 0.001
+                && placed_duration + 0.001 >= fitted_natural_duration
+            {
                 tokio::fs::copy(&synthesized.audio_path, &output)
                     .await
                     .map_err(|error| {
@@ -542,18 +562,21 @@ impl DubbingPipeline {
                         )
                     })?;
             } else {
-                let command = time_stretch_command(
+                let command = time_fit_audio_command(
                     self.ffmpeg.clone(),
                     &synthesized.audio_path,
                     &output,
                     placed.stretch_rate,
+                    placed_duration,
                 )?;
                 run_command(command, cancellation.clone()).await?;
             }
-            let start_ms = (placed.start_sec * 1_000.0).round().max(0.0) as u64;
-            let end_ms = (placed.end_sec * 1_000.0)
+            let start_ms = ((placed.start_sec * 1_000.0).round().max(0.0) as u64)
+                .min(media_duration_ms.saturating_sub(1));
+            let end_ms = ((placed.end_sec * 1_000.0)
                 .round()
-                .max(start_ms as f64 + 1.0) as u64;
+                .max(start_ms as f64 + 1.0) as u64)
+                .min(media_duration_ms);
             let segment = AlignedSegment {
                 source_segment_id: translated.source_segment_id,
                 speaker: translated.speaker.clone(),
@@ -605,21 +628,28 @@ impl DubbingPipeline {
             )?;
             run_command(mix, cancellation).await?;
         } else {
-            if cancellation.is_cancelled() {
-                return Err(DubbingError::Cancelled);
-            }
-            tokio::fs::copy(&dubbed_dialogue, &mixed_audio)
-                .await
-                .map_err(|error| {
-                    DubbingError::io(
-                        format!(
-                            "copying {} to {}",
-                            dubbed_dialogue.display(),
-                            mixed_audio.display()
-                        ),
-                        error,
+            let source_audio = required_artifacts(state, PipelineStage::ExtractAudio)?
+                .source_audio
+                .clone()
+                .ok_or_else(|| missing_artifact("extracted source audio"))?;
+            let windows = aligned
+                .iter()
+                .map(|segment| {
+                    crate::audio::DialogueMixWindow::new(
+                        segment.start_ms as f64 / 1_000.0,
+                        segment.end_ms as f64 / 1_000.0,
                     )
-                })?;
+                })
+                .collect::<Vec<_>>();
+            let mix = mix_dialogue_windows_command(
+                self.ffmpeg.clone(),
+                source_audio,
+                aligned,
+                &windows,
+                &mixed_audio,
+                state.config.mix,
+            )?;
+            run_command(mix, cancellation).await?;
         }
         Ok(StageArtifacts {
             dubbed_dialogue: Some(dubbed_dialogue),
@@ -727,6 +757,44 @@ impl DubbingPipeline {
     }
 }
 
+async fn accentuate_translations(
+    worker: &DubbingWorkerBridge,
+    segments: &mut [crate::segments::TranslatedSegment],
+    cancellation: CancellationToken,
+) {
+    let dictionary = StressDictionary::russian_defaults();
+    let mut use_neural_stress = true;
+    for segment in segments {
+        if use_neural_stress {
+            match worker
+                .accentuate(
+                    AccentuateRequest {
+                        model_id: DEFAULT_ACCENTOR_MODEL.into(),
+                        text: segment.translated_text.clone(),
+                    },
+                    cancellation.clone(),
+                )
+                .await
+            {
+                Ok(response) => {
+                    segment.translated_text =
+                        preserve_user_stress(&segment.translated_text, &response.accentuated_text);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "RUAccent is unavailable; using the Russian stress dictionary: {error}"
+                    );
+                    use_neural_stress = false;
+                }
+            }
+        }
+        segment.translated_text = from_plus(&normalize_explicit_stress(
+            &dictionary.apply_stress(&segment.translated_text),
+        ));
+    }
+}
+
 fn emit(progress: Option<&ProgressCallback>, event: DubbingProgressEvent) {
     if let Some(progress) = progress {
         progress(event);
@@ -808,12 +876,7 @@ fn dialogue_timeline_command(
     for segment in segments {
         segment.validate()?;
     }
-    let duration_ms = segments
-        .iter()
-        .map(|segment| segment.end_ms)
-        .max()
-        .unwrap_or(0)
-        .max(source_duration_ms);
+    let duration_ms = source_duration_ms;
     if duration_ms == 0 {
         return Err(DubbingError::invalid_input(
             "dialogue timeline",
@@ -883,10 +946,13 @@ mod tests {
     use meais_core::{gpu_lock::GpuLock, worker::WorkerSpec};
     use uuid::Uuid;
 
-    use super::{dialogue_timeline_command, sha256_file, DubbingPipeline, DEFAULT_CHECKPOINT_FILE};
+    use super::{
+        dialogue_timeline_command, select_reference_clip, sha256_file, DubbingPipeline,
+        DEFAULT_CHECKPOINT_FILE,
+    };
     use crate::{
         config::{DubbingJobConfig, LanguageCode},
-        segments::{AlignedSegment, SpeakerId},
+        segments::{AlignedSegment, DiarizedTranscript, ReferenceClip, SpeakerId, SpeakerProfile},
         state::{DubbingJobState, PipelineStage},
         translate::DubbingTranslator,
         worker::DubbingWorkerBridge,
@@ -933,8 +999,44 @@ mod tests {
         assert!(filter.contains("adelay=4000:all=1"));
         assert!(filter.contains("amix=inputs=2"));
         assert!(filter.contains("apad=whole_dur=8.000"));
+        assert!(filter.contains("atrim=duration=8.000"));
         assert_eq!(args.last().map(AsRef::as_ref), Some("dialogue.flac"));
         assert!(args.windows(2).any(|pair| pair == ["-c:a", "flac"]));
+    }
+
+    #[test]
+    fn synthesis_reference_selection_is_speaker_specific() {
+        let speaker_a = SpeakerId::new("speaker-a").expect("speaker");
+        let speaker_b = SpeakerId::new("speaker-b").expect("speaker");
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        let mut profile_a = SpeakerProfile::new(speaker_a.clone());
+        profile_a.reference_clips.push(ReferenceClip {
+            path: "actor-a.flac".into(),
+            source_segment_id: id_a,
+            duration_ms: 4_000,
+            quality_score: 0.9,
+        });
+        let mut profile_b = SpeakerProfile::new(speaker_b.clone());
+        profile_b.reference_clips.push(ReferenceClip {
+            path: "actor-b.flac".into(),
+            source_segment_id: id_b,
+            duration_ms: 4_000,
+            quality_score: 0.9,
+        });
+        let transcript = DiarizedTranscript {
+            source_language: None,
+            speakers: vec![profile_a, profile_b],
+            segments: Vec::new(),
+        };
+        assert_eq!(
+            select_reference_clip(&transcript, &speaker_a).unwrap().path,
+            PathBuf::from("actor-a.flac")
+        );
+        assert_eq!(
+            select_reference_clip(&transcript, &speaker_b).unwrap().path,
+            PathBuf::from("actor-b.flac")
+        );
     }
 
     #[test]
@@ -946,6 +1048,94 @@ mod tests {
             sha256_file(&path).expect("hash"),
             "41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fallback_mix_uses_original_bed_and_loudness_normalization() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let work = directory.path().join("work");
+        fs::create_dir_all(&work).expect("work directory");
+        let config = DubbingJobConfig::new(
+            directory.path().join("input.mkv"),
+            directory.path().join("output.mkv"),
+            work.clone(),
+            LanguageCode::new("ru").expect("language"),
+        );
+        let mut state = DubbingJobState::new(config).expect("checkpoint");
+        for stage in PIPELINE_STAGES.iter().copied() {
+            state.begin_stage(stage).expect("start stage");
+            state
+                .complete_stage(stage, StageArtifacts::default())
+                .expect("complete stage");
+            if stage == PipelineStage::TimeStretchAlign {
+                break;
+            }
+        }
+        let probe = crate::media::parse_ffprobe_json(
+            r#"{"format":{"duration":"8.0"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2}]}"#,
+        )
+        .expect("probe");
+        state
+            .stages
+            .iter_mut()
+            .find(|record| record.stage == PipelineStage::Probe)
+            .expect("probe stage")
+            .artifacts
+            .probe = Some(probe);
+        let source_audio = work.join("source-audio.flac");
+        fs::write(&source_audio, "source").expect("source audio");
+        state
+            .stages
+            .iter_mut()
+            .find(|record| record.stage == PipelineStage::ExtractAudio)
+            .expect("extract stage")
+            .artifacts
+            .source_audio = Some(source_audio.clone());
+        let mut segment = aligned(Uuid::new_v4(), 1_000, 2_000);
+        segment.audio_path = work.join("line.flac");
+        fs::write(&segment.audio_path, "line").expect("dialogue audio");
+        state
+            .stages
+            .iter_mut()
+            .find(|record| record.stage == PipelineStage::TimeStretchAlign)
+            .expect("alignment stage")
+            .artifacts
+            .aligned_segments = vec![segment];
+        let ffmpeg = work.join("fake-ffmpeg");
+        let arguments = work.join("ffmpeg-arguments.txt");
+        fs::write(
+            &ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '---' \"$@\" >> '{}'\nfor argument in \"$@\"; do last=\"$argument\"; done\n: > \"$last\"\n",
+                arguments.display()
+            ),
+        )
+        .expect("fake ffmpeg");
+        let mut permissions = fs::metadata(&ffmpeg).expect("metadata").permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&ffmpeg, permissions).expect("permissions");
+        let pipeline = DubbingPipeline::new(
+            DubbingTranslator::local("http://127.0.0.1:1"),
+            DubbingWorkerBridge::new(
+                WorkerSpec::new("worker-that-must-not-start"),
+                GpuLock::new(directory.path().join("gpu.lock")),
+            ),
+        )
+        .with_media_programs("ffprobe-must-not-run", ffmpeg);
+        pipeline
+            .mix_audio(&state, CancellationToken::new())
+            .await
+            .expect("fallback mix");
+        let executed = fs::read_to_string(arguments).expect("arguments");
+        assert_eq!(executed.lines().filter(|line| *line == "---").count(), 2);
+        assert!(executed.contains(source_audio.to_string_lossy().as_ref()));
+        assert!(executed.contains("loudnorm=I=-16:TP=-1.5:LRA=11"));
+        assert!(executed.contains("volume="));
+        assert!(executed.contains("adelay=1000:all=1"));
     }
 
     #[cfg(unix)]

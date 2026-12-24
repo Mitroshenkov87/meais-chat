@@ -22,9 +22,20 @@ use crate::{
     segments::{
         AlignedSegment, DiarizedTranscript, ReferenceClip, SynthesizedSegment, TranslatedSegment,
     },
-    timefit::{run_time_stretch, time_stretch_command},
+    timefit::{run_time_stretch, time_fit_audio_command},
     DubbingError, Result,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccentuateRequest {
+    pub model_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccentuateResponse {
+    pub accentuated_text: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StemSeparateRequest {
@@ -58,6 +69,7 @@ pub struct TranslateResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsrDiarizeRequest {
     pub asr_model_id: String,
+    pub forced_aligner_model_id: String,
     pub diarization_model_id: String,
     pub vocals_path: PathBuf,
     pub work_dir: PathBuf,
@@ -90,6 +102,8 @@ pub struct TimeStretchAlignRequest {
     pub synthesized: SynthesizedSegment,
     pub output_path: PathBuf,
     pub time_fit: TimeFitConfig,
+    #[serde(default)]
+    pub media_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,6 +200,27 @@ impl DubbingWorkerBridge {
         Ok(response)
     }
 
+    pub async fn accentuate(
+        &self,
+        request: AccentuateRequest,
+        cancellation: CancellationToken,
+    ) -> Result<AccentuateResponse> {
+        validate_model_id(&request.model_id)?;
+        if request.text.trim().is_empty() {
+            return Err(DubbingError::invalid_input(
+                "Russian accentuation",
+                "text must not be empty",
+            ));
+        }
+        self.execute(
+            "books.accentuate",
+            &request.model_id,
+            &request,
+            cancellation,
+        )
+        .await
+    }
+
     pub async fn translate(
         &self,
         request: TranslateRequest,
@@ -220,6 +255,7 @@ impl DubbingWorkerBridge {
         cancellation: CancellationToken,
     ) -> Result<AsrDiarizeResponse> {
         validate_model_id(&request.asr_model_id)?;
+        validate_model_id(&request.forced_aligner_model_id)?;
         validate_model_id(&request.diarization_model_id)?;
         validate_path("ASR input", &request.vocals_path)?;
         validate_path("ASR working directory", &request.work_dir)?;
@@ -228,6 +264,10 @@ impl DubbingWorkerBridge {
         parameters.insert(
             "diarization_model_id".into(),
             Value::String(request.diarization_model_id.clone()),
+        );
+        parameters.insert(
+            "forced_aligner_model_id".into(),
+            Value::String(request.forced_aligner_model_id.clone()),
         );
         let mut response: AsrDiarizeResponse = self
             .execute_with_parameters("asr_diarize", &model_id, &request, parameters, cancellation)
@@ -318,7 +358,15 @@ impl DubbingWorkerBridge {
                     "synthesized audio must have positive duration",
                 ));
             }
-            let target_duration_sec = request.translated.duration_ms() as f64 / 1_000.0;
+            let media_end_ms = request.media_duration_ms.unwrap_or(u64::MAX);
+            let slot_end_ms = request.translated.end_ms.min(media_end_ms);
+            if slot_end_ms <= request.translated.start_ms {
+                return Err(DubbingError::invalid_input(
+                    "time alignment",
+                    "the segment starts at or beyond the source media duration",
+                ));
+            }
+            let target_duration_sec = (slot_end_ms - request.translated.start_ms) as f64 / 1_000.0;
             let stretch_rate = (input_duration_sec / target_duration_sec).clamp(
                 f64::from(request.time_fit.min_rate),
                 f64::from(request.time_fit.max_rate),
@@ -330,11 +378,15 @@ impl DubbingWorkerBridge {
             Some(ffmpeg) => ffmpeg.clone(),
             None => ensure_ffmpeg(cancellation.clone()).await?,
         };
-        let command = time_stretch_command(
+        let media_end_ms = request.media_duration_ms.unwrap_or(u64::MAX);
+        let slot_end_ms = request.translated.end_ms.min(media_end_ms);
+        let maximum_duration_sec = (slot_end_ms - request.translated.start_ms) as f64 / 1_000.0;
+        let command = time_fit_audio_command(
             ffmpeg,
             &request.synthesized.audio_path,
             &request.output_path,
             stretch_rate,
+            maximum_duration_sec,
         )?;
         run_time_stretch(command, cancellation.clone()).await?;
         let output_path = request.output_path.clone();
@@ -346,7 +398,8 @@ impl DubbingWorkerBridge {
             .checked_add(duration_ms)
             .ok_or_else(|| {
                 DubbingError::invalid_input("time alignment", "aligned segment end overflows")
-            })?;
+            })?
+            .min(media_end_ms);
         let response = TimeStretchAlignResponse {
             segment: AlignedSegment {
                 source_segment_id: request.translated.source_segment_id,
@@ -648,6 +701,7 @@ mod tests {
             },
             output_path: "aligned.wav".into(),
             time_fit: TimeFitConfig::default(),
+            media_duration_ms: None,
         };
         let value = serde_json::to_value(alignment).expect("alignment JSON");
         assert_eq!(value["time_fit"]["min_rate"], 0.75);
@@ -697,6 +751,7 @@ mod tests {
                     },
                     output_path: output,
                     time_fit,
+                    media_duration_ms: None,
                 },
                 CancellationToken::new(),
             )
@@ -794,7 +849,7 @@ mod tests {
             silence_padding_ms: 80,
         };
         for (target_duration_ms, expected_rate, expected_duration_ms) in
-            [(100, 1.25, 800), (10_000, 0.75, 1_333)]
+            [(100, 1.25, 100), (10_000, 0.75, 1_333)]
         {
             let (_directory, response, audio) =
                 align_tone(target_duration_ms, time_fit, ffmpeg.clone()).await;

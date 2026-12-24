@@ -30,21 +30,7 @@ pub fn to_plus(text: &str) -> String {
 }
 
 pub fn from_plus(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character == '+'
-            && characters
-                .peek()
-                .is_some_and(|next| is_russian_vowel(*next))
-        {
-            output.push(characters.next().expect("a following vowel was checked"));
-            output.push(STRESS_ACUTE);
-        } else {
-            output.push(character);
-        }
-    }
-    output
+    map_word_tokens(text, token_to_acute)
 }
 
 pub fn strip_stress(text: &str) -> String {
@@ -77,19 +63,42 @@ fn has_stress(token: &str) -> bool {
 }
 
 fn token_to_acute(token: &str) -> String {
-    if token.contains(STRESS_ACUTE) {
+    if token.contains(STRESS_ACUTE)
+        || token.chars().filter(|character| *character == '+').count() != 1
+    {
         return token.to_owned();
     }
-    let normalized = normalize_stress_token(token);
-    let mut output = String::with_capacity(normalized.len());
-    let mut characters = normalized.chars().peekable();
-    while let Some(character) = characters.next() {
-        if is_russian_vowel(character) && characters.peek() == Some(&'+') {
-            characters.next();
-            output.push(character);
+    let plus_index = token
+        .chars()
+        .position(|character| character == '+')
+        .unwrap_or(0);
+    let following = token.chars().nth(plus_index + 1);
+    let plain: Vec<char> = token
+        .chars()
+        .filter(|character| *character != '+')
+        .collect();
+    let plain_before_plus = token
+        .chars()
+        .take(plus_index)
+        .filter(|character| *character != '+')
+        .count();
+    let stressed = if following.is_some_and(is_russian_vowel) {
+        Some(plain_before_plus)
+    } else {
+        (0..plain_before_plus).rev().find(|index| {
+            plain
+                .get(*index)
+                .is_some_and(|character| is_russian_vowel(*character))
+        })
+    };
+    let Some(stressed) = stressed.filter(|index| *index < plain.len()) else {
+        return token.to_owned();
+    };
+    let mut output = String::with_capacity(token.len());
+    for (index, character) in plain.into_iter().enumerate() {
+        output.push(character);
+        if index == stressed {
             output.push(STRESS_ACUTE);
-        } else if character != '+' {
-            output.push(character);
         }
     }
     output
@@ -584,6 +593,7 @@ mod tests {
     fn stress_notation_converts_both_ways() {
         assert_eq!(to_plus("замо\u{301}к и молоко\u{301}"), "зам+ок и молок+о");
         assert_eq!(from_plus("зам+ок, C++ и +мир"), "замо\u{301}к, C++ и +мир");
+        assert_eq!(from_plus("молоко+"), "молоко\u{301}");
         assert_eq!(strip_stress("за+мо\u{301}к"), "замок");
         assert_eq!(strip_stress("C++ и +окно"), "C++ и окно");
     }

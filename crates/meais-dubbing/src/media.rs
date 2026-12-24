@@ -359,8 +359,9 @@ pub fn mkv_mux_command(
             "the dubbed audio title must not be empty",
         ));
     }
-    let dubbed_audio_index = probe.audio_streams.len();
+    let original_audio_count = probe.audio_streams.len();
     let dubbed_subtitle_index = probe.subtitle_streams.len();
+    let duration = format!("{:.3}", probe.duration_ms as f64 / 1_000.0);
     let mut command = CommandSpec::new(program);
     command.argv = vec![
         "-nostdin".into(),
@@ -374,9 +375,9 @@ pub fn mkv_mux_command(
         "-map".into(),
         "0:v".into(),
         "-map".into(),
-        "0:a?".into(),
-        "-map".into(),
         "1:a:0".into(),
+        "-map".into(),
+        "0:a?".into(),
         "-map".into(),
         "0:s?".into(),
         "-map".into(),
@@ -389,24 +390,37 @@ pub fn mkv_mux_command(
         "copy".into(),
         "-c:a".into(),
         "copy".into(),
-        format!("-c:a:{dubbed_audio_index}").into(),
+        "-c:a:0".into(),
         "flac".into(),
         "-c:s".into(),
         "copy".into(),
         format!("-c:s:{dubbed_subtitle_index}").into(),
         subtitle_format.ffmpeg_codec().into(),
-        format!("-metadata:s:a:{dubbed_audio_index}").into(),
+        "-metadata:s:a:0".into(),
         format!("language={}", target_language.as_str()).into(),
-        format!("-metadata:s:a:{dubbed_audio_index}").into(),
+        "-metadata:s:a:0".into(),
         format!("title={dubbed_audio_title}").into(),
-        format!("-disposition:a:{dubbed_audio_index}").into(),
-        "0".into(),
+        "-disposition:a:0".into(),
+        "default".into(),
         format!("-metadata:s:s:{dubbed_subtitle_index}").into(),
         format!("language={}", target_language.as_str()).into(),
         format!("-metadata:s:s:{dubbed_subtitle_index}").into(),
-        format!("title=Dubbed {dubbed_audio_title}").into(),
-        output.as_ref().as_os_str().into(),
+        format!("title={dubbed_audio_title}").into(),
     ];
+    for index in 0..original_audio_count {
+        let output_index = index + 1;
+        command.argv.extend([
+            format!("-metadata:s:a:{output_index}").into(),
+            "title=Original".into(),
+            format!("-disposition:a:{output_index}").into(),
+            "0".into(),
+        ]);
+    }
+    command.argv.extend([
+        "-t".into(),
+        duration.into(),
+        output.as_ref().as_os_str().into(),
+    ]);
     Ok(command)
 }
 
@@ -519,18 +533,13 @@ pub fn mix_dialogue_windows_command(
     segments: &[AlignedSegment],
     windows: &[DialogueMixWindow],
     output: impl AsRef<Path>,
-    ducking_db: f32,
+    mix: MixConfig,
 ) -> Result<CommandSpec> {
+    mix.validate()?;
     if segments.is_empty() {
         return Err(DubbingError::invalid_input(
             "dialogue mixing",
             "at least one aligned segment is required",
-        ));
-    }
-    if !ducking_db.is_finite() || !(0.0..=36.0).contains(&ducking_db) {
-        return Err(DubbingError::invalid_input(
-            "dialogue mixing",
-            "ducking must be between 0 and 36 dB",
         ));
     }
     for segment in segments {
@@ -561,7 +570,7 @@ pub fn mix_dialogue_windows_command(
     let activity = terms.iter().fold("0".to_owned(), |current, term| {
         format!("max({current},{term})")
     });
-    let duck = 10_f64.powf(-f64::from(ducking_db) / 20.0);
+    let duck = 10_f64.powf(-f64::from(mix.ducking_db) / 20.0);
     let expression = format!("1-(1-{duck:.6})*{activity}").replace(',', "\\,");
     let mut command = CommandSpec::new(program);
     command.argv.extend([
@@ -589,8 +598,9 @@ pub fn mix_dialogue_windows_command(
         filter.push_str(&format!("[d{index}]"));
     }
     filter.push_str(&format!(
-        "amix=inputs={}:duration=first:normalize=0,alimiter=limit=0.98[output]",
-        segments.len() + 1
+        "amix=inputs={}:duration=first:normalize=0,alimiter=limit=0.98,loudnorm=I={}:TP=-1.5:LRA=11[output]",
+        segments.len() + 1,
+        mix.target_lufs
     ));
     command.argv.extend([
         "-filter_complex".into(),
@@ -624,7 +634,8 @@ pub fn mux_dub_command(
             "the audio title must not be empty",
         ));
     }
-    let dub_index = probe.audio_streams.len();
+    let original_audio_count = probe.audio_streams.len();
+    let duration = format!("{:.3}", probe.duration_ms as f64 / 1_000.0);
     let mut command = CommandSpec::new(program);
     command.argv = vec![
         "-nostdin".into(),
@@ -634,30 +645,44 @@ pub fn mux_dub_command(
         "-i".into(),
         dubbed_audio.as_ref().as_os_str().into(),
         "-map".into(),
-        "0".into(),
+        "0:v".into(),
         "-map".into(),
         "1:a:0".into(),
+        "-map".into(),
+        "0:a?".into(),
+        "-map".into(),
+        "0:s?".into(),
         "-map_metadata".into(),
         "0".into(),
-        "-c".into(),
+        "-c:v".into(),
         "copy".into(),
-        format!("-c:a:{dub_index}").into(),
+        "-c:a".into(),
+        "copy".into(),
+        "-c:a:0".into(),
         "flac".into(),
-        format!("-metadata:s:a:{dub_index}").into(),
+        "-c:s".into(),
+        "copy".into(),
+        "-metadata:s:a:0".into(),
         format!("language={}", target_language.as_str()).into(),
-        format!("-metadata:s:a:{dub_index}").into(),
+        "-metadata:s:a:0".into(),
         format!("title={title}").into(),
-        format!("-disposition:a:{dub_index}").into(),
+        "-disposition:a:0".into(),
         "default".into(),
-        output.as_ref().as_os_str().into(),
     ];
-    for index in 0..dub_index {
-        command.argv.insert(
-            command.argv.len() - 1,
-            format!("-disposition:a:{index}").into(),
-        );
-        command.argv.insert(command.argv.len() - 1, "0".into());
+    for index in 0..original_audio_count {
+        let output_index = index + 1;
+        command.argv.extend([
+            format!("-metadata:s:a:{output_index}").into(),
+            "title=Original".into(),
+            format!("-disposition:a:{output_index}").into(),
+            "0".into(),
+        ]);
     }
+    command.argv.extend([
+        "-t".into(),
+        duration.into(),
+        output.as_ref().as_os_str().into(),
+    ]);
     Ok(command)
 }
 
@@ -915,6 +940,8 @@ mod tests {
         assert!(filter.contains("sidechaincompress"));
         assert!(filter.contains("loudnorm=I=-16"));
         assert!(filter.contains("volume=1"));
+        assert!(args.windows(2).any(|pair| pair == ["-ar", "48000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-ac", "2"]));
     }
 
     #[test]
@@ -939,8 +966,26 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-c:v", "copy"]));
         assert!(!args.windows(2).any(|pair| pair == ["-c:v", "mpeg4"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
-        assert!(args.windows(2).any(|pair| pair == ["-c:a:2", "flac"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a:0", "flac"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:s:1", "ass"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:a:0", "default"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:a:1", "0"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:a:2", "0"]));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "12.500"]));
+        assert!(args.iter().any(|arg| arg == "title=Original"));
+        assert!(!args.iter().any(|arg| arg == "title=Dubbed Dubbed dialogue"));
+        let maps = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-map")
+            .map(|pair| pair[1].as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(maps, ["0:v", "1:a:0", "0:a?", "0:s?", "2:s:0"]);
         assert!(args.iter().any(|arg| arg == "language=ru"));
         assert!(args.iter().any(|arg| arg == "title=Dubbed dialogue"));
         assert_eq!(args.last().map(AsRef::as_ref), Some("output.mkv"));
@@ -1029,7 +1074,7 @@ mod tests {
             &[aligned(Uuid::new_v4())],
             &[DialogueMixWindow::new(1.0, 2.0)],
             "mixed.wav",
-            9.0,
+            MixConfig::default(),
         )
         .expect("command");
         let args: Vec<_> = command
@@ -1048,6 +1093,10 @@ mod tests {
         assert!(filter.contains("adelay=1000:all=1"));
         assert!(filter.contains("amix=inputs=2:duration=first"));
         assert!(filter.contains("alimiter=limit=0.98"));
+        assert!(filter.contains("loudnorm=I=-16:TP=-1.5:LRA=11"));
+        assert!(args.windows(2).any(|pair| pair == ["-ar", "48000"]));
+        assert_eq!(args.iter().filter(|arg| arg.as_ref() == "-i").count(), 2);
+        assert!(args.iter().any(|arg| arg == "original.wav"));
     }
 
     #[test]
@@ -1064,11 +1113,17 @@ mod tests {
         )
         .expect("mux");
         let args: Vec<_> = mux.argv.iter().map(|arg| arg.to_string_lossy()).collect();
-        assert!(args.windows(2).any(|pair| pair == ["-c", "copy"]));
-        assert!(args.windows(2).any(|pair| pair == ["-c:a:2", "flac"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a:0", "flac"]));
         assert!(args
             .windows(2)
-            .any(|pair| pair == ["-disposition:a:2", "default"]));
+            .any(|pair| pair == ["-disposition:a:0", "default"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:a:1", "0"]));
+        assert!(args.iter().any(|arg| arg == "title=Original"));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "12.500"]));
 
         let preview =
             preview_clip_command("ffmpeg", "source.mkv", 1.0, 10.0, "dub.wav", "preview.mp4")

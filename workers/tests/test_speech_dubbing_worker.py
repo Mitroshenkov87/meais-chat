@@ -246,10 +246,18 @@ class DubbingWorkerTests(unittest.TestCase):
             def __init__(self):
                 self.model = Inner()
 
-            def transcribe(self, audio, language):
+            def transcribe(self, audio, language, return_time_stamps=False):
                 self.audio = audio
                 self.language = language
-                return [types.SimpleNamespace(text="A real transcript. Another sentence.", language="English")]
+                self.return_time_stamps = return_time_stamps
+                stamps = [
+                    types.SimpleNamespace(text="A", start_time=0.1, end_time=0.2),
+                    types.SimpleNamespace(text="real", start_time=0.2, end_time=0.3),
+                    types.SimpleNamespace(text="transcript.", start_time=0.3, end_time=0.5),
+                    types.SimpleNamespace(text="Another", start_time=1.0, end_time=1.1),
+                    types.SimpleNamespace(text="sentence.", start_time=1.1, end_time=1.2),
+                ]
+                return [types.SimpleNamespace(text="A real transcript. Another sentence.", language="English", time_stamps=stamps)]
 
         model = Model()
         loader = types.SimpleNamespace(from_pretrained=mock.Mock(return_value=model))
@@ -274,13 +282,17 @@ class DubbingWorkerTests(unittest.TestCase):
                 "request", {"vocals_path": "input.wav", "source_language": "en"}, {}
             )
         self.assertEqual([segment["text"] for segment in raw], ["A real transcript.", "Another sentence."])
-        self.assertEqual(raw[0]["start"], 0.0)
-        self.assertAlmostEqual(raw[0]["end"], 1.2 * len("A real transcript.") / len("A real transcript.Another sentence."))
+        self.assertEqual(raw[0]["start"], 0.1)
+        self.assertEqual(raw[0]["end"], 0.5)
+        self.assertEqual(raw[1]["start"], 1.0)
         self.assertEqual(raw[1]["end"], 1.2)
-        self.assertTrue(all(segment["words"] == [] for segment in raw))
+        self.assertEqual(len(raw[0]["words"]), 3)
+        self.assertEqual(len(raw[1]["words"]), 2)
         self.assertEqual(info.language, "en")
         self.assertEqual(model_id, "mirror-qwen3-asr-0.6b")
         self.assertEqual(qwen.Qwen3ASRModel.from_pretrained.call_args.kwargs["dtype"], "bf16")
+        self.assertEqual(qwen.Qwen3ASRModel.from_pretrained.call_args.kwargs["forced_aligner"], str(self.root))
+        self.assertTrue(model.return_time_stamps)
         self.assertEqual(model.model.devices, ["cpu"])
 
     def test_unavailable_selected_separation_model_fails_without_outputs(self):
@@ -498,14 +510,14 @@ class DubbingDurationAndDiarizationTests(unittest.TestCase):
 
             captured = {}
 
-            def fake_qwen(_request_id, _data, asr_id, diar_id):
-                captured["ids"] = (asr_id, diar_id)
+            def fake_qwen(_request_id, _data, asr_id, diar_id, aligner_id):
+                captured["ids"] = (asr_id, diar_id, aligner_id)
                 segment = {"start": 0.0, "end": 1.0, "text": "Привет", "words": []}
                 return [segment], [], types.SimpleNamespace(language="ru"), "cpu", asr_id, False
 
             with mock.patch.object(dubbing_worker, "_qwen_asr", side_effect=fake_qwen):
                 result = dubbing_worker.asr_diarize("request", data, parameters)
-            self.assertEqual(captured["ids"], ("mirror-qwen3-asr-0.6b", "pyannote-speaker-diarization-community-1"))
+            self.assertEqual(captured["ids"], ("mirror-qwen3-asr-0.6b", "pyannote-speaker-diarization-community-1", "mirror-qwen3-forcedaligner-0.6b"))
             self.assertEqual(result["transcript"]["source_language"], "ru")
 
             override_data = {**data, "diarization_model_id": "pyannote-embedding"}
@@ -516,6 +528,30 @@ class DubbingDurationAndDiarizationTests(unittest.TestCase):
             with mock.patch.object(dubbing_worker, "_qwen_asr", side_effect=fake_qwen):
                 dubbing_worker.asr_diarize("request", data, {**parameters, "diarization_model_id": "pyannote-embedding"})
             self.assertEqual(captured["ids"][1], "pyannote-embedding")
+
+    def test_qwen_proportional_fallback_is_an_explicit_last_resort(self):
+        result = types.SimpleNamespace(text="First sentence. Second sentence.", time_stamps=[])
+        with mock.patch.object(dubbing_worker, "emit_progress") as progress:
+            segments = dubbing_worker._qwen_segments(result, 4.0, "request")
+        self.assertEqual(len(segments), 2)
+        self.assertEqual(segments[-1]["end"], 4.0)
+        self.assertIn("WARNING", progress.call_args.args[3])
+        self.assertIn("last resort", progress.call_args.args[3])
+
+    def test_sentence_segments_snap_only_to_nearby_pyannote_turn_edges(self):
+        segments = [{"start": 1.05, "end": 1.95, "text": "Line"}]
+        turns = [{"start": 1.0, "end": 2.0, "speaker": "a"}]
+        dubbing_worker._snap_segments_to_turns(segments, turns)
+        self.assertEqual((segments[0]["start"], segments[0]["end"]), (1.0, 2.0))
+        segments = [{"start": 1.05, "end": 1.6, "text": "Line"}]
+        dubbing_worker._snap_segments_to_turns(segments, turns)
+        self.assertEqual((segments[0]["start"], segments[0]["end"]), (1.0, 1.6))
+
+    def test_ruaccent_worker_default_uses_bundled_mirror(self):
+        with mock.patch.object(books_worker, "request_model_id", return_value="mirror-ruaccent-accentuator") as model_id, \
+                mock.patch.object(books_worker, "force_cpu", return_value=True):
+            self.assertIsNone(books_worker._model_accentuate("Привет", {}, {}))
+        self.assertEqual(model_id.call_args.kwargs["default"], "mirror-ruaccent-accentuator")
 
     def test_requirements_pin_torch_below_2_16(self):
         requirements = Path(__file__).resolve().parents[1] / "requirements-diffusers.txt"

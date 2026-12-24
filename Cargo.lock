@@ -2793,6 +2793,7 @@ dependencies = [
  "chrono",
  "claxon",
  "hex",
+ "meais-books",
  "meais-chat-engine",
  "meais-core",
  "regex",

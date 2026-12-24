@@ -33,6 +33,11 @@ from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled,
 VOICE_DATASET_SUFFIXES = (".flac", ".opus", ".wav")
 
 
+def _default_tts_model(language=None):
+    language = str(language or "").lower().split("-")[0].split("_")[0]
+    return "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf" if language == "ru" else "mirror-qwen3-tts-12hz-1.7b-base"
+
+
 def _find_ref_sample(root):
     return next(
         (root / f"ref_sample{suffix}" for suffix in VOICE_DATASET_SUFFIXES
@@ -88,7 +93,7 @@ def _normalize_ref_audio(path, directory):
         raise DomainError("FLAC and Opus voice datasets require FFmpeg")
     output = directory / (path.stem + ".wav")
     result = subprocess.run(
-        [ffmpeg, "-y", "-v", "error", "-i", str(path), "-vn", "-ac", "2",
+        [ffmpeg, "-y", "-v", "error", "-i", str(path), "-vn", "-ac", "1",
          "-ar", "24000", "-c:a", "pcm_s16le", str(output)],
         capture_output=True, text=True, check=False,
     )
@@ -155,6 +160,26 @@ def _load_tts(model_id):
         raise DomainError(f"could not load TTS model `{model_id}`: {error}") from error
 
 
+def _voice_base_model(root):
+    if root is None:
+        return ""
+    for name in ("meais-model.json", "voice.json", "training_meta.json"):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if name == "meais-model.json":
+                value = value.get("metadata", {}).get("base_model", "")
+            else:
+                value = value.get("base_model", value.get("base_model_id", ""))
+        except (OSError, ValueError, AttributeError):
+            value = ""
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 def _apply_voice_adapter(model, data):
     parameters = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
     adapter_id = (
@@ -173,6 +198,14 @@ def _apply_voice_adapter(model, data):
     files = resolve_model_files(adapter_id, (".safetensors", ".bin", ".json"))
     if not files:
         raise DomainError(f"voice adapter `{adapter_id}` is not present in the MDL store")
+    adapter_root = resolve_model_dir(adapter_id)
+    expected_base = _voice_base_model(adapter_root)
+    selected_base = str(data.get("model_id") or data.get("base_model_id") or "")
+    if expected_base and selected_base and expected_base != selected_base:
+        raise DomainError(
+            f"voice LoRA/base model mismatch: voice `{adapter_id}` requires `{expected_base}`, "
+            f"but `{selected_base}` was selected"
+        )
     try:
         from peft import PeftModel
 
@@ -413,7 +446,7 @@ def synthesize(request_id, data, parameters=None):
     chapter_id = data.get("chapter_id")
     paragraph_id = data.get("paragraph_id")
     started = time.monotonic()
-    model_id = request_model_id(data, parameters, "model_id", "base_model_id", "tts_model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
+    model_id = request_model_id(data, parameters, "model_id", "base_model_id", "tts_model_id", default=_default_tts_model(data.get("language")))
     model = _load_tts(model_id)
     if model is None:
         raise DomainError(
@@ -472,7 +505,7 @@ def synthesize(request_id, data, parameters=None):
 
 
 def _model_accentuate(text, data, parameters):
-    model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="ruaccent-turbo2")
+    model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="mirror-ruaccent-accentuator")
     if force_cpu() or not has_package("ruaccent") or not resolve_model_files(model_id):
         return None
     try:
@@ -501,7 +534,7 @@ def accentuate(data, parameters=None):
         raise InvalidRequest("accentuation text must not be empty")
     model_result = _model_accentuate(text, data, parameters)
     if model_result is None:
-        model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="ruaccent-turbo2")
+        model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="mirror-ruaccent-accentuator")
         raise DomainError(
             f"RUAccent model `{model_id}` is unavailable: the ruaccent package and model files are required"
         )
@@ -538,19 +571,24 @@ def _voice_centroid(hf, rows, device, dtype):
     import numpy as np
 
     embeddings = []
-    for audio_path, _text in rows[:64]:
+    embedding_indices = []
+    for index, (audio_path, _text) in enumerate(rows[:64]):
         check_cancelled()
         samples, _rate = read_audio_samples(audio_path, 24000)
         if 3.0 <= len(samples) / 24000 <= 20.0:
             embeddings.append(_voice_embedding(hf, samples, device, dtype))
+            embedding_indices.append(index)
     if not embeddings:
         samples, _rate = read_audio_samples(rows[0][0], 24000)
         embeddings.append(_voice_embedding(hf, samples, device, dtype))
+        embedding_indices.append(0)
     values = np.stack(embeddings).astype(np.float64)
     norms = np.linalg.norm(values, axis=1)
     direction = (values / np.maximum(norms[:, None], 1e-9)).mean(axis=0)
     direction /= np.linalg.norm(direction) or 1.0
-    return (direction * float(np.median(norms))).astype(np.float32)
+    centroid = direction * float(np.median(norms))
+    reference_index = embedding_indices[int(np.argmin(np.linalg.norm(values - centroid[None, :], axis=1)))]
+    return centroid.astype(np.float32), reference_index
 
 
 def _teacher_forcing(sample, talker, config, device):
@@ -612,13 +650,21 @@ def _train_voice_model(request_id, data, model_id, manifest_path):
     rows = _voice_dataset(Path(dataset).expanduser())
     if not rows:
         raise DomainError("voice training found no FLAC, Opus, or WAV clips with transcripts")
-    reference_source = rows[0][0]
     with tempfile.TemporaryDirectory(prefix="meais-books-voice-train-") as temporary:
         rows = [(_normalize_ref_audio(path, Path(temporary)), text) for path, text in rows]
-        return _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, reference_source)
+        return _train_voice_model_rows(request_id, data, model_id, manifest_path, rows)
 
 
-def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, reference_source):
+def _training_step_plan(clip_count, max_steps, epochs, accumulation):
+    accumulation = max(1, int(accumulation))
+    max_steps = int(max_steps or 0)
+    steps_per_epoch = max(1, (clip_count + accumulation - 1) // accumulation)
+    optimizer_steps = max(512, steps_per_epoch * max(1, epochs)) if max_steps <= 0 else max(1, (max_steps + accumulation - 1) // accumulation)
+    total = max_steps if max_steps > 0 else optimizer_steps * accumulation
+    return total, optimizer_steps
+
+
+def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows):
     model = _load_tts(model_id)
     if model is None:
         return None
@@ -635,7 +681,9 @@ def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, ref
         hf.to(device)
         for parameter in hf.parameters():
             parameter.requires_grad_(False)
-        centroid = _voice_centroid(hf, rows, device, dtype)
+        centroid, reference_index = _voice_centroid(hf, rows, device, dtype)
+        reference_source = rows[reference_index][0]
+        reference_text = rows[reference_index][1]
         speaker = torch.from_numpy(centroid).to(device=device, dtype=dtype).unsqueeze(0)
         samples = []
         for index, (audio_path, transcript) in enumerate(rows):
@@ -662,13 +710,21 @@ def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, ref
         trainable = [parameter for parameter in talker.parameters() if parameter.requires_grad]
         for parameter in trainable:
             parameter.data = parameter.data.float()
-        optimizer = torch.optim.AdamW(trainable, lr=float(data.get("learning_rate", data.get("lr", 2e-6))), weight_decay=0.01)
+        learning_rate = float(data.get("learning_rate", data.get("lr", 1e-5)))
+        optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=0.01)
         epochs = int(data.get("epochs", 2))
         max_steps = int(data.get("steps", 0) or 0)
         accumulation = max(1, int(data.get("grad_accum", 8)) * int(data.get("batch_size", 1)))
-        total = max(1, max_steps if max_steps > 0 else epochs * len(samples))
+        total, optimizer_steps = _training_step_plan(len(samples), max_steps, epochs, accumulation)
+        warmup_steps = max(1, round(optimizer_steps * 0.05))
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lr_lambda=lambda step: min(1.0, (step + 1) / warmup_steps)
+        )
         completed = 0
+        optimizer_completed = 0
         losses = []
+        loss_curve = []
+        update_losses = []
         talker.train()
         epoch = 0
         stop = False
@@ -681,19 +737,22 @@ def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, ref
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
                     loss = _voice_loss(sample, hf, base_talker, device)
                 (loss / accumulation).backward()
+                completed += 1
+                losses.append(float(loss.detach().cpu()))
+                update_losses.append(losses[-1])
                 if batch_index % accumulation == 0 or batch_index == len(order):
                     torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
                     optimizer.step()
+                    scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
-                completed += 1
-                losses.append(float(loss.detach().cpu()))
-                emit_progress(request_id, 0.05 + 0.9 * completed / total, "training", f"voice step {completed}/{total}; loss {losses[-1]:.6f}")
-                if max_steps > 0 and len(losses) >= max_steps:
+                    optimizer_completed += 1
+                    loss_curve.append(sum(update_losses) / len(update_losses))
+                    update_losses.clear()
+                emit_progress(request_id, 0.05 + 0.9 * completed / total, "training", f"voice clip {completed}/{total}; optimizer step {optimizer_completed}/{optimizer_steps}; loss {losses[-1]:.6f}")
+                if completed >= total:
                     stop = True
                     break
             epoch += 1
-            if max_steps <= 0 and epoch >= max(1, epochs):
-                stop = True
         adapter_dir = Path(data.get("output_dir") or data.get("output_directory") or (manifest_path.parent / "voice-lora" if manifest_path else "voice-lora"))
         adapter_dir.mkdir(parents=True, exist_ok=True)
         talker.save_pretrained(str(adapter_dir), safe_serialization=True)
@@ -702,7 +761,19 @@ def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, ref
 
         save_file({"speaker_embedding": centroid.astype(np.float32)}, str(adapter_dir / "speaker_centroid.safetensors"))
         _store_voice_reference(reference_source, adapter_dir)
-        (adapter_dir / "training_meta.json").write_text(json.dumps({"ref_sample_text": rows[0][1], "steps": len(losses), "final_loss": losses[-1]}, ensure_ascii=False, indent=2), encoding="utf-8")
+        (adapter_dir / "training_meta.json").write_text(json.dumps({
+            "ref_sample_text": reference_text,
+            "base_model": model_id,
+            "base_model_id": model_id,
+            "steps": len(losses),
+            "optimizer_steps": optimizer_completed,
+            "learning_rate": learning_rate,
+            "warmup_steps": warmup_steps,
+            "rank": rank,
+            "alpha": int(data.get("alpha", 128)),
+            "loss_curve": loss_curve,
+            "final_loss": losses[-1],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
         adapter = adapter_dir / "adapter_model.safetensors"
         if not adapter.is_file():
             raise RuntimeError("PEFT did not save adapter_model.safetensors")
@@ -1143,7 +1214,7 @@ def voice_train(request_id, data, parameters=None):
         manifest_path = _required_path(output_path_value, "output_path")
     elif output_dir_value is not None:
         manifest_path = _required_path(output_dir_value, "output_dir") / "voice-training-manifest.json"
-    model_id = request_model_id(data, parameters, "model_id", "base_model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
+    model_id = request_model_id(data, parameters, "model_id", "base_model_id", default=_default_tts_model(data.get("language", "ru")))
     mdl_manifest_path = None
     real = _train_voice_model(request_id, data, model_id, manifest_path)
     if real is None:
@@ -1153,6 +1224,12 @@ def voice_train(request_id, data, parameters=None):
         )
     else:
         adapter_dir, adapter, losses = real
+        try:
+            training_metadata = json.loads((adapter_dir / "training_meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            training_metadata = {}
+        optimizer_steps = training_metadata.get("optimizer_steps")
+        loss_curve = training_metadata.get("loss_curve", [])
         voice_label = data.get("voice_name") or data.get("voice_id") or data.get("speaker") or adapter_dir.name
         mdl_root = Path(data["models_dir"]).expanduser() if data.get("models_dir") else None
         mdl_dir, mdl_manifest_path, mdl_model_id = _install_voice_lora_mdl(
@@ -1168,7 +1245,8 @@ def voice_train(request_id, data, parameters=None):
             "voice_id": data.get("voice_id", data.get("speaker")), "dry_run": False,
             "base_model_id": model_id, "adapter_path": str(adapter),
             "mdl_model_dir": str(mdl_dir), "mdl_manifest_path": str(mdl_manifest_path),
-            "steps_completed": len(losses), "final_loss": losses[-1] if losses else None,
+            "steps_completed": len(losses), "optimizer_steps": optimizer_steps,
+            "loss_curve": loss_curve, "final_loss": losses[-1] if losses else None,
             **runtime_info("peft", "cuda" if has_cuda() else "cpu", model_id),
         }
         output = {
@@ -1178,7 +1256,8 @@ def voice_train(request_id, data, parameters=None):
             "output_path": str(manifest_path) if manifest_path else None,
             "adapter_path": str(adapter), "adapter_dir": str(adapter_dir),
             "mdl_model_dir": str(mdl_dir), "mdl_manifest_path": str(mdl_manifest_path),
-            "steps_completed": len(losses), "final_loss": losses[-1] if losses else None,
+            "steps_completed": len(losses), "optimizer_steps": optimizer_steps,
+            "loss_curve": loss_curve, "final_loss": losses[-1] if losses else None,
             **runtime_info("peft", "cuda" if has_cuda() else "cpu", model_id),
         }
         artifacts = [str(adapter)]

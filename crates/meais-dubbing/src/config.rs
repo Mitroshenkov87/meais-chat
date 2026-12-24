@@ -198,6 +198,7 @@ impl Default for TimeFitConfig {
 pub struct DubbingModelIds {
     pub separation: String,
     pub asr: String,
+    pub forced_aligner: String,
     pub diarization: String,
     pub tts: String,
     pub translation: String,
@@ -208,6 +209,7 @@ impl DubbingModelIds {
         for (kind, value) in [
             ("separation", &self.separation),
             ("ASR", &self.asr),
+            ("forced aligner", &self.forced_aligner),
             ("diarization", &self.diarization),
             ("TTS", &self.tts),
             ("translation", &self.translation),
@@ -229,10 +231,11 @@ impl DubbingModelIds {
 impl Default for DubbingModelIds {
     fn default() -> Self {
         Self {
-            separation: String::new(),
+            separation: "mirror-tiger-dnr".into(),
             asr: "mirror-qwen3-asr-0.6b".into(),
+            forced_aligner: "mirror-qwen3-forcedaligner-0.6b".into(),
             diarization: "pyannote-speaker-diarization-community-1".into(),
-            tts: "mirror-qwen3-tts-12hz-1.7b-base".into(),
+            tts: "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf".into(),
             translation: "mirror-opus-mt-en-ru".into(),
         }
     }
@@ -257,6 +260,8 @@ pub struct DubbingJobConfig {
     pub time_stretch_mode: TimeStretchMode,
     #[serde(default)]
     pub models: DubbingModelIds,
+    #[serde(default = "default_russian_stress")]
+    pub russian_stress: bool,
     pub dubbed_audio_title: String,
 }
 
@@ -267,6 +272,15 @@ impl DubbingJobConfig {
         work_dir: impl Into<PathBuf>,
         target_language: LanguageCode,
     ) -> Self {
+        let mut models = DubbingModelIds::default();
+        if !target_language
+            .as_str()
+            .split('-')
+            .next()
+            .is_some_and(|code| code == "ru")
+        {
+            models.tts = "mirror-qwen3-tts-12hz-1.7b-base".into();
+        }
         Self {
             input_path: input_path.into(),
             output_path: output_path.into(),
@@ -278,7 +292,8 @@ impl DubbingJobConfig {
             mix: MixConfig::default(),
             time_fit: TimeFitConfig::default(),
             time_stretch_mode: TimeStretchMode::default(),
-            models: DubbingModelIds::default(),
+            models,
+            russian_stress: true,
             dubbed_audio_title: "Dubbed dialogue".into(),
         }
     }
@@ -314,6 +329,10 @@ impl DubbingJobConfig {
     }
 }
 
+fn default_russian_stress() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -343,13 +362,15 @@ mod tests {
     #[test]
     fn defaults_are_suitable_for_spoken_dubbing() {
         let models = DubbingModelIds::default();
-        assert!(models.separation.is_empty());
+        assert_eq!(models.separation, "mirror-tiger-dnr");
         assert_eq!(models.asr, "mirror-qwen3-asr-0.6b");
+        assert_eq!(models.forced_aligner, "mirror-qwen3-forcedaligner-0.6b");
         assert_eq!(
             models.diarization,
             "pyannote-speaker-diarization-community-1"
         );
-        assert_eq!(models.tts, "mirror-qwen3-tts-12hz-1.7b-base");
+        assert_eq!(models.tts, "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf");
+        assert!(!models.tts.contains("0.6b"));
         assert_eq!(models.translation, "mirror-opus-mt-en-ru");
         assert_eq!(SubtitleFormat::default().extension(), "srt");
         assert_eq!(AudioTrackSelector::default(), AudioTrackSelector::First);
@@ -378,6 +399,15 @@ mod tests {
         let language = LanguageCode::new("ru").expect("language");
         let job = DubbingJobConfig::new("movie.mkv", "dubbed.mkv", "job", language);
         job.validate().expect("valid job");
+        assert!(job.russian_stress);
+        assert_eq!(job.models.tts, "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf");
+        let english = DubbingJobConfig::new(
+            "movie.mkv",
+            "dubbed.mkv",
+            "job",
+            LanguageCode::new("en").expect("language"),
+        );
+        assert_eq!(english.models.tts, "mirror-qwen3-tts-12hz-1.7b-base");
         let mut invalid = job;
         invalid.models.tts = "not a model".into();
         assert!(invalid.validate().is_err());
