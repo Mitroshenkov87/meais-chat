@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import csv
 import hashlib
 import inspect
 import json
@@ -16,12 +17,14 @@ from _meais_models import (
     has_cuda,
     has_package,
     has_torch,
+    models_dir,
     read_audio_samples,
     request_model_id,
     resolve_model_dir,
     resolve_model_files,
     resample_samples,
     runtime_info,
+    valid_model_id,
     write_wav_samples,
 )
 from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker_main
@@ -153,7 +156,13 @@ def _load_tts(model_id):
 
 
 def _apply_voice_adapter(model, data):
-    adapter_id = data.get("voice_model_id") or data.get("adapter_model_id")
+    parameters = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+    adapter_id = (
+        data.get("voice_model_id")
+        or data.get("adapter_model_id")
+        or parameters.get("voice_model_id")
+        or parameters.get("adapter_model_id")
+    )
     voice_id = data.get("voice_id", data.get("speaker"))
     if not adapter_id and isinstance(voice_id, str) and resolve_model_dir(voice_id):
         adapter_id = voice_id
@@ -301,7 +310,13 @@ def _generate_tts(model, data, text, request_id=None):
 
 
 def _generate_with_references(model, data, text, language, references, request_id=None):
-    ref_text = data.get("reference_text") or data.get("ref_text")
+    parameters = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+    ref_text = (
+        data.get("reference_text")
+        or data.get("ref_text")
+        or parameters.get("reference_text")
+        or parameters.get("ref_text")
+    )
     kwargs = {}
     for key in ("temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens"):
         if key in data:
@@ -649,12 +664,15 @@ def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, ref
             parameter.data = parameter.data.float()
         optimizer = torch.optim.AdamW(trainable, lr=float(data.get("learning_rate", data.get("lr", 2e-6))), weight_decay=0.01)
         epochs = int(data.get("epochs", 2))
+        max_steps = int(data.get("steps", 0) or 0)
         accumulation = max(1, int(data.get("grad_accum", 8)) * int(data.get("batch_size", 1)))
-        total = max(1, epochs * len(samples))
+        total = max(1, max_steps if max_steps > 0 else epochs * len(samples))
         completed = 0
         losses = []
         talker.train()
-        for epoch in range(epochs):
+        epoch = 0
+        stop = False
+        while not stop:
             order = samples[:]
             random.Random(int(data.get("seed", 1234)) + epoch).shuffle(order)
             optimizer.zero_grad(set_to_none=True)
@@ -670,6 +688,12 @@ def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, ref
                 completed += 1
                 losses.append(float(loss.detach().cpu()))
                 emit_progress(request_id, 0.05 + 0.9 * completed / total, "training", f"voice step {completed}/{total}; loss {losses[-1]:.6f}")
+                if max_steps > 0 and len(losses) >= max_steps:
+                    stop = True
+                    break
+            epoch += 1
+            if max_steps <= 0 and epoch >= max(1, epochs):
+                stop = True
         adapter_dir = Path(data.get("output_dir") or data.get("output_directory") or (manifest_path.parent / "voice-lora" if manifest_path else "voice-lora"))
         adapter_dir.mkdir(parents=True, exist_ok=True)
         talker.save_pretrained(str(adapter_dir), safe_serialization=True)
@@ -691,6 +715,422 @@ def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows, ref
         raise DomainError(f"voice LoRA training failed: {error}") from error
 
 
+VOICE_PREPARE_SUFFIXES = (".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav")
+_QWEN_ASR_CACHE = {}
+
+
+def _voice_prepare_param(data, parameters, *names, default=None):
+    for container in (data, parameters):
+        if not isinstance(container, dict):
+            continue
+        for name in names:
+            value = container.get(name)
+            if value is not None and value != "":
+                return value
+    return default
+
+
+def _is_voice_prepare_audio(path):
+    return path.suffix.lower() in VOICE_PREPARE_SUFFIXES
+
+
+def _discover_voice_audio_files(raw_input, exclude_dir=None):
+    roots = raw_input if isinstance(raw_input, (list, tuple)) else [raw_input]
+    found = []
+    seen = set()
+    exclude = exclude_dir.resolve() if exclude_dir is not None else None
+    for item in roots:
+        if not isinstance(item, (str, Path)) or not str(item).strip():
+            continue
+        path = Path(item).expanduser()
+        if path.is_file() and _is_voice_prepare_audio(path):
+            candidates = [path]
+        elif path.is_dir():
+            dir_exclude = exclude if exclude is not None and exclude != path.resolve() else None
+            candidates = sorted(
+                candidate for candidate in path.rglob("*")
+                if candidate.is_file()
+                and _is_voice_prepare_audio(candidate)
+                and re.fullmatch(r"clip_\d{4}\.flac", candidate.name, flags=re.IGNORECASE) is None
+                and not any(part.startswith(".") for part in candidate.relative_to(path).parts[:-1])
+            )
+            if dir_exclude is not None:
+                candidates = [candidate for candidate in candidates if not candidate.resolve().is_relative_to(dir_exclude)]
+        else:
+            raise InvalidRequest(f"input audio path does not exist or is unsupported: {path}")
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(candidate)
+    return found
+
+
+def _dataset_audio_clips(directory):
+    if not directory.is_dir():
+        return []
+    return sorted(
+        (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() in VOICE_DATASET_SUFFIXES),
+        key=lambda path: path.name.lower(),
+    )
+
+
+def _probe_duration_seconds(path):
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        completed = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, check=False,
+        )
+        if completed.returncode == 0:
+            try:
+                value = float(completed.stdout.strip())
+                if math.isfinite(value) and value >= 0:
+                    return value
+            except ValueError:
+                pass
+    samples, rate = read_audio_samples(path, 24000)
+    return len(samples) / float(rate or 24000)
+
+
+def _silence_cut_points(source):
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise DomainError("voice dataset preparation requires ffmpeg")
+    completed = subprocess.run(
+        [ffmpeg, "-hide_banner", "-nostats", "-i", str(source),
+         "-af", "silencedetect=noise=-35dB:d=0.3", "-f", "null", "-"],
+        capture_output=True, text=True, check=False,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "unknown ffmpeg error"
+        raise DomainError(f"could not analyze silences in {source}: {detail}")
+    points = []
+    silence_start = None
+    for line in completed.stderr.splitlines():
+        start_match = re.search(r"silence_start:\s*([0-9.]+)", line)
+        if start_match:
+            silence_start = float(start_match.group(1))
+            continue
+        end_match = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if end_match and silence_start is not None:
+            silence_end = float(end_match.group(1))
+            if silence_end > silence_start:
+                points.append((silence_start + silence_end) / 2.0)
+            silence_start = None
+    return sorted(points)
+
+
+def _plan_voice_segments(duration, cut_points, min_sec, max_sec):
+    if duration <= 0.05:
+        return []
+    if duration <= max_sec:
+        return [(0.0, duration)]
+    segments = []
+    start = 0.0
+    while duration - start > max_sec:
+        low = start + min_sec
+        high = start + max_sec
+        candidates = [point for point in cut_points if low <= point <= high]
+        cut = min(candidates, key=lambda point: abs(point - (start + (min_sec + max_sec) / 2.0))) if candidates else high
+        if cut - start < min_sec * 0.5:
+            break
+        segments.append((start, cut - start))
+        start = cut
+    tail = duration - start
+    if tail >= min_sec:
+        segments.append((start, tail))
+    elif tail > 0.2 and segments:
+        prev_start, prev_duration = segments[-1]
+        if prev_duration + tail <= max_sec:
+            segments[-1] = (prev_start, prev_duration + tail)
+    elif not segments and tail > 0:
+        segments.append((start, tail))
+    return segments
+
+
+def _encode_voice_clip(ffmpeg, source, start, duration, destination):
+    fade_in = min(0.03, duration / 4.0)
+    fade_out = min(0.05, duration / 4.0)
+    fade_out_start = max(0.0, duration - fade_out)
+    audio_filter = (
+        f"highpass=f=20,afade=t=in:st=0:d={fade_in:.3f},"
+        f"afade=t=out:st={fade_out_start:.3f}:d={fade_out:.3f}"
+    )
+    completed = subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", str(source),
+         "-t", f"{duration:.3f}", "-vn", "-map", "0:a:0", "-af", audio_filter,
+         "-ar", "24000", "-ac", "1", "-c:a", "flac", str(destination)],
+        capture_output=True, text=True, check=False,
+    )
+    if completed.returncode != 0 or not destination.is_file():
+        raise DomainError(f"could not encode dataset clip {destination.name}: {completed.stderr.strip()}")
+
+
+def _read_nonempty_sidecar(path):
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return text
+
+
+def _transcribe_clip(clip_path, asr_model="mirror-qwen3-asr-0.6b", language="ru"):
+    cache_key = (asr_model, "cuda" if has_cuda() else "cpu")
+    model = _QWEN_ASR_CACHE.get(cache_key)
+    if model is None:
+        model_root = resolve_model_dir(asr_model)
+        if model_root is None:
+            raise DomainError(f"ASR model `{asr_model}` is not installed in the model store")
+        if force_cpu() or not has_torch() or not has_package("qwen_asr"):
+            raise DomainError("voice auto-transcription requires torch and the qwen_asr package")
+        try:
+            import torch
+            from qwen_asr import Qwen3ASRModel
+
+            device = cache_key[1]
+            model = Qwen3ASRModel.from_pretrained(
+                str(model_root),
+                device_map="cuda:0" if device == "cuda" else "cpu",
+                dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+                local_files_only=True,
+                max_new_tokens=4096,
+            )
+        except (Cancelled, InvalidRequest):
+            raise
+        except Exception as error:
+            raise DomainError(f"could not load ASR model `{asr_model}`: {error}") from error
+        _QWEN_ASR_CACHE[cache_key] = model
+    language_name = {
+        "ru": "Russian", "en": "English", "de": "German", "fr": "French",
+        "es": "Spanish", "it": "Italian", "pt": "Portuguese", "zh": "Chinese", "ja": "Japanese",
+    }.get(str(language or "").strip().lower())
+    try:
+        results = model.transcribe(audio=str(clip_path), language=language_name)
+    except (Cancelled, InvalidRequest):
+        raise
+    except Exception as error:
+        raise DomainError(f"speech recognition failed for {Path(clip_path).name}: {error}") from error
+    result = results[0] if results else None
+    if isinstance(result, dict):
+        text = result.get("text", "")
+    else:
+        text = getattr(result, "text", "") if result is not None else ""
+    if isinstance(text, list):
+        text = " ".join(str(part) for part in text)
+    return str(text or "").strip()
+
+
+def voice_prepare(request_id, data, parameters=None):
+    parameters = parameters or {}
+    if not isinstance(data, dict):
+        raise InvalidRequest("voice dataset preparation input must be an object")
+    raw_input = _voice_prepare_param(data, parameters, "input_path", "input")
+    if raw_input is None or raw_input == "" or raw_input == []:
+        raise InvalidRequest("input_path is required for voice dataset preparation")
+    output_value = _voice_prepare_param(data, parameters, "output_dir")
+    if not isinstance(output_value, (str, Path)) or not str(output_value).strip():
+        raise InvalidRequest("output_dir is required for voice dataset preparation")
+    output_dir = Path(output_value).expanduser()
+    language = str(_voice_prepare_param(data, parameters, "language", default="ru") or "ru")
+    asr_model = str(_voice_prepare_param(data, parameters, "asr_model", default="mirror-qwen3-asr-0.6b"))
+    try:
+        min_sec = float(_voice_prepare_param(data, parameters, "min_sec", default=6.0))
+        max_sec = float(_voice_prepare_param(data, parameters, "max_sec", default=15.0))
+        target_minutes = float(_voice_prepare_param(data, parameters, "target_minutes", default=8.0))
+    except (TypeError, ValueError) as error:
+        raise InvalidRequest("min_sec, max_sec, and target_minutes must be numbers") from error
+    if not (0 < min_sec <= max_sec) or not math.isfinite(min_sec) or not math.isfinite(max_sec):
+        raise InvalidRequest("min_sec and max_sec must be positive and min_sec <= max_sec")
+    if not math.isfinite(target_minutes) or target_minutes <= 0:
+        raise InvalidRequest("target_minutes must be positive")
+    force = bool(_voice_prepare_param(data, parameters, "force", default=False))
+
+    sources = _discover_voice_audio_files(raw_input, exclude_dir=output_dir)
+    if not sources:
+        raise InvalidRequest("no supported audio files were found in input_path")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise DomainError("voice dataset preparation requires ffmpeg")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    source_resolved = {path.resolve() for path in sources}
+    existing = _dataset_audio_clips(output_dir)
+    target_seconds = target_minutes * 60.0
+
+    if existing and not force:
+        emit_progress(request_id, 0.3, "slicing", f"preserving {len(existing)} existing dataset clips")
+    else:
+        for stale in existing:
+            if stale.resolve() in source_resolved:
+                continue
+            stale.unlink(missing_ok=True)
+            sidecar = stale.with_suffix(".txt")
+            if sidecar.resolve() not in source_resolved:
+                sidecar.unlink(missing_ok=True)
+        collected = 0.0
+        clip_index = 0
+        total_sources = len(sources)
+        reached_target = False
+        for source_index, source in enumerate(sources):
+            if reached_target:
+                break
+            check_cancelled()
+            duration = _probe_duration_seconds(source)
+            segments = _plan_voice_segments(duration, _silence_cut_points(source) if duration > max_sec else [], min_sec, max_sec)
+            emit_progress(
+                request_id, 0.05 + 0.3 * source_index / max(1, total_sources), "slicing",
+                f"slicing {source.name} ({len(segments)} segments)",
+            )
+            for start, segment_duration in segments:
+                if collected >= target_seconds and clip_index > 0:
+                    reached_target = True
+                    break
+                clip_index += 1
+                destination = output_dir / f"clip_{clip_index:04d}.flac"
+                _encode_voice_clip(ffmpeg, source, start, segment_duration, destination)
+                actual = _probe_duration_seconds(destination)
+                collected += actual
+                check_cancelled()
+        emit_progress(request_id, 0.35, "slicing", f"prepared {clip_index} FLAC clips")
+
+    clips = _dataset_audio_clips(output_dir)
+    if not clips:
+        raise DomainError("voice dataset preparation produced no clips")
+
+    rows = []
+    clip_records = []
+    transcribed_count = 0
+    skipped_count = 0
+    total_seconds = 0.0
+    for index, clip_path in enumerate(clips):
+        check_cancelled()
+        sidecar = clip_path.with_suffix(".txt")
+        text = "" if force else _read_nonempty_sidecar(sidecar)
+        if text:
+            skipped_count += 1
+        else:
+            text = _transcribe_clip(clip_path, asr_model=asr_model, language=language)
+            text = str(text or "").strip()
+            sidecar.write_text(text, encoding="utf-8")
+            transcribed_count += 1
+        duration_sec = _probe_duration_seconds(clip_path)
+        total_seconds += duration_sec
+        rows.append([clip_path.name, text, f"{duration_sec:.3f}", language])
+        clip_records.append({
+            "audio": str(clip_path),
+            "text": text,
+            "duration_sec": round(duration_sec, 3),
+            "transcript": str(sidecar),
+            "language": language,
+        })
+        emit_progress(
+            request_id, 0.35 + 0.62 * (index + 1) / len(clips), "transcribing",
+            f"transcribed {index + 1}/{len(clips)} clips",
+        )
+
+    metadata_csv = output_dir / "metadata.csv"
+    with metadata_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["audio", "text", "duration_sec", "language"])
+        writer.writerows(rows)
+
+    artifacts = [record["audio"] for record in clip_records]
+    artifacts.extend(record["transcript"] for record in clip_records)
+    artifacts.append(str(metadata_csv))
+    output = {
+        "output_dir": str(output_dir),
+        "dataset_dir": str(output_dir),
+        "clips_count": len(clip_records),
+        "total_seconds": round(total_seconds, 3),
+        "transcribed_count": transcribed_count,
+        "skipped_count": skipped_count,
+        "metadata_csv": str(metadata_csv),
+        "clips": clip_records,
+        "artifacts": artifacts,
+    }
+    return output, artifacts
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _mdl_safe_voice_id(value):
+    candidate = str(value or "").strip()
+    if valid_model_id(candidate):
+        return candidate
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", candidate.lower()).strip("-._")
+    if not slug or not slug[0].isascii() or not slug[0].isalnum():
+        slug = f"voice-{slug}" if slug else "voice-lora"
+    slug = slug[:120].strip("-._") or "voice-lora"
+    return slug if valid_model_id(slug) else "voice-lora"
+
+
+def _install_voice_lora_mdl(adapter_dir, voice_id, name, notes, base_model, models_root=None):
+    adapter_dir = Path(adapter_dir)
+    root = Path(models_root).expanduser() if models_root is not None else models_dir()
+    model_id = _mdl_safe_voice_id(voice_id)
+    target_dir = root / model_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if adapter_dir.resolve() != target_dir.resolve():
+        for source in sorted(adapter_dir.rglob("*")):
+            if not source.is_file():
+                continue
+            relative = source.relative_to(adapter_dir)
+            if relative.as_posix() == "meais-model.json" or ".git" in relative.parts:
+                continue
+            destination = target_dir / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+
+    entries = []
+    for path in sorted(target_dir.rglob("*"), key=lambda item: item.relative_to(target_dir).as_posix()):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(target_dir)
+        if relative.as_posix() == "meais-model.json" or ".git" in relative.parts:
+            continue
+        entries.append({
+            "path": relative.as_posix(),
+            "sha256": _sha256_file(path),
+            "size_bytes": path.stat().st_size,
+            "required": True,
+        })
+    if not entries:
+        raise DomainError(f"cannot register empty voice adapter directory: {target_dir}")
+
+    description = str(notes or f"Custom voice LoRA adapter ({model_id})").strip()
+    descriptor = {
+        "schema": "meais-model/1",
+        "id": model_id,
+        "name": str(name or model_id).strip() or model_id,
+        "version": "1.0.0",
+        "description": description,
+        "kind": "lora",
+        "license": {"spdx": "Apache-2.0"},
+        "files": entries,
+        "tags": ["voice", "lora", "tts"],
+        "metadata": {
+            "family": "tts",
+            "notes": str(notes or ""),
+            "base_model": str(base_model or ""),
+            "voice_id": model_id,
+            "source_adapter_dir": str(adapter_dir),
+        },
+    }
+    manifest_path = target_dir / "meais-model.json"
+    manifest_path.write_text(json.dumps(descriptor, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return target_dir, manifest_path, model_id
+
+
 def voice_train(request_id, data, parameters=None):
     parameters = parameters or {}
     if not isinstance(data, dict):
@@ -704,6 +1144,7 @@ def voice_train(request_id, data, parameters=None):
     elif output_dir_value is not None:
         manifest_path = _required_path(output_dir_value, "output_dir") / "voice-training-manifest.json"
     model_id = request_model_id(data, parameters, "model_id", "base_model_id", default="mirror-qwen3-tts-12hz-1.7b-base")
+    mdl_manifest_path = None
     real = _train_voice_model(request_id, data, model_id, manifest_path)
     if real is None:
         raise DomainError(
@@ -712,18 +1153,31 @@ def voice_train(request_id, data, parameters=None):
         )
     else:
         adapter_dir, adapter, losses = real
+        voice_label = data.get("voice_name") or data.get("voice_id") or data.get("speaker") or adapter_dir.name
+        mdl_root = Path(data["models_dir"]).expanduser() if data.get("models_dir") else None
+        mdl_dir, mdl_manifest_path, mdl_model_id = _install_voice_lora_mdl(
+            adapter_dir,
+            data.get("voice_id") or data.get("speaker") or voice_label,
+            str(voice_label),
+            data.get("notes") or data.get("description"),
+            model_id,
+            models_root=mdl_root,
+        )
         manifest = {
             "schema": "meais-books-voice-train-v1", "dataset": dataset,
             "voice_id": data.get("voice_id", data.get("speaker")), "dry_run": False,
             "base_model_id": model_id, "adapter_path": str(adapter),
+            "mdl_model_dir": str(mdl_dir), "mdl_manifest_path": str(mdl_manifest_path),
             "steps_completed": len(losses), "final_loss": losses[-1] if losses else None,
             **runtime_info("peft", "cuda" if has_cuda() else "cpu", model_id),
         }
         output = {
             "status": "completed", "dry_run": False, "dataset": dataset,
+            "voice_id": mdl_model_id,
             "manifest_path": str(manifest_path) if manifest_path else None,
             "output_path": str(manifest_path) if manifest_path else None,
             "adapter_path": str(adapter), "adapter_dir": str(adapter_dir),
+            "mdl_model_dir": str(mdl_dir), "mdl_manifest_path": str(mdl_manifest_path),
             "steps_completed": len(losses), "final_loss": losses[-1] if losses else None,
             **runtime_info("peft", "cuda" if has_cuda() else "cpu", model_id),
         }
@@ -732,6 +1186,8 @@ def voice_train(request_id, data, parameters=None):
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         artifacts.append(str(manifest_path))
+    if mdl_manifest_path is not None:
+        artifacts.append(str(mdl_manifest_path))
     return output, artifacts
 
 
@@ -741,6 +1197,8 @@ def dispatch(request_id, operation, data, parameters):
     if operation == "books.accentuate":
         emit_progress(request_id, 0.5, "accentuating")
         return accentuate(data, parameters)
+    if operation == "books.voice_prepare":
+        return voice_prepare(request_id, data, parameters)
     if operation == "books.voice_train":
         emit_progress(request_id, 0.5, "preparing_manifest")
         return voice_train(request_id, data, parameters)

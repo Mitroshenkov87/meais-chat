@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -6,18 +9,31 @@ use meais_books::audiobook::assembly::{AssemblyPlanner, AssemblySpec};
 use meais_books::audiobook::audio::inspect_audio;
 use meais_books::audiobook::cleanup::cleanup_intermediate_files;
 use meais_books::audiobook::export_run::{
-    execute_export, execute_wav_files, ExportOptions, ExportRunResult,
+    execute_chapter_export, execute_export, execute_wav_files, ExportChapter, ExportOptions,
+    ExportRunResult,
 };
 use meais_books::audiobook::ingest::ingest_book;
 use meais_books::audiobook::model::{AudioSegmentRef, BookProject, Chapter, ExportFormat};
+use meais_books::audiobook::narration::{
+    narrate_chapter_with, ChunkSynthesizer, NarrationCache, NarrationRunResult, NarrationSettings,
+};
 use meais_books::audiobook::russian::StressDictionary;
+use meais_books::audiobook::tts_worker::{TtsSynthesisRequest, TtsSynthesisResult};
 use meais_books::plotweaver::bible::PlotProject;
 use meais_books::plotweaver::continuity::ContinuityChecker;
 use meais_books::plotweaver::export::render_markdown;
 use meais_books::plotweaver::workflow::build_outline_prompt;
+use meais_books::BooksError;
+use meais_chat_engine::client::CancellationToken;
+use meais_core::gpu_lock::GpuLock;
+use meais_core::mdl::ModelStore;
+use meais_core::worker::{PersistentWorkerPool, WorkerSpec};
 use meais_core::MeaisPaths;
 use serde_json::json;
+use uuid::Uuid;
 
+use super::python_worker_spec;
+use super::voices::DEFAULT_VOICE_TTS_MODEL;
 use crate::output::emit;
 
 #[derive(Debug, Args)]
@@ -58,6 +74,42 @@ enum BooksCommand {
         chapter_titles: Vec<String>,
         #[arg(long, help = "Disable the ffmpeg loudnorm pass for compressed exports")]
         no_loudnorm: bool,
+        #[arg(long, help = "Narrate book text with TTS before exporting")]
+        narrate: bool,
+        #[arg(long, help = "Registered voice LoRA ID or reference audio path")]
+        voice: Option<String>,
+        #[arg(long)]
+        reference_text: Option<String>,
+        #[arg(long, default_value = DEFAULT_VOICE_TTS_MODEL)]
+        tts_model: String,
+        #[arg(long, default_value = "ru")]
+        language: String,
+        #[arg(long)]
+        keep_intermediates: bool,
+    },
+    Narrate {
+        #[arg(long, help = "Saved BookProject JSON path")]
+        project: Option<PathBuf>,
+        #[arg(long, help = "Book text, EPUB, or FB2 source path")]
+        input: Option<PathBuf>,
+        #[arg(long, help = "Registered voice LoRA ID or reference audio path")]
+        voice: String,
+        #[arg(long)]
+        reference_text: Option<String>,
+        #[arg(long, default_value = DEFAULT_VOICE_TTS_MODEL)]
+        tts_model: String,
+        #[arg(long, help = "Directory for narrated chapter audio and exports")]
+        output_dir: Option<PathBuf>,
+        #[arg(long)]
+        export_m4b: Option<PathBuf>,
+        #[arg(long)]
+        export_opus: Option<PathBuf>,
+        #[arg(long, default_value = "ru")]
+        language: String,
+        #[arg(long)]
+        russian_stress: bool,
+        #[arg(long)]
+        keep_intermediates: bool,
     },
     Plotweaver {
         #[arg(long, help = "Load an existing Plotweaver JSON project")]
@@ -85,18 +137,66 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
             project,
             chapter_titles,
             no_loudnorm,
-        } => audiobook(
-            path,
-            output,
-            &format,
-            russian_stress,
-            execute,
-            input_wavs,
+            narrate,
+            voice,
+            reference_text,
+            tts_model,
+            language,
+            keep_intermediates,
+        } => {
+            audiobook(
+                paths,
+                AudiobookOptions {
+                    path,
+                    output,
+                    format,
+                    russian_stress,
+                    execute,
+                    input_wavs,
+                    project,
+                    chapter_titles,
+                    no_loudnorm,
+                    narrate,
+                    voice,
+                    reference_text,
+                    tts_model,
+                    language,
+                    keep_intermediates,
+                },
+                json_output,
+            )
+            .await
+        }
+        BooksCommand::Narrate {
             project,
-            chapter_titles,
-            no_loudnorm,
-            json_output,
-        ),
+            input,
+            voice,
+            reference_text,
+            tts_model,
+            output_dir,
+            export_m4b,
+            export_opus,
+            language,
+            russian_stress,
+            keep_intermediates,
+        } => {
+            narrate_book(NarrateBookOptions {
+                project,
+                input,
+                voice,
+                reference_text,
+                tts_model,
+                output_dir,
+                export_m4b,
+                export_opus,
+                language,
+                russian_stress,
+                keep_intermediates,
+                paths,
+                json_output,
+            })
+            .await
+        }
         BooksCommand::Plotweaver {
             project,
             title,
@@ -115,20 +215,112 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn audiobook(
+struct AudiobookOptions {
     path: Option<PathBuf>,
     output: PathBuf,
-    format: &str,
+    format: String,
     russian_stress: bool,
     execute: bool,
-    mut input_wavs: Vec<PathBuf>,
-    project_path: Option<PathBuf>,
+    input_wavs: Vec<PathBuf>,
+    project: Option<PathBuf>,
     chapter_titles: Vec<String>,
     no_loudnorm: bool,
-    json_output: bool,
-) -> Result<()> {
-    let format = parse_export_format(format)?;
+    narrate: bool,
+    voice: Option<String>,
+    reference_text: Option<String>,
+    tts_model: String,
+    language: String,
+    keep_intermediates: bool,
+}
+
+async fn audiobook(paths: &MeaisPaths, options: AudiobookOptions, json_output: bool) -> Result<()> {
+    if !options.narrate {
+        return audiobook_existing(options, json_output);
+    }
+    if !options.execute {
+        anyhow::bail!("--narrate requires --execute");
+    }
+    let voice = options
+        .voice
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--voice is required with --narrate"))?;
+    let format = parse_export_format(&options.format)?;
+    let project = load_book_project(options.project.as_ref(), options.path.as_ref())?;
+    project.validate().context("validating book project")?;
+    let work_root = paths
+        .state()
+        .join("audiobooks")
+        .join(format!("narration-{}", Uuid::new_v4()));
+    let summary = run_book_narration(
+        paths,
+        &project,
+        &voice,
+        options.reference_text.clone(),
+        &options.tts_model,
+        &options.language,
+        options.russian_stress,
+        &work_root.join("cache"),
+        &work_root.join("chapters"),
+    )
+    .await?;
+    let export_result = execute_chapter_export(
+        &summary.export_chapters,
+        &options.output,
+        format,
+        ExportOptions::default(),
+    )
+    .context("exporting narrated audiobook")?;
+    let cleaned_files = if options.keep_intermediates {
+        0
+    } else {
+        remove_owned_dir(&work_root)?
+    };
+    let paragraphs = project
+        .chapters
+        .iter()
+        .map(|chapter| chapter.paragraphs.len())
+        .sum::<usize>();
+    let human = format!(
+        "Book: {}\nChapters narrated: {}\nChunks synthesized: {}\nDuration: {} ms\nExported: {} ({} bytes)\nCleaned intermediate files: {}",
+        project.metadata.title,
+        summary.runs.len(),
+        summary.runs.iter().map(|run| run.chunk_count).sum::<usize>(),
+        export_result.duration_ms,
+        export_result.output_path.display(),
+        export_result.bytes_written,
+        cleaned_files,
+    );
+    let value = json!({
+        "project": project,
+        "paragraph_count": paragraphs,
+        "narration": summary.runs,
+        "chapter_count": summary.runs.len(),
+        "export_result": export_result,
+        "cleaned_files": cleaned_files,
+        "kept_intermediates": options.keep_intermediates,
+        "work_dir": work_root,
+        "voice": voice,
+        "tts_model": options.tts_model,
+        "language": options.language,
+    });
+    emit(json_output, "books audiobook", value, human)
+}
+
+fn audiobook_existing(options: AudiobookOptions, json_output: bool) -> Result<()> {
+    let AudiobookOptions {
+        path,
+        output,
+        format,
+        russian_stress,
+        execute,
+        mut input_wavs,
+        project: project_path,
+        chapter_titles,
+        no_loudnorm,
+        ..
+    } = options;
+    let format = parse_export_format(&format)?;
     let direct_wav = path.as_ref().is_some_and(|path| {
         path.extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
@@ -254,6 +446,330 @@ fn audiobook(
         "export_result": export_result,
     });
     emit(json_output, "books audiobook", value, human)
+}
+
+struct NarrateBookOptions<'a> {
+    project: Option<PathBuf>,
+    input: Option<PathBuf>,
+    voice: String,
+    reference_text: Option<String>,
+    tts_model: String,
+    output_dir: Option<PathBuf>,
+    export_m4b: Option<PathBuf>,
+    export_opus: Option<PathBuf>,
+    language: String,
+    russian_stress: bool,
+    keep_intermediates: bool,
+    paths: &'a MeaisPaths,
+    json_output: bool,
+}
+
+async fn narrate_book(options: NarrateBookOptions<'_>) -> Result<()> {
+    if options.project.is_none() && options.input.is_none() {
+        anyhow::bail!("either --project or --input is required for books narrate");
+    }
+    let project = load_book_project(options.project.as_ref(), options.input.as_ref())?;
+    project.validate().context("validating book project")?;
+    let output_dir = options.output_dir.clone().unwrap_or_else(|| {
+        options
+            .paths
+            .state()
+            .join("audiobooks")
+            .join(safe_file_stem(&project.metadata.title))
+    });
+    tokio::fs::create_dir_all(&output_dir)
+        .await
+        .with_context(|| format!("creating {}", output_dir.display()))?;
+    let cache_dir = output_dir.join(".meais-narration-cache");
+    let chapters_dir = output_dir.join("chapters");
+    let summary = run_book_narration(
+        options.paths,
+        &project,
+        &options.voice,
+        options.reference_text.clone(),
+        &options.tts_model,
+        &options.language,
+        options.russian_stress,
+        &cache_dir,
+        &chapters_dir,
+    )
+    .await?;
+
+    let mut exports = Vec::new();
+    if let Some(path) = &options.export_m4b {
+        exports.push(
+            execute_chapter_export(
+                &summary.export_chapters,
+                path,
+                ExportFormat::M4b,
+                ExportOptions::default(),
+            )
+            .with_context(|| format!("exporting M4B to {}", path.display()))?,
+        );
+    }
+    if let Some(path) = &options.export_opus {
+        exports.push(
+            execute_chapter_export(
+                &summary.export_chapters,
+                path,
+                ExportFormat::Opus,
+                ExportOptions::default(),
+            )
+            .with_context(|| format!("exporting Opus to {}", path.display()))?,
+        );
+    }
+    let cleaned_files = if options.keep_intermediates {
+        0
+    } else {
+        let mut removed = remove_owned_dir(&cache_dir)?;
+        if !exports.is_empty() {
+            removed += remove_owned_dir(&chapters_dir)?;
+        }
+        removed
+    };
+    let chapter_files = summary
+        .runs
+        .iter()
+        .map(|run| run.output_path.clone())
+        .collect::<Vec<_>>();
+    let chunk_count = summary
+        .runs
+        .iter()
+        .map(|run| run.chunk_count)
+        .sum::<usize>();
+    let total_duration_ms = summary.runs.iter().map(|run| run.duration_ms).sum::<u64>();
+    let mut human = format!(
+        "Book: {}\nChapters narrated: {}\nChunks: {}\nDuration: {} ms\nChapter audio directory: {}",
+        project.metadata.title,
+        summary.runs.len(),
+        chunk_count,
+        total_duration_ms,
+        chapters_dir.display(),
+    );
+    for export in &exports {
+        human.push_str(&format!(
+            "\nExported: {} ({} bytes, {} ms)",
+            export.output_path.display(),
+            export.bytes_written,
+            export.duration_ms
+        ));
+    }
+    human.push_str(&format!("\nCleaned intermediate files: {cleaned_files}"));
+    let value = json!({
+        "title": project.metadata.title,
+        "voice": options.voice,
+        "tts_model": options.tts_model,
+        "language": options.language,
+        "output_dir": output_dir,
+        "chapters_dir": chapters_dir,
+        "chapter_files": chapter_files,
+        "chapter_count": summary.runs.len(),
+        "chunk_count": chunk_count,
+        "duration_ms": total_duration_ms,
+        "narration": summary.runs,
+        "exports": exports,
+        "export_m4b": options.export_m4b,
+        "export_opus": options.export_opus,
+        "cleaned_files": cleaned_files,
+        "kept_intermediates": options.keep_intermediates,
+    });
+    emit(options.json_output, "books narrate", value, human)
+}
+
+fn load_book_project(project: Option<&PathBuf>, input: Option<&PathBuf>) -> Result<BookProject> {
+    if let Some(project_path) = project {
+        let bytes = std::fs::read(project_path)
+            .with_context(|| format!("reading project {}", project_path.display()))?;
+        serde_json::from_slice::<BookProject>(&bytes)
+            .with_context(|| format!("parsing project {}", project_path.display()))
+    } else if let Some(input) = input {
+        ingest_book(input).context("ingesting book source")
+    } else {
+        anyhow::bail!("either --project or --input is required")
+    }
+}
+
+struct BookNarrationSummary {
+    runs: Vec<NarrationRunResult>,
+    export_chapters: Vec<ExportChapter>,
+}
+
+struct PoolTtsSynthesizer {
+    spec: WorkerSpec,
+    model_id: String,
+    pool: Arc<PersistentWorkerPool>,
+}
+
+impl ChunkSynthesizer for PoolTtsSynthesizer {
+    fn synthesize(
+        &self,
+        request: TtsSynthesisRequest,
+        cancellation: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = meais_books::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(BooksError::Cancelled);
+            }
+            let mut worker_request = request.worker_request(&self.model_id)?;
+            if let Some(object) = worker_request.input.as_object_mut() {
+                object.insert("model_id".into(), json!(self.model_id));
+                for key in ["voice_model_id", "reference_text"] {
+                    if let Some(value) = request.parameters.get(key) {
+                        object.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
+            let mut spec = self.spec.clone();
+            spec.model_id = Some(self.model_id.clone());
+            spec.requires_gpu = true;
+            let response = self
+                .pool
+                .execute(spec, worker_request)
+                .await
+                .map_err(|error| BooksError::Worker(error.to_string()))?;
+            let parsed: TtsSynthesisResult = serde_json::from_value(response.result.output)
+                .map_err(|error| {
+                    BooksError::Worker(format!("invalid TTS worker response: {error}"))
+                })?;
+            if parsed.request_id != request.id || !request.output_path.is_file() {
+                return Err(BooksError::Worker(format!(
+                    "TTS worker did not create {}",
+                    request.output_path.display()
+                )));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_book_narration(
+    paths: &MeaisPaths,
+    project: &BookProject,
+    voice: &str,
+    reference_text: Option<String>,
+    tts_model: &str,
+    language: &str,
+    russian_stress: bool,
+    cache_dir: &Path,
+    chapters_dir: &Path,
+) -> Result<BookNarrationSummary> {
+    tokio::fs::create_dir_all(chapters_dir)
+        .await
+        .with_context(|| format!("creating {}", chapters_dir.display()))?;
+    tokio::fs::create_dir_all(cache_dir)
+        .await
+        .with_context(|| format!("creating {}", cache_dir.display()))?;
+
+    let voice_path = PathBuf::from(voice);
+    let (reference_audio, voice_model_id) = if voice_path.is_file() {
+        (vec![voice_path], None)
+    } else {
+        let store = ModelStore::new(paths.models());
+        let descriptor = store.read_model(voice).with_context(|| {
+            format!(
+                "`{voice}` is neither an existing reference audio file nor a registered voice model in {}",
+                paths.models().display()
+            )
+        })?;
+        (Vec::new(), Some(descriptor.id.clone()))
+    };
+
+    let mut settings = NarrationSettings::new(Uuid::new_v4(), tts_model);
+    settings.language = language.to_owned();
+    settings.sample_rate = 24_000;
+    settings.reference_audio = reference_audio;
+    settings.reference_text = reference_text.filter(|text| !text.trim().is_empty());
+    settings.voice_model_id = voice_model_id;
+
+    let mut spec = python_worker_spec("books_worker.py");
+    spec.tab = "books".into();
+    spec.model_id = Some(tts_model.to_owned());
+    spec.requires_gpu = true;
+    spec.vram_mb = 4_096;
+    spec.env.insert(
+        "MEAIS_MODELS_DIR".into(),
+        paths.models().to_string_lossy().into_owned(),
+    );
+    spec.env
+        .insert("MEAIS_WORKER_KEEP_ALIVE".into(), "1".into());
+
+    let pool = Arc::new(PersistentWorkerPool::new().with_gpu_lock(GpuLock::from_paths(paths)));
+    let synthesizer = PoolTtsSynthesizer {
+        spec,
+        model_id: tts_model.to_owned(),
+        pool: pool.clone(),
+    };
+    let cache = NarrationCache::new(cache_dir);
+    let stress = StressDictionary::russian_defaults();
+
+    let narration_result: Result<Vec<(String, NarrationRunResult)>> = async {
+        let mut results = Vec::new();
+        for (index, chapter) in project.chapters.iter().enumerate() {
+            let mut chapter = chapter.clone();
+            chapter
+                .paragraphs
+                .retain(|paragraph| !paragraph.text.trim().is_empty());
+            if russian_stress {
+                for paragraph in &mut chapter.paragraphs {
+                    paragraph.text = stress.apply_pronunciation(&paragraph.text);
+                }
+            }
+            if chapter.paragraphs.is_empty() {
+                continue;
+            }
+            let output = chapters_dir.join(format!("chapter-{:04}-{}.flac", index + 1, chapter.id));
+            let run = narrate_chapter_with(
+                &chapter,
+                &cache,
+                &settings,
+                &output,
+                &synthesizer,
+                CancellationToken::new(),
+            )
+            .await
+            .with_context(|| format!("narrating chapter `{}`", chapter.title))?;
+            results.push((chapter.title, run));
+        }
+        Ok(results)
+    }
+    .await;
+    pool.release_all().await;
+    let results = narration_result?;
+    if results.is_empty() {
+        anyhow::bail!("book contains no chapters with text to narrate");
+    }
+    let export_chapters = results
+        .iter()
+        .map(|(title, run)| ExportChapter::new(title.clone(), vec![run.output_path.clone()]))
+        .collect();
+    let runs = results.into_iter().map(|(_, run)| run).collect();
+    Ok(BookNarrationSummary {
+        runs,
+        export_chapters,
+    })
+}
+
+fn remove_owned_dir(directory: &Path) -> Result<usize> {
+    if !directory.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for entry in
+        std::fs::read_dir(directory).with_context(|| format!("reading {}", directory.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir() && !file_type.is_symlink() {
+            removed += remove_owned_dir(&path)?;
+        } else {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            removed += 1;
+        }
+    }
+    std::fs::remove_dir(directory).with_context(|| format!("removing {}", directory.display()))?;
+    Ok(removed)
 }
 
 fn audiobook_summary(

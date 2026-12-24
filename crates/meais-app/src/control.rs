@@ -14,12 +14,15 @@ use meais_core::MeaisPaths;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use meais_books::audiobook::voice_training::dataset_needs_preparation;
+use meais_core::mdl::SuiteCatalog;
+
 use crate::commands::AppAction;
 use crate::i18n::Language;
 use crate::setup_wizard::WizardExample;
 use crate::shell::MeaisApp;
-use crate::state::{ModelForgeTab, Overlay, StudioTab};
-use crate::ui::ToastKind;
+use crate::state::{AppState, BooksMode, ModelForgeTab, Overlay, StudioTab};
+use crate::ui::{JobProgress, ToastKind};
 
 pub struct PendingControl {
     pub request: ControlRequest,
@@ -224,7 +227,7 @@ fn dispatch_request(
     let result = match request.command.as_str() {
         "open" => open_screen(app, &request.args),
         "status" => Ok(status(app)),
-        "actions" => Ok(json!({"actions": ACTION_REGISTRY})),
+        "actions" => Ok(json!({"actions": ACTION_SPECS})),
         "action" => run_named_action(app, &request.args),
         "notify" => notify(app, &request.args),
         "set" => set_setting(app, &request.args),
@@ -394,6 +397,7 @@ fn status(app: &MeaisApp) -> Value {
         "toasts": toasts,
         "jobs": state.jobs.snapshots(),
         "job_history_count": state.jobs.history.len(),
+        "tabs": tabs_status(state),
         "selected_paths": {
             "chat_session": state.chat.selected_session,
             "books_source": state.books.source_path,
@@ -422,6 +426,130 @@ fn tab_name(tab: StudioTab) -> &'static str {
     }
 }
 
+fn progress_running(progress: Option<&JobProgress>) -> bool {
+    progress.is_some_and(JobProgress::is_running)
+}
+
+fn progress_id(progress: Option<&JobProgress>) -> Option<&str> {
+    progress.map(|progress| progress.id.as_str())
+}
+
+fn tabs_status(state: &AppState) -> Value {
+    let books = &state.books;
+    let chapter = books.selected_chapter();
+    let voice_running = progress_running(state.jobs.voice.progress.as_ref());
+    let books_running = state.jobs.books.is_running();
+    let dubbing_running = state
+        .jobs
+        .dubbing
+        .progress
+        .as_ref()
+        .is_some_and(JobProgress::is_running);
+    let voices_tab_active = state.active_tab == StudioTab::ModelForge
+        && state.images.forge_tab == ModelForgeTab::Voices;
+    let forge_tab = match state.images.forge_tab {
+        ModelForgeTab::ImageLora => "image-lora",
+        ModelForgeTab::Voices => "voices",
+    };
+    let active_downloads = state
+        .jobs
+        .downloads
+        .values()
+        .filter(|download| download.progress.is_running())
+        .count();
+
+    json!({
+        "chat": {
+            "active": state.active_tab == StudioTab::Chat,
+            "session_id": state.chat.selected_session,
+            "session_title": state.chat.session.as_ref().map(|session| &session.metadata.title),
+            "composer_chars": state.chat.composer.chars().count(),
+            "generating": state.chat.generating,
+            "sidecar_status": format!("{:?}", state.chat.sidecar_status),
+            "model_id": state.chat.session.as_ref().map(|session| &session.metadata.model_id),
+            "notice": state.chat.notice,
+        },
+        "images": {
+            "active": state.active_tab == StudioTab::CanvasStudio,
+            "base_model_id": state.images.job.base_model_id,
+            "gallery_count": state.images.gallery.len(),
+            "dataset_root": state.images.training.dataset_root,
+            "output_dir": state.images.training.output_directory,
+            "has_dataset": state.images.dataset.is_some(),
+            "dataset_scanning": state.images.dataset_scanning,
+            "lora_running": progress_running(state.jobs.lora.progress.as_ref()),
+            "notice": state.images.notice,
+        },
+        "forge": {
+            "active": state.active_tab == StudioTab::ModelForge,
+            "subtab": forge_tab,
+            "dataset_root": state.images.training.dataset_root,
+            "output_dir": state.images.training.output_directory,
+            "dataset_images": state.images.dataset.as_ref().map(|dataset| dataset.entries.len()),
+            "lora_running": progress_running(state.jobs.lora.progress.as_ref()),
+            "notice": state.images.notice,
+        },
+        "books": {
+            "active": state.active_tab == StudioTab::Books && state.overlay.is_none(),
+            "mode": books.mode,
+            "has_book": books.book.is_some(),
+            "book_title": books.book.as_ref().map(|book| &book.metadata.title),
+            "chapters": books.book.as_ref().map_or(0, |book| book.chapters.len()),
+            "selected_chapter": books.selected_chapter,
+            "chapter_id": chapter.map(|chapter| chapter.id),
+            "chapter_title": chapter.map(|chapter| &chapter.title),
+            "selected_voice": books.selected_voice,
+            "voices_count": books.voices.len(),
+            "narration_queue_len": books.narration_queue.len(),
+            "audiobook_output": books.audiobook_output,
+            "audiobook_format": books.audiobook_format.extension(),
+            "running": books_running,
+            "job_id": progress_id(state.jobs.books.progress.as_ref()),
+            "notice": books.notice,
+        },
+        "voices": {
+            "active": voices_tab_active && state.overlay.is_none(),
+            "voice_name": state.voices.config.voice_name,
+            "dataset_dir": state.voices.config.dataset_dir,
+            "dataset_exists": state.voices.config.dataset_dir.exists(),
+            "needs_preparation": dataset_needs_preparation(&state.voices.config.dataset_dir)
+                || state.voices.config.dataset_dir.is_file(),
+            "clips": state.voices.clips.len(),
+            "preparing": state.voices.preparing,
+            "scanning": state.voices.scanning,
+            "running": voice_running,
+            "job_id": progress_id(state.jobs.voice.progress.as_ref()),
+            "has_plan": state.voices.plan.is_some(),
+            "error": state.voices.error,
+            "notice": state.voices.notice,
+        },
+        "dubbing": {
+            "active": state.active_tab == StudioTab::Dubbing,
+            "input_path": state.dubbing.input_path,
+            "output_path": state.dubbing.output_path,
+            "source_language": state.dubbing.source_language,
+            "target_language": state.dubbing.target_language,
+            "has_job": state.dubbing.state.is_some(),
+            "checkpoint_path": state.dubbing.checkpoint_path,
+            "next_stage": state.dubbing.resume_stage().map(|stage| format!("{stage:?}")),
+            "running": dubbing_running,
+            "job_id": progress_id(state.jobs.dubbing.progress.as_ref()),
+            "notice": state.dubbing.notice,
+        },
+        "models": {
+            "open": state.overlay == Some(Overlay::Models),
+            "installed_count": state.models.installed.len(),
+            "installed_ids": state.models.installed.iter().map(|model| &model.descriptor.id).collect::<Vec<_>>(),
+            "selected": state.models.selected,
+            "bundled_catalog_count": state.models.bundled_catalog.as_ref().map(|catalog| catalog.models.len()),
+            "has_signed_catalog": state.models.catalog.is_some(),
+            "resolving_downloads": state.models.bundled_downloads_running(),
+            "active_downloads": active_downloads,
+            "notice": state.models.notice,
+        },
+    })
+}
+
 fn overlay_name(overlay: Overlay) -> &'static str {
     match overlay {
         Overlay::Models => "models",
@@ -441,7 +569,7 @@ pub struct ActionSpec {
     pub description: &'static str,
 }
 
-pub const ACTION_REGISTRY: &[ActionSpec] = &[
+pub const ACTION_SPECS: &[ActionSpec] = &[
     ActionSpec {
         name: "new-chat",
         usage: "new-chat",
@@ -490,7 +618,38 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
     ActionSpec {
         name: "start-training",
         usage: "start-training",
-        description: "Start LoRA training after the button's validation",
+        description: "Start image LoRA training in Model Forge after the button's validation",
+    },
+    ActionSpec {
+        name: "start-voice-training",
+        usage: "start-voice-training",
+        description: "Start voice training on the Voices tab, auto-preparing the dataset if needed",
+    },
+    ActionSpec {
+        name: "start-narration",
+        usage: "start-narration",
+        description:
+            "Queue audiobook narration for the selected chapter in the current Books project",
+    },
+    ActionSpec {
+        name: "export-audiobook",
+        usage: "export-audiobook",
+        description: "Assemble and export the narrated audiobook for the current Books project",
+    },
+    ActionSpec {
+        name: "start-dubbing",
+        usage: "start-dubbing",
+        description: "Start movie dubbing with the current Dubbing tab inputs",
+    },
+    ActionSpec {
+        name: "refresh-models",
+        usage: "refresh-models",
+        description: "Refresh the installed models list in the Models panel",
+    },
+    ActionSpec {
+        name: "download-model",
+        usage: "download-model <model-id>",
+        description: "Queue a verified download for a bundled catalog model in the Models tab",
     },
     ActionSpec {
         name: "send-chat",
@@ -569,6 +728,8 @@ pub const ACTION_REGISTRY: &[ActionSpec] = &[
     },
 ];
 
+pub const ACTION_REGISTRY: &[ActionSpec] = ACTION_SPECS;
+
 #[derive(Debug, PartialEq, Eq)]
 enum NamedAction {
     App(AppAction),
@@ -578,6 +739,12 @@ enum NamedAction {
     CancelJob(String),
     ValidateForge,
     StartTraining,
+    StartVoiceTraining,
+    StartNarration,
+    ExportAudiobook,
+    StartDubbing,
+    RefreshModels,
+    DownloadModel(String),
     SendChat(String),
     SelectImage(PathBuf),
     DismissToasts,
@@ -616,6 +783,19 @@ fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
         "show-shortcuts" => no_args(NamedAction::App(AppAction::ShowShortcuts)),
         "validate-forge" => no_args(NamedAction::ValidateForge),
         "start-training" => no_args(NamedAction::StartTraining),
+        "start-voice-training" => no_args(NamedAction::StartVoiceTraining),
+        "start-narration" => no_args(NamedAction::StartNarration),
+        "export-audiobook" => no_args(NamedAction::ExportAudiobook),
+        "start-dubbing" => no_args(NamedAction::StartDubbing),
+        "refresh-models" => no_args(NamedAction::RefreshModels),
+        "download-model" => {
+            let model_id = one_arg(name, args)?;
+            if model_id.trim().is_empty() {
+                Err("Action `download-model` requires a non-blank model-id".into())
+            } else {
+                Ok(NamedAction::DownloadModel(model_id.into()))
+            }
+        }
         "dismiss-toasts" => no_args(NamedAction::DismissToasts),
         "toggle-language" => no_args(NamedAction::ToggleLanguage),
         "save-session" => no_args(NamedAction::SaveSession),
@@ -704,6 +884,12 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
             let id = app.state.start_lora_training()?;
             Ok(json!({"action": name, "job_id": id}))
         }
+        NamedAction::StartVoiceTraining => start_voice_training(&mut app.state, name),
+        NamedAction::StartNarration => start_narration(&mut app.state, name),
+        NamedAction::ExportAudiobook => export_audiobook(&mut app.state, name),
+        NamedAction::StartDubbing => start_dubbing(&mut app.state, name),
+        NamedAction::RefreshModels => refresh_models(&mut app.state, name),
+        NamedAction::DownloadModel(model_id) => download_model(&mut app.state, name, &model_id),
         NamedAction::SendChat(text) => {
             app.state.select_tab(StudioTab::Chat);
             app.state.chat.composer = text.clone();
@@ -800,6 +986,173 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
             Ok(json!({"action": name, "example": example.as_str(), "screen": example.as_str()}))
         }
     }
+}
+
+fn fail_with_voice_error(state: &mut AppState, message: String) -> Result<Value, String> {
+    state.voices.error = Some(message.clone());
+    Err(message)
+}
+
+fn start_voice_training(state: &mut AppState, name: &str) -> Result<Value, String> {
+    state.select_tab(StudioTab::ModelForge);
+    state.images.forge_tab = ModelForgeTab::Voices;
+    if progress_running(state.jobs.voice.progress.as_ref()) {
+        return fail_with_voice_error(state, "Voice training is already running".into());
+    }
+    if state.voices.preparing {
+        return fail_with_voice_error(
+            state,
+            "Wait for voice dataset preparation to finish before starting voice training".into(),
+        );
+    }
+    if state.voices.config.voice_name.trim().is_empty() {
+        return fail_with_voice_error(
+            state,
+            "Voice training requires a voice name in the Voices tab".into(),
+        );
+    }
+    if state.voices.config.dataset_dir.as_os_str().is_empty() {
+        return fail_with_voice_error(
+            state,
+            "Voice training requires a dataset folder or audio file in the Voices tab".into(),
+        );
+    }
+    if !state.voices.config.dataset_dir.exists() {
+        return fail_with_voice_error(
+            state,
+            format!(
+                "Voice dataset path does not exist: {}",
+                state.voices.config.dataset_dir.display()
+            ),
+        );
+    }
+    if let Err(error) = state.voices.config.validate() {
+        return fail_with_voice_error(state, error.to_string());
+    }
+    let config = state.voices.config.clone();
+    let needs_preparation =
+        dataset_needs_preparation(&config.dataset_dir) || config.dataset_dir.is_file();
+    let output_root = state.paths.state().join("voice-training");
+    if let Err(error) = state.jobs.start_voice(config.clone(), output_root) {
+        return fail_with_voice_error(state, error);
+    }
+    state.voices.error = None;
+    Ok(json!({
+        "action": name,
+        "job_id": progress_id(state.jobs.voice.progress.as_ref()),
+        "voice_name": config.voice_name,
+        "dataset": config.dataset_dir,
+        "preparing_dataset": needs_preparation,
+    }))
+}
+
+fn start_narration(state: &mut AppState, name: &str) -> Result<Value, String> {
+    state.select_tab(StudioTab::Books);
+    state.books.mode = BooksMode::Audiobook;
+    if state.jobs.books.is_running() {
+        return Err("A BookCraft narration or assembly job is already running".into());
+    }
+    if state.books.selected_voice.is_none() {
+        return Err("Create a voice profile before queuing narration".into());
+    }
+    let Some(chapter) = state.books.selected_chapter() else {
+        return Err("Load a book and select a chapter before narration".into());
+    };
+    let chapter_id = chapter.id;
+    state.books.start_queue_chapter(&mut state.jobs);
+    if state.jobs.books.is_running() {
+        Ok(json!({
+            "action": name,
+            "job_id": progress_id(state.jobs.books.progress.as_ref()),
+            "chapter_id": chapter_id,
+            "segments": state.books.narration_queue.len(),
+            "notice": state.books.notice,
+        }))
+    } else {
+        Err(state
+            .books
+            .notice
+            .clone()
+            .unwrap_or_else(|| "Narration was not queued".into()))
+    }
+}
+
+fn export_audiobook(state: &mut AppState, name: &str) -> Result<Value, String> {
+    state.select_tab(StudioTab::Books);
+    state.books.mode = BooksMode::Audiobook;
+    if state.jobs.books.is_running() {
+        return Err("A BookCraft narration or assembly job is already running".into());
+    }
+    let Some(book) = &state.books.book else {
+        return Err("Load a book before assembling the audiobook".into());
+    };
+    if book.chapters.is_empty() {
+        return Err("The book has no chapters".into());
+    }
+    if book.chapters.iter().any(|chapter| chapter.audio.is_none()) {
+        return Err("Narrate every chapter before assembling the audiobook".into());
+    }
+    state.books.start_assembly(&mut state.jobs);
+    if state.jobs.books.is_running() {
+        Ok(json!({
+            "action": name,
+            "job_id": progress_id(state.jobs.books.progress.as_ref()),
+            "output": state.books.audiobook_output,
+            "format": state.books.audiobook_format.extension(),
+            "notice": state.books.notice,
+        }))
+    } else {
+        Err(state
+            .books
+            .notice
+            .clone()
+            .unwrap_or_else(|| "Audiobook export was not queued".into()))
+    }
+}
+
+fn start_dubbing(state: &mut AppState, name: &str) -> Result<Value, String> {
+    state.select_tab(StudioTab::Dubbing);
+    let job_id = state
+        .dubbing
+        .start_pipeline(&mut state.jobs)
+        .inspect_err(|error| {
+            state.dubbing.notice = Some(error.clone());
+        })?;
+    Ok(json!({"action": name, "job_id": job_id}))
+}
+
+fn refresh_models(state: &mut AppState, name: &str) -> Result<Value, String> {
+    state.models.refresh(&state.paths);
+    state.overlay = Some(Overlay::Models);
+    Ok(json!({
+        "action": name,
+        "installed_count": state.models.installed.len(),
+        "selected": state.models.selected,
+        "bundled_catalog_count": state.models.bundled_catalog.as_ref().map(|catalog| catalog.models.len()),
+    }))
+}
+
+fn download_model(state: &mut AppState, name: &str, model_id: &str) -> Result<Value, String> {
+    if model_id.trim().is_empty() {
+        return Err("Action `download-model` requires a non-blank model-id".into());
+    }
+    let catalog = SuiteCatalog::bundled().map_err(|error| error.to_string())?;
+    if catalog.model(model_id).is_none() {
+        return Err(format!(
+            "Model is not in the bundled suite catalog: {model_id}"
+        ));
+    }
+    state
+        .models
+        .download_bundled_model(&state.paths, &mut state.jobs, model_id);
+    state.models.selected = Some(model_id.to_owned());
+    state.overlay = Some(Overlay::Models);
+    Ok(json!({
+        "action": name,
+        "model_id": model_id,
+        "resolving": true,
+        "notice": state.models.notice,
+    }))
 }
 
 fn notify(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
@@ -928,12 +1281,12 @@ mod tests {
 
     #[test]
     fn registry_entries_parse_with_their_documented_arity() {
-        for spec in ACTION_REGISTRY {
+        for spec in ACTION_SPECS {
             let args = match spec.name {
                 "retry-job" | "cancel-job" => vec!["job-id".into()],
                 "send-chat" => vec!["hello".into()],
                 "select-image" => vec!["image.png".into()],
-                "wizard-download-model" => vec!["z-image-turbo".into()],
+                "wizard-download-model" | "download-model" => vec!["z-image-turbo".into()],
                 "wizard-example" => vec!["chat".into()],
                 _ => Vec::new(),
             };
@@ -954,6 +1307,136 @@ mod tests {
             parse_action("send-chat", &[]).expect_err("text is required"),
             "Action `send-chat` requires exactly one non-empty argument"
         );
+    }
+
+    #[test]
+    fn new_live_control_actions_are_registered_and_parse_cleanly() {
+        let no_arg_actions = [
+            ("start-voice-training", NamedAction::StartVoiceTraining),
+            ("start-narration", NamedAction::StartNarration),
+            ("export-audiobook", NamedAction::ExportAudiobook),
+            ("start-dubbing", NamedAction::StartDubbing),
+            ("refresh-models", NamedAction::RefreshModels),
+        ];
+        for (name, expected) in &no_arg_actions {
+            assert!(
+                ACTION_SPECS.iter().any(|spec| spec.name == *name),
+                "{name} must be listed in ACTION_SPECS"
+            );
+            assert!(matches!(
+                parse_action(name, &[]),
+                Ok(ref actual) if actual == expected
+            ));
+            assert!(parse_action(name, &["unexpected".into()]).is_err());
+        }
+        assert!(ACTION_SPECS.iter().any(|spec| {
+            spec.name == "download-model" && spec.usage == "download-model <model-id>"
+        }));
+        assert_eq!(
+            parse_action("download-model", &["mirror-qwen3-asr-0.6b".into()]),
+            Ok(NamedAction::DownloadModel("mirror-qwen3-asr-0.6b".into()))
+        );
+        for bad in [
+            vec![],
+            vec!["".into()],
+            vec!["   ".into()],
+            vec!["one".into(), "two".into()],
+        ] {
+            assert!(parse_action("download-model", &bad).is_err());
+        }
+
+        let mut names = std::collections::BTreeSet::new();
+        for spec in ACTION_SPECS {
+            assert!(
+                names.insert(spec.name),
+                "duplicate action name: {}",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn start_voice_training_validates_inputs_and_queues_with_auto_preparation() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = AppState::new(MeaisPaths::from_home(temp.path()));
+
+        let error = start_voice_training(&mut state, "start-voice-training")
+            .expect_err("voice name required");
+        assert!(error.contains("voice name"), "{error}");
+        assert_eq!(state.active_tab, StudioTab::ModelForge);
+        assert_eq!(state.images.forge_tab, ModelForgeTab::Voices);
+        assert!(state.voices.error.is_some());
+
+        state.voices.config.voice_name = "Narrator".into();
+        let error =
+            start_voice_training(&mut state, "start-voice-training").expect_err("dataset required");
+        assert!(error.contains("dataset folder or audio file"), "{error}");
+
+        state.voices.config.dataset_dir = temp.path().join("missing-dataset");
+        let error = start_voice_training(&mut state, "start-voice-training")
+            .expect_err("dataset must exist");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(state.jobs.voice.pending.is_none());
+
+        let dataset_dir = temp.path().join("raw-recordings");
+        std::fs::create_dir_all(&dataset_dir).expect("create dataset dir");
+        std::fs::write(dataset_dir.join("take.wav"), b"raw-audio").expect("write wav");
+        state.voices.config.dataset_dir = dataset_dir;
+        let value =
+            start_voice_training(&mut state, "start-voice-training").expect("valid voice job");
+        assert_eq!(value["action"], json!("start-voice-training"));
+        assert_eq!(value["preparing_dataset"], json!(true));
+        assert!(value["job_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert!(state.jobs.voice.pending.is_some());
+        assert_eq!(state.voices.error, None);
+
+        let error =
+            start_voice_training(&mut state, "start-voice-training").expect_err("already running");
+        assert!(error.contains("already running"), "{error}");
+    }
+
+    #[test]
+    fn books_dubbing_and_models_actions_validate_missing_state() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = AppState::new(MeaisPaths::from_home(temp.path()));
+
+        assert!(start_narration(&mut state, "start-narration").is_err());
+        assert_eq!(state.active_tab, StudioTab::Books);
+        assert!(export_audiobook(&mut state, "export-audiobook").is_err());
+
+        let error = start_dubbing(&mut state, "start-dubbing").expect_err("empty dubbing input");
+        assert!(!error.is_empty());
+        assert_eq!(state.active_tab, StudioTab::Dubbing);
+        assert!(state.dubbing.notice.is_some());
+
+        let error = download_model(&mut state, "download-model", "not-a-bundled-model")
+            .expect_err("unknown catalog model rejected");
+        assert!(
+            error.contains("not in the bundled suite catalog"),
+            "{error}"
+        );
+
+        let refreshed = refresh_models(&mut state, "refresh-models").expect("refresh models");
+        assert_eq!(refreshed["action"], json!("refresh-models"));
+        assert_eq!(state.overlay, Some(Overlay::Models));
+    }
+
+    #[test]
+    fn status_tabs_report_every_major_tab() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = AppState::new(MeaisPaths::from_home(temp.path()));
+        let tabs = tabs_status(&state);
+        for tab in [
+            "chat", "images", "forge", "books", "voices", "dubbing", "models",
+        ] {
+            assert!(
+                tabs.get(tab).is_some_and(Value::is_object),
+                "missing tab `{tab}`"
+            );
+        }
+        assert_eq!(tabs["voices"]["active"], json!(false));
+        assert_eq!(tabs["books"]["has_book"], json!(false));
+        assert_eq!(tabs["models"]["installed_count"], json!(0));
     }
 
     #[test]

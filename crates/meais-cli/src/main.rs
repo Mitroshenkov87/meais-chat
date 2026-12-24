@@ -46,6 +46,7 @@ enum Command {
     Session(commands::session::SessionArgs),
     Setup(commands::setup::SetupArgs),
     Doctor(commands::doctor::DoctorArgs),
+    Voices(commands::voices::VoicesArgs),
 }
 
 impl Command {
@@ -63,6 +64,7 @@ impl Command {
             Self::Session(_) => "session",
             Self::Setup(_) => "setup",
             Self::Doctor(_) => "doctor",
+            Self::Voices(_) => "voices",
         }
     }
 }
@@ -102,6 +104,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Session(args) => commands::session::run(args, &paths, cli.json).await,
         Command::Setup(args) => commands::setup::run(args, &paths, cli.json).await,
         Command::Doctor(args) => commands::doctor::run(args, &paths, cli.json).await,
+        Command::Voices(args) => commands::voices::run(args, &paths, cli.json).await,
     }
 }
 
@@ -215,5 +218,217 @@ mod tests {
         Cli::try_parse_from(["meais", "images", "forge", "record.json"])
             .expect("legacy forge verification should parse");
         Cli::try_parse_from(["meais", "models", "list"]).expect("models list should still parse");
+    }
+
+    #[test]
+    fn voices_subcommands_parse_defaults_flags_and_json() {
+        for arguments in [
+            vec![
+                "meais",
+                "voices",
+                "prepare",
+                "--input",
+                "/tmp/raw.flac",
+                "--output",
+                "/tmp/dataset",
+            ],
+            vec![
+                "meais",
+                "--json",
+                "voices",
+                "prepare",
+                "--input",
+                "/tmp/raw-dir",
+                "--output",
+                "/tmp/dataset",
+                "--language",
+                "en",
+                "--min-sec",
+                "4.5",
+                "--max-sec",
+                "12",
+                "--target-minutes",
+                "12.5",
+                "--asr-model",
+                "custom-asr",
+                "--force",
+            ],
+            vec![
+                "meais",
+                "voices",
+                "train",
+                "--id",
+                "alice-voice",
+                "--name",
+                "Alice Voice",
+                "--dataset",
+                "/tmp/dataset",
+            ],
+            vec![
+                "meais",
+                "voices",
+                "train",
+                "--id",
+                "alice-voice",
+                "--name",
+                "Alice Voice",
+                "--notes",
+                "Clean studio takes",
+                "--dataset",
+                "/tmp/raw.flac",
+                "--base-model",
+                "mirror-qwen3-tts-12hz-1.7b-base",
+                "--steps",
+                "250",
+                "--language",
+                "en",
+                "--auto-prepare",
+                "--asr-model",
+                "custom-asr",
+                "--json",
+            ],
+            vec!["meais", "voices", "list"],
+            vec!["meais", "voices", "list", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("voices command should parse");
+            assert_eq!(cli.command.name(), "voices");
+        }
+        assert!(
+            Cli::try_parse_from(["meais", "voices", "prepare", "--input", "/tmp/a.flac"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "meais", "voices", "train", "--id", "alice", "--name", "Alice"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn books_narrate_and_audiobook_narrate_parse() {
+        for arguments in [
+            vec![
+                "meais",
+                "books",
+                "narrate",
+                "--input",
+                "/tmp/book.txt",
+                "--voice",
+                "alice-voice",
+            ],
+            vec![
+                "meais",
+                "books",
+                "narrate",
+                "--project",
+                "/tmp/project.json",
+                "--voice",
+                "/tmp/ref.flac",
+                "--reference-text",
+                "Reference transcript",
+                "--tts-model",
+                "custom-tts",
+                "--output-dir",
+                "/tmp/narrated",
+                "--export-m4b",
+                "/tmp/book.m4b",
+                "--export-opus",
+                "/tmp/book.opus",
+                "--language",
+                "en",
+                "--russian-stress",
+                "--keep-intermediates",
+                "--json",
+            ],
+            vec![
+                "meais",
+                "books",
+                "audiobook",
+                "/tmp/book.epub",
+                "--execute",
+                "--narrate",
+                "--voice",
+                "alice-voice",
+            ],
+            vec![
+                "meais",
+                "books",
+                "audiobook",
+                "--project",
+                "/tmp/project.json",
+                "--output",
+                "/tmp/book.opus",
+                "--format",
+                "opus",
+                "--execute",
+                "--narrate",
+                "--voice",
+                "/tmp/ref.flac",
+                "--reference-text",
+                "Ref text",
+                "--tts-model",
+                "custom-tts",
+                "--language",
+                "en",
+                "--russian-stress",
+                "--keep-intermediates",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("books narration command should parse");
+            assert_eq!(cli.command.name(), "books");
+        }
+        assert!(
+            Cli::try_parse_from(["meais", "books", "narrate", "--input", "/tmp/book.txt"]).is_err()
+        );
+    }
+
+    #[test]
+    fn dubbing_run_parses_defaults_and_all_flags() {
+        let cli = Cli::try_parse_from([
+            "meais",
+            "dubbing",
+            "run",
+            "--input",
+            "/tmp/movie.mkv",
+            "--output",
+            "/tmp/dubbed.mkv",
+        ])
+        .expect("minimal dubbing run should parse");
+        assert_eq!(cli.command.name(), "dubbing");
+
+        let full_arguments = [
+            "meais",
+            "--json",
+            "dubbing",
+            "run",
+            "--input",
+            "/tmp/movie.mp4",
+            "--output",
+            "/tmp/dubbed.mkv",
+            "--source-lang",
+            "de",
+            "--target-lang",
+            "ru",
+            "--voice",
+            "actor-voice-lora",
+            "--reference-audio",
+            "/tmp/ref.flac",
+            "--reference-text",
+            "Guten Tag",
+            "--asr-model",
+            "custom-asr",
+            "--diarization-model",
+            "custom-diar",
+            "--translation-model",
+            "mirror-opus-mt-de-ru",
+            "--tts-model",
+            "custom-tts",
+            "--work-dir",
+            "/tmp/dub-work",
+            "--keep-intermediates",
+        ];
+        Cli::try_parse_from(full_arguments).expect("full dubbing run should parse");
+        assert!(Cli::try_parse_from(["meais", "dubbing", "run", "--input", "/tmp/a.mkv"]).is_err());
+        assert!(
+            Cli::try_parse_from(["meais", "dubbing", "run", "--output", "/tmp/b.mkv"]).is_err()
+        );
     }
 }

@@ -1,13 +1,15 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use meais_chat_engine::CancellationToken;
 use meais_core::{
     gpu_lock::GpuLock,
     worker::{
-        WorkerEnvelope, WorkerEvent, WorkerMessage, WorkerRequest, WorkerSpec, WorkerSupervisor,
+        PersistentWorkerPool, WorkerEnvelope, WorkerEvent, WorkerMessage, WorkerRequest,
+        WorkerSpec, WorkerSupervisor,
     },
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -100,6 +102,10 @@ pub struct DubbingWorkerBridge {
     spec: WorkerSpec,
     gpu_lock: GpuLock,
     ffmpeg: Option<PathBuf>,
+    persistent_pool: Option<Arc<PersistentWorkerPool>>,
+    voice: Option<String>,
+    reference_audio: Option<PathBuf>,
+    reference_text: Option<String>,
 }
 
 impl DubbingWorkerBridge {
@@ -109,11 +115,32 @@ impl DubbingWorkerBridge {
             spec,
             gpu_lock,
             ffmpeg: None,
+            persistent_pool: None,
+            voice: None,
+            reference_audio: None,
+            reference_text: None,
         }
     }
 
     pub fn with_ffmpeg(mut self, ffmpeg: impl Into<PathBuf>) -> Self {
         self.ffmpeg = Some(ffmpeg.into());
+        self
+    }
+
+    pub fn with_persistent_pool(mut self, pool: Arc<PersistentWorkerPool>) -> Self {
+        self.persistent_pool = Some(pool);
+        self
+    }
+
+    pub fn with_voice_options(
+        mut self,
+        voice: Option<String>,
+        reference_audio: Option<PathBuf>,
+        reference_text: Option<String>,
+    ) -> Self {
+        self.voice = voice.filter(|value| !value.trim().is_empty());
+        self.reference_audio = reference_audio;
+        self.reference_text = reference_text.filter(|value| !value.trim().is_empty());
         self
     }
 
@@ -227,8 +254,27 @@ impl DubbingWorkerBridge {
                 ));
             }
         }
+        let mut input = serde_json::to_value(&request)?;
+        if let Some(object) = input.as_object_mut() {
+            if let Some(voice) = &self.voice {
+                object.insert("voice".into(), Value::String(voice.clone()));
+                object.insert("voice_model_id".into(), Value::String(voice.clone()));
+            }
+            if let Some(reference_audio) = &self.reference_audio {
+                object.insert(
+                    "reference_audio".into(),
+                    Value::String(reference_audio.to_string_lossy().into_owned()),
+                );
+            }
+            if let Some(reference_text) = &self.reference_text {
+                object.insert(
+                    "reference_text".into(),
+                    Value::String(reference_text.clone()),
+                );
+            }
+        }
         let response: SynthesizeTtsResponse = self
-            .execute("synthesize_tts", &request.model_id, &request, cancellation)
+            .execute("synthesize_tts", &request.model_id, &input, cancellation)
             .await?;
         response.segment.validate()?;
         if response.segment.source_segment_id != request.segment.source_segment_id
@@ -371,15 +417,20 @@ impl DubbingWorkerBridge {
         let lock_model_id = envelope_model_id
             .clone()
             .unwrap_or_else(|| "original-audio-passthrough".into());
-        let envelope = WorkerEnvelope::request(WorkerRequest {
+        let worker_request = WorkerRequest {
             operation: operation.into(),
             model_id: envelope_model_id,
             input: serde_json::to_value(request)?,
             parameters,
-        });
+        };
         let mut spec = self.spec.clone();
         spec.model_id = Some(lock_model_id);
         spec.requires_gpu = true;
+        if let Some(pool) = &self.persistent_pool {
+            let response = pool.execute(spec, worker_request).await?;
+            return serde_json::from_value(response.result.output).map_err(Into::into);
+        }
+        let envelope = WorkerEnvelope::request(worker_request);
         let supervisor = WorkerSupervisor::new(spec).with_gpu_lock(self.gpu_lock.clone());
         let mut handle = supervisor.spawn(envelope).await?;
         let mut result = None;

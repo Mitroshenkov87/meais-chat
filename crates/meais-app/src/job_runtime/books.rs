@@ -392,6 +392,60 @@ impl JobRuntime {
     }
 }
 
+pub(super) fn register_trained_voice_lora_mdl(
+    models_dir: &Path,
+    output: &Value,
+    voice_name: &str,
+    base_model: &str,
+) -> Result<Option<PathBuf>, String> {
+    use meais_books::audiobook::voice_training::{register_voice_lora_in_mdl_store, voice_id};
+
+    if output.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    if let Some(existing) = output
+        .get("mdl_model_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|dir| dir.join("meais-model.json").is_file())
+    {
+        return Ok(Some(existing));
+    }
+    let Some(adapter_dir) = output
+        .get("adapter_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+    else {
+        return Ok(None);
+    };
+    let mut slug = voice_id(voice_name);
+    let ascii_valid = !slug.is_empty()
+        && slug
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !ascii_valid {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        voice_name.hash(&mut hasher);
+        slug = format!("voice-{:016x}", hasher.finish());
+    }
+    let dir = register_voice_lora_in_mdl_store(
+        models_dir,
+        &adapter_dir,
+        &slug,
+        voice_name,
+        None,
+        Some(base_model),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(Some(dir))
+}
+
 fn map_segments(queue: &NarrationQueue) -> Vec<(Uuid, Uuid)> {
     queue
         .jobs()

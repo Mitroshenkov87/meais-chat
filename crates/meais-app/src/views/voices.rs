@@ -1,5 +1,5 @@
 use egui::{CollapsingHeader, DragValue, Grid, RichText, ScrollArea, TextEdit};
-use meais_books::audiobook::voice_training::total_audio_minutes;
+use meais_books::audiobook::voice_training::{dataset_needs_preparation, total_audio_minutes};
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_core::MeaisPaths;
 
@@ -38,7 +38,7 @@ pub fn show(
             ui,
             tr("Dataset and adapter"),
             Some(tr(
-                "WAV clips with TXT sidecars or metadata.csv transcripts",
+                "Long audio or a folder of clips — automatic slicing and transcription to 24 kHz FLAC",
             )),
         );
         Grid::new("voice-training-fields")
@@ -50,7 +50,7 @@ pub fn show(
                     TextEdit::singleline(&mut state.config.voice_name).desired_width(f32::INFINITY),
                 );
                 ui.end_row();
-                ui.label(tr("Dataset directory"));
+                ui.label(tr("Dataset folder or audio file"));
                 if manual_settings {
                     path_editor(ui, &mut state.config.dataset_dir);
                 } else {
@@ -58,16 +58,44 @@ pub fn show(
                         RichText::new(crate::views::folder_label(&state.config.dataset_dir))
                             .color(crate::theme::TEXT_PRIMARY),
                     );
-                    if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
-                        if let Some(folder) =
-                            crate::views::native_pick_folder(&state.config.dataset_dir)
-                        {
-                            state.config.dataset_dir = folder;
-                        }
-                    }
                 }
                 ui.end_row();
             });
+        ui.add_space(SPACE_2);
+        ui.horizontal_wrapped(|ui| {
+            if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
+                if let Some(folder) = crate::views::native_pick_folder(&state.config.dataset_dir) {
+                    state.config.dataset_dir = folder;
+                }
+            }
+            if icon_text_button(ui, OrbIcon::Folder, tr("Choose audio file...")).clicked() {
+                if let Some(file) = crate::views::native_pick_file(
+                    &state.config.dataset_dir,
+                    tr("Choose audio file..."),
+                ) {
+                    state.config.dataset_dir = file;
+                }
+            }
+            let running = jobs
+                .voice
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.is_running());
+            if icon_text_button(
+                ui,
+                OrbIcon::Scan,
+                tr("Prepare dataset (slice + transcribe)"),
+            )
+            .clicked()
+                && !state.preparing
+                && !running
+            {
+                state.prepare_dataset(paths, language);
+            }
+            if state.preparing {
+                ui.label(tr("Slicing audio and transcribing clips..."));
+            }
+        });
         ui.add_space(SPACE_2);
         if manual_settings {
             CollapsingHeader::new(tr("Advanced"))
@@ -301,7 +329,22 @@ pub fn show(
     }
 
     match action {
-        Some(Action::Scan) => state.scan(),
+        Some(Action::Scan) => {
+            if dataset_needs_preparation(&state.config.dataset_dir)
+                || state.config.dataset_dir.is_file()
+            {
+                state.error = Some(
+                    if language == Language::Russian {
+                        "Сначала подготовьте датасет кнопкой «Подготовить датасет (нарезка + расшифровка)» или нажмите «Начать обучение голоса» — подготовка запустится автоматически."
+                    } else {
+                        "Run \"Prepare dataset (slice + transcribe)\" first, or press Start voice training and preparation will run automatically."
+                    }
+                    .into(),
+                );
+            } else {
+                state.scan();
+            }
+        }
         Some(Action::DryRun) => state.dry_run(),
         Some(Action::StartTraining) => {
             if let Err(error) =

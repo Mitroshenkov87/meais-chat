@@ -271,8 +271,9 @@ fn app_executable() -> PathBuf {
 
 fn status_text(data: &Value) -> String {
     let panels = &data["open_panels"];
+    let tabs = &data["tabs"];
     format!(
-        "Screen: {}\nStudio: {}\nLanguage: {}\nPanels: left {}, right {}, overlay {}\nReduce motion: {}\nToasts: {}\nJobs: {}\nViewer folder: {}\nForge dataset: {}\nDubbing input: {}",
+        "Screen: {}\nStudio: {}\nLanguage: {}\nPanels: left {}, right {}, overlay {}\nReduce motion: {}\nToasts: {}\nJobs: {}\nViewer folder: {}\nForge dataset: {}\nDubbing input: {}\nBooks: chapters {}, selected {}, narration running {}\nVoices: {}, dataset {} (running {})\nModels: {} installed, {} active downloads",
         data["screen"].as_str().unwrap_or("unknown"),
         data["studio"].as_str().unwrap_or("unknown"),
         data["language"].as_str().unwrap_or("unknown"),
@@ -285,5 +286,68 @@ fn status_text(data: &Value) -> String {
         data["selected_paths"]["viewer_folder"].as_str().unwrap_or("none"),
         data["selected_paths"]["forge_dataset"].as_str().unwrap_or("none"),
         data["selected_paths"]["dubbing_input"].as_str().unwrap_or("none"),
+        tabs["books"]["chapters"].as_u64().unwrap_or(0),
+        tabs["books"]["selected_chapter"].as_u64().unwrap_or(0),
+        tabs["books"]["running"].as_bool().unwrap_or(false),
+        tabs["voices"]["voice_name"].as_str().unwrap_or("unnamed"),
+        tabs["voices"]["dataset_dir"].as_str().unwrap_or("none"),
+        tabs["voices"]["running"].as_bool().unwrap_or(false),
+        tabs["models"]["installed_count"].as_u64().unwrap_or(0),
+        tabs["models"]["active_downloads"].as_u64().unwrap_or(0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{Cli, Command};
+
+    fn parse_gui_action(argv: &[&str]) -> (String, Vec<String>) {
+        let cli = Cli::try_parse_from(argv).expect("gui action should parse");
+        match cli.command {
+            Command::Gui(GuiArgs {
+                command: GuiCommand::Action { name, args },
+            }) => (name, args),
+            other => panic!("expected gui action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gui_actions_for_major_tabs_parse_names_and_arguments() {
+        for (name, extra) in [
+            ("start-voice-training", vec![]),
+            ("start-narration", vec![]),
+            ("export-audiobook", vec![]),
+            ("start-dubbing", vec![]),
+            ("refresh-models", vec![]),
+            ("download-model", vec!["mirror-qwen3-asr-0.6b"]),
+            ("wizard-download-model", vec!["mirror-qwen3-asr-0.6b"]),
+            ("start-training", vec![]),
+        ] {
+            let mut argv = vec!["meais", "gui", "action", name];
+            argv.extend(extra.iter().copied());
+            let (parsed_name, parsed_args) = parse_gui_action(&argv);
+            assert_eq!(parsed_name, name);
+            assert_eq!(parsed_args, extra);
+        }
+    }
+
+    #[test]
+    fn gui_action_passes_hyphenated_and_missing_model_id_through_to_control_validation() {
+        let (name, args) = parse_gui_action(&["meais", "gui", "action", "download-model"]);
+        assert_eq!(name, "download-model");
+        assert!(args.is_empty());
+
+        let (name, args) = parse_gui_action(&[
+            "meais",
+            "gui",
+            "action",
+            "download-model",
+            "--some-model-id",
+        ]);
+        assert_eq!(name, "download-model");
+        assert_eq!(args, vec!["--some-model-id"]);
+    }
 }

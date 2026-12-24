@@ -551,12 +551,14 @@ impl AppState {
         let viewer_busy = self.viewer.poll_background();
         self.images.poll_dataset_scan();
         self.voices.poll_scan();
+        self.voices.poll_prepare();
         self.models.poll_verification(runtime);
         self.models.poll_bundled_downloads(&mut self.jobs);
         self.wizard.poll_background(&mut self.jobs);
         viewer_busy
             || self.images.dataset_scanning
             || self.voices.scanning
+            || self.voices.preparing
             || self.models.verification_running()
             || self.models.bundled_downloads_running()
             || self.wizard.plan_loading

@@ -45,6 +45,7 @@ pub struct DubbingPipeline {
     worker: DubbingWorkerBridge,
     ffprobe: PathBuf,
     ffmpeg: PathBuf,
+    auto_cleanup: bool,
 }
 
 impl DubbingPipeline {
@@ -54,6 +55,7 @@ impl DubbingPipeline {
             worker,
             ffprobe: PathBuf::from("ffprobe"),
             ffmpeg: PathBuf::from("ffmpeg"),
+            auto_cleanup: true,
         }
     }
 
@@ -64,6 +66,11 @@ impl DubbingPipeline {
     ) -> Self {
         self.ffprobe = ffprobe.into();
         self.ffmpeg = ffmpeg.into();
+        self
+    }
+
+    pub fn with_auto_cleanup(mut self, auto_cleanup: bool) -> Self {
+        self.auto_cleanup = auto_cleanup;
         self
     }
 
@@ -194,7 +201,7 @@ impl DubbingPipeline {
                                 .into()
                         });
                     }
-                    if stage == PipelineStage::MuxMkv {
+                    if stage == PipelineStage::MuxMkv && self.auto_cleanup {
                         let message = match cleanup_intermediate_audio(&state) {
                             Ok(count) => {
                                 format!("Dubbed video saved; removed {count} temporary audio files")

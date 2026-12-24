@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import json
 import re
+import shutil
 import subprocess
+import tempfile
 import types
 import uuid
 import wave
@@ -414,12 +416,51 @@ def asr_diarize(request_id, data, parameters=None):
         runtime = "qwen_asr" if model_id == "mirror-qwen3-asr-0.6b" else "faster_whisper"
         mode = runtime_info(runtime, device, model_id)
         mode["diarization_runtime"] = "pyannote" if used_pyannote else "mfcc_clustering"
-        return _transcript_output(vocals_path, getattr(info, "language", data.get("source_language")), raw, words, mode)
+        output = _transcript_output(vocals_path, getattr(info, "language", data.get("source_language")), raw, words, mode)
+        clips_dir = Path(data.get("work_dir") or (Path(vocals_path).parent / "reference-clips"))
+        _attach_reference_clips(output["transcript"], vocals_path, clips_dir)
+        return output
     asr_id = request_model_id(data, parameters, "asr_model_id", "model_id", default="mirror-qwen3-asr-0.6b")
     package = "qwen-asr" if asr_id == "mirror-qwen3-asr-0.6b" else "faster-whisper"
     raise DomainError(
         f"ASR cannot run: model `{asr_id}` or the {package} package is unavailable; no transcript was written"
     )
+
+
+def _attach_reference_clips(transcript, vocals_path, clips_dir):
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None or not Path(vocals_path).is_file():
+        return
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    by_speaker = {}
+    for segment in transcript.get("segments", []):
+        start_ms = int(segment.get("start_ms", 0))
+        end_ms = int(segment.get("end_ms", start_ms))
+        duration_ms = min(max(0, end_ms - start_ms), 15000)
+        if duration_ms < 400:
+            continue
+        destination = clips_dir / f"{segment['id']}.flac"
+        completed = subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-ss", f"{start_ms / 1000.0:.3f}",
+             "-i", str(vocals_path), "-t", f"{duration_ms / 1000.0:.3f}",
+             "-vn", "-map", "0:a:0", "-ac", "1", "-ar", "24000", "-c:a", "flac", str(destination)],
+            capture_output=True, text=True, check=False,
+        )
+        if completed.returncode != 0 or not destination.is_file():
+            continue
+        segment["reference_audio"] = str(destination)
+        score = min(1.0, max(0.0, float(segment.get("confidence", 0.8))))
+        entry = {
+            "path": str(destination),
+            "source_segment_id": segment["id"],
+            "duration_ms": duration_ms,
+            "quality_score": score,
+        }
+        by_speaker.setdefault(segment.get("speaker"), []).append((duration_ms, score, entry))
+    for profile in transcript.get("speakers", []):
+        candidates = by_speaker.get(profile.get("id"), [])
+        candidates.sort(key=lambda item: (-int(item[0] >= 2000), -item[1], -item[0]))
+        profile["reference_clips"] = [entry for _, _, entry in candidates[:4]]
 
 
 def _qwen_clone(request_id, data, model_id):
@@ -434,22 +475,81 @@ def _qwen_clone(request_id, data, model_id):
             str(resolve_model_dir(model_id)), device_map="cuda" if device == "cuda" else None,
             dtype=torch.bfloat16 if device == "cuda" else torch.float32, attn_implementation="sdpa",
         )
+        from books_worker import (
+            _adapter_reference_text,
+            _apply_voice_adapter,
+            _find_ref_sample,
+            _generate_tts,
+            _generated_samples,
+            _normalize_ref_audio,
+        )
+
+        parameters = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+        voice = data.get("voice") or parameters.get("voice")
+        voice_model_id = (
+            data.get("voice_model_id")
+            or data.get("adapter_model_id")
+            or parameters.get("voice_model_id")
+            or parameters.get("adapter_model_id")
+        )
+        if not voice_model_id and isinstance(voice, str) and resolve_model_dir(voice):
+            voice_model_id = voice
+        reference_audio = data.get("reference_audio") or parameters.get("reference_audio")
+        if isinstance(reference_audio, (list, tuple)):
+            reference_audio = reference_audio[0] if reference_audio else None
+        reference_text = str(data.get("reference_text") or parameters.get("reference_text") or "")
         reference_clip = data.get("reference_clip") or {}
-        reference = reference_clip.get("path")
+
+        adapter_id = None
+        speaker_name = None
+        if voice_model_id:
+            adapter_id = _apply_voice_adapter(model, {"voice_model_id": voice_model_id})
+        elif isinstance(voice, str) and voice.strip():
+            speaker_name = voice.strip()
+
+        reference = None
+        if reference_audio:
+            reference = Path(str(reference_audio)).expanduser()
+            if not reference.is_file():
+                raise DomainError(f"reference audio {reference} does not exist")
+        elif adapter_id:
+            adapter_root = resolve_model_dir(adapter_id)
+            sample = _find_ref_sample(adapter_root) if adapter_root is not None else None
+            if sample is not None:
+                reference = sample
+                if not reference_text:
+                    reference_text = _adapter_reference_text(adapter_root)
+            elif reference_clip.get("path") and Path(reference_clip["path"]).is_file():
+                reference = Path(reference_clip["path"])
+        elif reference_clip.get("path") and Path(reference_clip["path"]).is_file():
+            reference = Path(reference_clip["path"])
+
         text = data["segment"]["translated_text"]
-        language = {"ru": "Russian", "en": "English"}.get(str(data.get("target_language", "")).lower(), "Auto")
+        target_lang = str(data.get("target_language") or parameters.get("target_language") or "").lower()
+        language = {"ru": "Russian", "en": "English", "de": "German"}.get(target_lang, target_lang or "Auto")
         check_cancelled()
         emit_progress(request_id, 0.5, "synthesizing", model_id)
         if reference:
-            prompt = model.create_voice_clone_prompt(ref_audio=reference, ref_text=data.get("reference_text", ""), x_vector_only_mode=not bool(data.get("reference_text")))
+            with tempfile.TemporaryDirectory(prefix="meais-dub-ref-") as temporary:
+                ref_path = _normalize_ref_audio(Path(reference), Path(temporary))
+                prompt = model.create_voice_clone_prompt(
+                    ref_audio=str(ref_path), ref_text=reference_text,
+                    x_vector_only_mode=not bool(reference_text),
+                )
             waveforms, rate = model.generate_voice_clone(text=text, language=language, voice_clone_prompt=prompt)
             samples = waveforms[0]
         else:
-            from books_worker import _generate_tts, _generated_samples
-
-            result = _generate_tts(model, {"language": language, "reference_audio": []}, text, request_id=request_id)
+            result = _generate_tts(
+                model,
+                {"language": language, "reference_audio": [], "speaker": speaker_name},
+                text,
+                request_id=request_id,
+            )
             samples, rate = _generated_samples(result)
-        return samples, int(rate), runtime_info("qwen_tts", device, model_id)
+        info = runtime_info("qwen_tts", device, model_id)
+        if adapter_id:
+            info["voice_adapter_id"] = adapter_id
+        return samples, int(rate), info
     except (Cancelled, InvalidRequest):
         raise
     except DomainError:

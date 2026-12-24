@@ -1,10 +1,13 @@
+use meais_books::audiobook::voice_training::prepare_voice_dataset;
 use meais_books::audiobook::voice_training::voice_id;
 use meais_books::audiobook::voice_training::write_dry_run_manifest;
-use meais_books::audiobook::voice_training::TrainingClip;
 use meais_books::audiobook::voice_training::VoiceTrainingConfig;
 use meais_books::audiobook::voice_training::VoiceTrainingPlan;
 use meais_books::audiobook::voice_training::{
     dry_run as dry_run_voice, scan_dataset as scan_voice_dataset,
+};
+use meais_books::audiobook::voice_training::{
+    TrainingClip, VoicePrepareRequest, VoicePrepareResult,
 };
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_books::audiobook::voices::VoiceRegistry;
@@ -528,6 +531,8 @@ impl ImagesViewState {
     }
 }
 
+type VoicePrepareTaskResult = Result<(VoicePrepareResult, Vec<TrainingClip>), String>;
+
 #[derive(Default)]
 pub struct VoiceTrainingState {
     pub config: VoiceTrainingConfig,
@@ -537,10 +542,113 @@ pub struct VoiceTrainingState {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub scanning: bool,
+    pub preparing: bool,
     scan_task: Option<BackgroundTask<Result<Vec<TrainingClip>, String>>>,
+    prepare_task: Option<BackgroundTask<VoicePrepareTaskResult>>,
+    prepare_language: crate::i18n::Language,
 }
 
 impl VoiceTrainingState {
+    pub fn prepare_dataset(&mut self, paths: &MeaisPaths, language: crate::i18n::Language) {
+        self.error = None;
+        self.notice = None;
+        let input = self.config.dataset_dir.clone();
+        if input.as_os_str().is_empty() {
+            self.error = Some(
+                if language == crate::i18n::Language::Russian {
+                    "Выберите папку с записями или аудиофайл для подготовки датасета."
+                } else {
+                    "Choose a recording folder or an audio file to prepare the dataset."
+                }
+                .into(),
+            );
+            return;
+        }
+        let output_dir = if input.is_dir() {
+            input.clone()
+        } else {
+            let slug = voice_id(&self.config.voice_name);
+            let folder = if slug.is_empty() {
+                input
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .filter(|stem| !stem.trim().is_empty())
+                    .unwrap_or_else(|| "dataset".into())
+            } else {
+                slug
+            };
+            paths.state().join("voice-datasets").join(folder)
+        };
+        let request = VoicePrepareRequest {
+            input_path: input,
+            output_dir,
+            language: if language == crate::i18n::Language::Russian {
+                "ru".into()
+            } else {
+                "en".into()
+            },
+            ..VoicePrepareRequest::default()
+        };
+        self.preparing = true;
+        self.prepare_language = language;
+        self.prepare_task = Some(BackgroundTask::spawn(move || {
+            let prepared = prepare_voice_dataset(&request).map_err(|error| error.to_string())?;
+            let clips = scan_voice_dataset(&prepared.output_dir).unwrap_or_default();
+            Ok((prepared, clips))
+        }));
+    }
+
+    pub fn poll_prepare(&mut self) {
+        let outcome = self.prepare_task.as_ref().map(|task| task.poll());
+        match outcome {
+            Some(TaskPoll::Ready(result)) => {
+                self.prepare_task = None;
+                self.preparing = false;
+                match result {
+                    Ok((prepared, clips)) => {
+                        self.config.dataset_dir = prepared.output_dir.clone();
+                        self.plan = None;
+                        if !clips.is_empty() {
+                            self.clips = clips;
+                        }
+                        let minutes = prepared.total_seconds / 60.0;
+                        self.notice = Some(
+                            if self.prepare_language == crate::i18n::Language::Russian {
+                                format!(
+                                "Датасет готов: {} фрагментов ({:.1} мин), расшифровано: {}, уже готово: {}",
+                                prepared.clips_count, minutes, prepared.transcribed_count, prepared.skipped_count
+                            )
+                            } else {
+                                format!(
+                                "Dataset ready: {} clips ({:.1} min), {} transcribed, {} already done",
+                                prepared.clips_count, minutes, prepared.transcribed_count, prepared.skipped_count
+                            )
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.error =
+                            Some(if self.prepare_language == crate::i18n::Language::Russian {
+                                format!("Не удалось подготовить датасет: {error}")
+                            } else {
+                                format!("Dataset preparation failed: {error}")
+                            });
+                    }
+                }
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.prepare_task = None;
+                self.preparing = false;
+                self.error = Some(if self.prepare_language == crate::i18n::Language::Russian {
+                    "Процесс подготовки датасета прервался.".into()
+                } else {
+                    "The dataset preparation process disconnected.".into()
+                });
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+    }
+
     pub fn scan(&mut self) {
         self.error = None;
         self.notice = None;

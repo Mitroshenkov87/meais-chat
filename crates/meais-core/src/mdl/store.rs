@@ -180,13 +180,33 @@ impl ModelStore {
             if !entry.file_type().is_file() || entry.file_name() != MODEL_DESCRIPTOR_FILE {
                 continue;
             }
-            let descriptor = read_descriptor(entry.path())?;
+            let descriptor = match read_descriptor(entry.path()) {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %entry.path().display(),
+                        error = %error,
+                        "skipping model folder with invalid meais-model.json"
+                    );
+                    continue;
+                }
+            };
             let root = entry
                 .path()
                 .parent()
                 .expect("a descriptor path always has a parent")
                 .to_path_buf();
-            let views = self.views_for_path(&root)?;
+            let views = match self.views_for_path(&root) {
+                Ok(views) => views,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %root.display(),
+                        error = %error,
+                        "could not load model folder views; listing model without views"
+                    );
+                    Vec::new()
+                }
+            };
             installed.push(InstalledModel {
                 root,
                 descriptor,
@@ -397,5 +417,49 @@ mod tests {
                 .expect("direct model"),
             direct
         );
+    }
+
+    #[test]
+    fn list_installed_skips_corrupt_sibling_descriptors() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = ModelStore::new(directory.path());
+        let good = directory.path().join("good-voice");
+        std::fs::create_dir_all(&good).expect("good model folder");
+        std::fs::write(
+            good.join("meais-model.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "meais-model/1",
+                "id": "good-voice",
+                "name": "Good Voice",
+                "version": "1.0.0",
+                "kind": "lora",
+                "license": {"spdx": "Apache-2.0"},
+                "files": [{
+                    "path": "adapter_model.safetensors",
+                    "sha256": "ab".repeat(32),
+                    "size_bytes": 128
+                }]
+            }))
+            .expect("valid descriptor json"),
+        )
+        .expect("write valid descriptor");
+
+        let partial = directory.path().join("legacy-partial");
+        std::fs::create_dir_all(&partial).expect("partial folder");
+        std::fs::write(
+            partial.join("meais-model.json"),
+            br#"{"schema":"meais-model/1","id":"legacy-partial"}"#,
+        )
+        .expect("write partial descriptor");
+
+        let broken = directory.path().join("third-party-broken");
+        std::fs::create_dir_all(&broken).expect("broken folder");
+        std::fs::write(broken.join("meais-model.json"), b"{not valid json")
+            .expect("write broken json");
+
+        let installed = store.list_installed().expect("list installed models");
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].descriptor.id, "good-voice");
+        assert!(store.read_model("legacy-partial").is_err());
     }
 }

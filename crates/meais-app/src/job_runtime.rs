@@ -436,21 +436,33 @@ impl JobRuntime {
         let Some(request) = state.jobs.voice.pending.take() else {
             return;
         };
+        let models_root = state.paths.models().to_path_buf();
         let mut spec = python_worker_spec("books_worker.py");
         spec.tab = "images/forge/voices".into();
         spec.model_id = Some(request.config.base_model_id.clone());
         spec.requires_gpu = true;
         spec.vram_mb = 12_288;
+        spec.env.insert(
+            "MEAIS_MODELS_DIR".into(),
+            models_root.to_string_lossy().into_owned(),
+        );
         let supervisor =
             WorkerSupervisor::new(spec).with_gpu_lock(GpuLock::from_paths(&state.paths));
-        let worker_request = WorkerRequest {
+        let dataset_source = request.config.dataset_dir.clone();
+        let prepare_target_fallback = request.output_dir.join("dataset");
+        let ui_language = state.settings.language;
+        let voice_name = request.config.voice_name.clone();
+        let base_model_id = request.config.base_model_id.clone();
+        let mut worker_request = WorkerRequest {
             operation: "books.voice_train".into(),
-            model_id: Some(request.config.base_model_id.clone()),
+            model_id: Some(base_model_id.clone()),
             input: serde_json::json!({
-                "dataset": request.config.dataset_dir,
+                "dataset": dataset_source,
                 "output_dir": request.output_dir,
-                "voice_id": request.config.voice_name,
-                "base_model_id": request.config.base_model_id,
+                "voice_id": voice_name,
+                "voice_name": voice_name,
+                "models_dir": models_root.to_string_lossy().to_string(),
+                "base_model_id": base_model_id,
                 "rank": request.config.rank,
                 "alpha": request.config.alpha,
                 "lr": request.config.lr,
@@ -473,8 +485,84 @@ impl JobRuntime {
         let cancellation = request.cancellation;
         let (sender, receiver) = mpsc::unbounded_channel();
         runtime.spawn(async move {
-            let result =
-                run_voice_worker(supervisor, worker_request, cancellation, sender.clone()).await;
+            let outcome = async {
+                if meais_books::audiobook::voice_training::dataset_needs_preparation(
+                    &dataset_source,
+                ) || dataset_source.is_file()
+                {
+                    let ru = matches!(ui_language, crate::i18n::Language::Russian);
+                    let target = if dataset_source.is_dir() {
+                        dataset_source.clone()
+                    } else {
+                        prepare_target_fallback.clone()
+                    };
+                    let _ = sender.send(VoiceEvent::Progress(meais_core::worker::WorkerProgress {
+                        fraction: 0.02,
+                        stage: Some("preparing_dataset".into()),
+                        message: Some(if ru {
+                            "Подготовка датасета: нарезка и расшифровка аудио…".into()
+                        } else {
+                            "Preparing dataset: slicing and transcribing audio…".into()
+                        }),
+                    }));
+                    let prepare_request =
+                        meais_books::audiobook::voice_training::VoicePrepareRequest {
+                            input_path: dataset_source.clone(),
+                            output_dir: target,
+                            language: if ru { "ru".into() } else { "en".into() },
+                            ..Default::default()
+                        };
+                    let progress_sender = sender.clone();
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        meais_books::audiobook::voice_training::prepare_voice_dataset_with_progress(
+                            &prepare_request,
+                            |fraction, _stage, message| {
+                                let text = message.unwrap_or_else(|| {
+                                    if ru {
+                                        "Расшифровка фрагментов…".into()
+                                    } else {
+                                        "Transcribing clips…".into()
+                                    }
+                                });
+                                let _ = progress_sender.send(VoiceEvent::Progress(
+                                    meais_core::worker::WorkerProgress {
+                                        fraction: 0.02 + fraction.clamp(0.0, 1.0) * 0.18,
+                                        stage: Some("preparing_dataset".into()),
+                                        message: Some(text),
+                                    },
+                                ));
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(|error| format!("Dataset preparation task failed: {error}"))?
+                    .map_err(|error| {
+                        if ru {
+                            format!("Не удалось подготовить датасет: {error}")
+                        } else {
+                            format!("Could not prepare the voice dataset: {error}")
+                        }
+                    })?;
+                    if let Some(map) = worker_request.input.as_object_mut() {
+                        map.insert(
+                            "dataset".into(),
+                            Value::String(prepared.output_dir.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+                run_voice_worker(supervisor, worker_request, cancellation, sender.clone()).await
+            }
+            .await;
+            let result = outcome.inspect(|result| {
+                if let Err(error) = books::register_trained_voice_lora_mdl(
+                    &models_root,
+                    &result.output,
+                    &voice_name,
+                    &base_model_id,
+                ) {
+                    tracing::warn!(error = %error, "voice MDL store registration warning");
+                }
+            });
             let _ = sender.send(VoiceEvent::Finished(result));
         });
         self.voice = Some(ActiveJob {
@@ -527,11 +615,29 @@ impl JobRuntime {
                                     .and_then(Value::as_str)
                                     .map(PathBuf::from)
                                     .or_else(|| result.artifacts.last().cloned());
+                                if let Some(dataset) = result
+                                    .output
+                                    .get("dataset")
+                                    .and_then(Value::as_str)
+                                    .map(PathBuf::from)
+                                    .filter(|dir| dir.is_dir())
+                                {
+                                    state.voices.config.dataset_dir = dataset;
+                                }
+                                let registered = result
+                                    .output
+                                    .get("mdl_model_dir")
+                                    .and_then(Value::as_str)
+                                    .map(PathBuf::from)
+                                    .is_some_and(|dir| dir.join("meais-model.json").is_file());
                                 state.voices.notice = Some(
                                     if result.output.get("dry_run").and_then(Value::as_bool)
                                         == Some(true)
                                     {
                                         "Voice worker completed in CPU baseline mode".into()
+                                    } else if registered {
+                                        "Voice training completed and registered in model store"
+                                            .into()
                                     } else {
                                         "Voice training completed".into()
                                     },
