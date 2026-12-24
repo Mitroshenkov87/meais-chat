@@ -3,6 +3,7 @@ import csv
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,7 @@ def _ffprobe_stream(path):
 
 
 class VoicePrepareTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg and ffprobe required")
     def test_slicing_transcription_and_skip_without_force(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -140,6 +142,7 @@ class VoicePrepareTests(unittest.TestCase):
             self.assertEqual(preserved["transcribed_count"], 1 if second_txt is not None else 0)
             self.assertEqual(mocked.call_count, preserved["transcribed_count"])
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg and ffprobe required")
     def test_in_place_folder_preparation_slices_raw_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -172,6 +175,7 @@ class VoicePrepareTests(unittest.TestCase):
                 self.assertEqual(preserved["skipped_count"], result["clips_count"])
                 self.assertEqual(asr.call_count, result["clips_count"])
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg and ffprobe required")
     def test_short_input_file_converted_directly_to_flac(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -191,6 +195,98 @@ class VoicePrepareTests(unittest.TestCase):
             self.assertEqual(int(stream["channels"]), 1)
             self.assertEqual(clip.with_suffix(".txt").read_text(encoding="utf-8"), "Короткая фраза")
             self.assertFalse(list(out.glob("*.wav")))
+
+    def test_voice_prepare_with_mocked_ffmpeg_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.wav"
+            source.write_bytes(b"fake audio")
+            output_dir = root / "dataset"
+            encoded = []
+            durations = {source.resolve(): 25.0}
+
+            def fake_encode(ffmpeg, src, start, duration, destination):
+                encoded.append((src, start, duration, destination.name))
+                durations[destination.resolve()] = duration
+                destination.write_bytes(b"fLaC")
+
+            def fake_probe(path):
+                return durations[Path(path).resolve()]
+
+            data = {
+                "input_path": str(source),
+                "output_dir": str(output_dir),
+                "min_sec": 4.0,
+                "max_sec": 10.0,
+                "target_minutes": 1.0,
+                "language": "ru",
+            }
+
+            with mock.patch.object(books_worker.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                    mock.patch.object(books_worker, "_probe_duration_seconds", side_effect=fake_probe), \
+                    mock.patch.object(books_worker, "_silence_cut_points", return_value=[7.5, 15.0]) as silence, \
+                    mock.patch.object(books_worker, "_encode_voice_clip", side_effect=fake_encode) as encode, \
+                    mock.patch.object(books_worker, "emit_progress"), \
+                    mock.patch.object(
+                        books_worker, "_transcribe_clip",
+                        side_effect=lambda clip_path, asr_model="m", language="ru": f"Текст {Path(clip_path).stem}",
+                    ) as asr:
+                result, _ = books_worker.dispatch(
+                    str(uuid.uuid4()), "books.voice_prepare", data, {}
+                )
+
+                self.assertEqual(result["clips_count"], 3)
+                self.assertEqual(result["transcribed_count"], 3)
+                self.assertEqual(result["skipped_count"], 0)
+                silence.assert_called_once_with(source)
+                self.assertEqual(encode.call_count, 3)
+                self.assertEqual(
+                    [(call[0], call[1], call[2]) for call in encoded],
+                    [(source, 0.0, 7.5), (source, 7.5, 7.5), (source, 15.0, 10.0)],
+                )
+                self.assertEqual(asr.call_count, 3)
+                self.assertEqual(result["total_seconds"], 25.0)
+
+                for record in result["clips"]:
+                    clip_path = Path(record["audio"])
+                    self.assertEqual(clip_path.suffix, ".flac")
+                    self.assertTrue(clip_path.is_file())
+                    sidecar = clip_path.with_suffix(".txt")
+                    self.assertEqual(sidecar.read_text(encoding="utf-8"), record["text"])
+
+                with open(result["metadata_csv"], "r", encoding="utf-8", newline="") as handle:
+                    rows = list(csv.reader(handle))
+                self.assertEqual(rows[0], ["audio", "text", "duration_sec", "language"])
+                self.assertEqual(rows[1:], [
+                    ["clip_0001.flac", "Текст clip_0001", "7.500", "ru"],
+                    ["clip_0002.flac", "Текст clip_0002", "7.500", "ru"],
+                    ["clip_0003.flac", "Текст clip_0003", "10.000", "ru"],
+                ])
+
+                first_txt = Path(result["clips"][0]["transcript"])
+                second_txt = Path(result["clips"][1]["transcript"])
+                first_txt.write_text("Сохранённый текст", encoding="utf-8")
+                second_txt.unlink()
+                asr.reset_mock()
+
+                preserved, _ = books_worker.voice_prepare(
+                    str(uuid.uuid4()), {**data, "force": False}, {}
+                )
+
+                self.assertEqual(encode.call_count, 3)
+                silence.assert_called_once_with(source)
+                self.assertEqual(preserved["clips_count"], 3)
+                self.assertEqual(preserved["skipped_count"], 2)
+                self.assertEqual(preserved["transcribed_count"], 1)
+                self.assertEqual(asr.call_count, 1)
+                self.assertEqual(first_txt.read_text(encoding="utf-8"), "Сохранённый текст")
+                self.assertEqual(second_txt.read_text(encoding="utf-8"), "Текст clip_0002")
+
+                with open(preserved["metadata_csv"], "r", encoding="utf-8", newline="") as handle:
+                    rows = list(csv.reader(handle))
+                self.assertEqual([row[1] for row in rows[1:]], [
+                    "Сохранённый текст", "Текст clip_0002", "Текст clip_0003",
+                ])
 
 
 class VoiceMdlManifestTests(unittest.TestCase):
