@@ -920,6 +920,7 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
         torch_functional = types.ModuleType("torch.nn.functional")
         torch_functional.mse_loss = lambda *_a, **_kw: Loss()
         torch_nn.functional = torch_functional
+        torch_nn.utils = types.SimpleNamespace(clip_grad_norm_=lambda *_a, **_kw: None)
         torch_mod.nn = torch_nn
         modules = {
             "torch": torch_mod,
@@ -932,7 +933,10 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
                 get_peft_model_state_dict=lambda _net: peft_state,
                 set_peft_model_state_dict=lambda *_a, **_kw: None,
             ),
-            "PIL": types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda _p: types.SimpleNamespace(convert=lambda _m: types.SimpleNamespace(resize=lambda *_a: object())), Resampling=types.SimpleNamespace(LANCZOS=1))),
+            "PIL": types.SimpleNamespace(
+                Image=types.SimpleNamespace(open=lambda _p: types.SimpleNamespace(convert=lambda _m: types.SimpleNamespace(resize=lambda *_a: object())), Resampling=types.SimpleNamespace(LANCZOS=1)),
+                ImageOps=types.SimpleNamespace(fit=lambda image, *_a, **_kw: image),
+            ),
             "numpy": types.SimpleNamespace(asarray=lambda *_a, **_kw: FakeArray(), float32="float32"),
             "safetensors": types.ModuleType("safetensors"),
             "safetensors.torch": types.SimpleNamespace(load_file=loader, save_file=fake_save_file),

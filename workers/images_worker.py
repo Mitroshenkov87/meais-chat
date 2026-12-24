@@ -820,6 +820,15 @@ def _training_noising(scheduler, latent, noise, timestep_index, z_image):
     return noisy, target, model_timestep
 
 
+def _scale_encoded_latent(latent, vae_config):
+    getter = vae_config.get if isinstance(vae_config, dict) else lambda key, default=None: getattr(vae_config, key, default)
+    shift = getter("shift_factor", None)
+    scale = getter("scaling_factor", 1.0)
+    if shift is not None:
+        latent = latent - shift
+    return latent * (1.0 if scale is None else scale)
+
+
 def _clamp_fraction(value):
     return min(1.0, max(0.0, float(value)))
 
@@ -892,7 +901,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         import torch.nn.functional as F
         from diffusers import DiffusionPipeline
         from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
-        from PIL import Image
+        from PIL import Image, ImageOps
         from safetensors.torch import load_file, save_file
 
         root = str(resolve_model_dir(model_id))
@@ -936,7 +945,6 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             _as_bool(_lookup_option((config, data), "gradient_checkpointing", default=True), True),
         )
         scheduler = pipe.scheduler
-        vae_scale = getattr(pipe.vae.config, "scaling_factor", 1.0)
         vae_dtype = next((parameter.dtype for parameter in pipe.vae.parameters()), torch.bfloat16)
         cached = LatentRamCache(_latent_cache_budget_bytes(config, data))
         with ModelStaging(pipe, torch, generation=False) as parking:
@@ -948,18 +956,25 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 check_cancelled()
                 image = Image.open(path).convert("RGB")
                 side = int(config.get("resolution", 512))
-                image = image.resize((side, side), Image.Resampling.LANCZOS)
+                image = ImageOps.fit(image, (side, side), method=Image.Resampling.LANCZOS)
                 array = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
                 parking.stage("vae")
                 pixels = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to("cuda", dtype=vae_dtype, non_blocking=True)
                 with torch.no_grad():
-                    latent = pipe.vae.encode(pixels).latent_dist.sample() * vae_scale
+                    latent = _scale_encoded_latent(pipe.vae.encode(pixels).latent_dist.sample(), pipe.vae.config)
                 latent = _cache_training_tensors(parking, latent, f"latent {index + 1}")
                 parking.offload("vae")
                 caption = Path(path).with_suffix(".txt").read_text(encoding="utf-8").strip() if Path(path).with_suffix(".txt").is_file() else ""
                 parking.stage(*encoders)
                 with torch.no_grad():
-                    encoded = pipe.encode_prompt(prompt=caption, device="cuda")
+                    prompt_kwargs = {"prompt": caption, "device": "cuda"}
+                    try:
+                        accepts_cfg = "do_classifier_free_guidance" in inspect.signature(pipe.encode_prompt).parameters
+                    except (TypeError, ValueError):
+                        accepts_cfg = False
+                    if accepts_cfg:
+                        prompt_kwargs["do_classifier_free_guidance"] = False
+                    encoded = pipe.encode_prompt(**prompt_kwargs)
                     embeds = encoded[0] if isinstance(encoded, tuple) else encoded
                 embeds = _cache_training_tensors(parking, embeds, f"prompt embeddings {index + 1}")
                 parking.offload(*encoders)
@@ -974,6 +989,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             rng = random.Random(int(config.get("training_seed", 0)))
             final_loss = 0.0
             accumulation = max(1, int(config.get("grad_accum", 1)))
+            max_grad_norm = float(config.get("max_grad_norm", 1.0))
             for step in range(steps):
                 check_cancelled()
                 latent, embeds = cached[rng.randrange(len(cached))]
@@ -1004,6 +1020,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 loss = F.mse_loss(prediction.float(), target.float()) / accumulation
                 loss.backward()
                 if (step + 1) % accumulation == 0 or step + 1 == steps:
+                    if max_grad_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(trainable_parameters, max_grad_norm)
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                 final_loss = float(loss.detach()) * accumulation

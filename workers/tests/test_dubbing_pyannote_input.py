@@ -1,7 +1,10 @@
+import json
+import os
 import sys
 import tempfile
 import types
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -33,13 +36,14 @@ def _fake_torch():
 
 class PyannoteAudioInputTests(unittest.TestCase):
     def test_stereo_soundfile_input_returns_channels_first_tensor(self):
+        audio_path = Path(tempfile.gettempdir()) / "audio.wav"
         data = np.arange(12, dtype=np.float32).reshape(6, 2)
         sf = types.ModuleType("soundfile")
         sf.read = mock.Mock(return_value=(data, 44100))
         torch = _fake_torch()
 
         with mock.patch.dict(sys.modules, {"torch": torch, "soundfile": sf}):
-            payload = dubbing_worker._pyannote_audio_input(Path("/tmp/audio.wav"))
+            payload = dubbing_worker._pyannote_audio_input(audio_path)
 
         self.assertEqual(set(payload), {"waveform", "sample_rate"})
         self.assertEqual(payload["sample_rate"], 44100)
@@ -49,9 +53,10 @@ class PyannoteAudioInputTests(unittest.TestCase):
         self.assertTrue(waveform.array.flags["C_CONTIGUOUS"])
         np.testing.assert_array_equal(waveform.array, data.T)
         self.assertEqual(waveform.dtype_calls, [torch.float32])
-        sf.read.assert_called_once_with("/tmp/audio.wav", dtype="float32", always_2d=True)
+        sf.read.assert_called_once_with(str(audio_path), dtype="float32", always_2d=True)
 
     def test_soundfile_failure_falls_back_to_mono_read_audio_samples(self):
+        audio_path = str(Path(tempfile.gettempdir()) / "audio.unknown")
         sf = types.ModuleType("soundfile")
         sf.read = mock.Mock(side_effect=RuntimeError("unsupported format"))
         torch = _fake_torch()
@@ -61,9 +66,9 @@ class PyannoteAudioInputTests(unittest.TestCase):
             mock.patch.dict(sys.modules, {"torch": torch, "soundfile": sf}),
             mock.patch.object(dubbing_worker, "read_audio_samples", return_value=(mono, 16000)) as reader,
         ):
-            payload = dubbing_worker._pyannote_audio_input("/tmp/audio.unknown")
+            payload = dubbing_worker._pyannote_audio_input(audio_path)
 
-        reader.assert_called_once_with("/tmp/audio.unknown", 16000)
+        reader.assert_called_once_with(audio_path, 16000)
         self.assertEqual(payload["sample_rate"], 16000)
         waveform = payload["waveform"]
         self.assertEqual(waveform.shape, (1, 4))
@@ -98,7 +103,7 @@ class PyannoteAudioInputTests(unittest.TestCase):
             mock.patch.object(dubbing_worker, "resolve_model_files", return_value=[Path(tmp) / "model.bin"]),
             mock.patch.object(dubbing_worker, "resolve_model_dir", return_value=Path(tmp)),
         ):
-            turns = dubbing_worker._speaker_turns("/tmp/audio.wav", "diar-model", "cpu")
+            turns = dubbing_worker._speaker_turns(str(Path(tmp) / "audio.wav"), "diar-model", "cpu")
 
         self.assertEqual(turns, [{"start": 0.0, "end": 1.25, "speaker": "SPK_00"}])
         pipeline.assert_called_once()
@@ -141,7 +146,7 @@ class PyannoteAudioInputTests(unittest.TestCase):
             mock.patch.object(dubbing_worker, "resolve_model_dir", return_value=Path(tmp)),
         ):
             (Path(tmp) / "config.yaml").write_text("pipeline: test", encoding="utf-8")
-            turns = dubbing_worker._speaker_turns("/tmp/audio.wav", "diar-model", "cuda:0")
+            turns = dubbing_worker._speaker_turns(str(Path(tmp) / "audio.wav"), "diar-model", "cuda:0")
 
         self.assertEqual(turns, [{"start": 0.5, "end": 2.75, "speaker": "SPEAKER_00"}])
 
@@ -176,7 +181,7 @@ class PyannoteAudioInputTests(unittest.TestCase):
             fake_pyannote = types.ModuleType("pyannote")
             fake_pyannote_audio = types.ModuleType("pyannote.audio")
             fake_pyannote_audio.Pipeline = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakePipeline())
-            fake_torch = types.SimpleNamespace(device=lambda d: d, from_numpy=lambda arr: arr)
+            fake_torch = _fake_torch()
             with mock.patch.dict(os.environ, {"MEAIS_MODELS_DIR": tmp}, clear=False), \
                  mock.patch.dict(sys.modules, {"pyannote": fake_pyannote, "pyannote.audio": fake_pyannote_audio, "torch": fake_torch}), \
                  mock.patch.object(dubbing_worker, "force_cpu", return_value=False), \

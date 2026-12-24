@@ -586,7 +586,10 @@ class TrainingStagingTests(unittest.TestCase):
             return FakeTensor(dtype="float32", device=prediction.device)
 
         functional = types.SimpleNamespace(mse_loss=mse_loss)
-        torch.nn = types.SimpleNamespace(functional=functional)
+        torch.nn = types.SimpleNamespace(
+            functional=functional,
+            utils=types.SimpleNamespace(clip_grad_norm_=lambda *_args, **_kwargs: None),
+        )
         load_dtypes = []
         saved = []
 
@@ -616,7 +619,10 @@ class TrainingStagingTests(unittest.TestCase):
                 get_peft_model_state_dict=lambda network: {"adapter": network.parameters_list[-1].data},
                 set_peft_model_state_dict=lambda *_args, **_kwargs: None,
             ),
-            "PIL": types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda _path: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1))),
+            "PIL": types.SimpleNamespace(
+                Image=types.SimpleNamespace(open=lambda _path: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1)),
+                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None: image.resize(_size, method)),
+            ),
             "numpy": types.SimpleNamespace(asarray=lambda *_args, **_kwargs: FakeArray(), float32="float32"),
             "safetensors": types.SimpleNamespace(),
             "safetensors.torch": types.SimpleNamespace(load_file=lambda *_args, **_kwargs: {}, save_file=save_file),
@@ -800,7 +806,10 @@ class TrainingMemoryControlTests(unittest.TestCase):
         config = {"rank": 4, "learning_rate": 5e-5, **config_extra}
         notes = []
         functional = types.SimpleNamespace(mse_loss=lambda p, n: FakeTensor(dtype="float32", device=p.device))
-        torch.nn = types.SimpleNamespace(functional=functional)
+        torch.nn = types.SimpleNamespace(
+            functional=functional,
+            utils=types.SimpleNamespace(clip_grad_norm_=lambda *_args, **_kwargs: None),
+        )
         modules = {
             "torch": torch,
             "torch.nn": types.SimpleNamespace(),
@@ -812,7 +821,10 @@ class TrainingMemoryControlTests(unittest.TestCase):
                 get_peft_model_state_dict=lambda net: {"a": net.parameters_list[0].data},
                 set_peft_model_state_dict=lambda *a, **k: None,
             ),
-            "PIL": types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1))),
+            "PIL": types.SimpleNamespace(
+                Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1)),
+                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None: image.resize(_size, method)),
+            ),
             "numpy": types.SimpleNamespace(asarray=lambda *a, **k: FakeArray(), float32="float32"),
             "safetensors": types.SimpleNamespace(),
             "safetensors.torch": types.SimpleNamespace(load_file=lambda *a, **k: {}, save_file=lambda *a, **k: None),
@@ -852,7 +864,10 @@ class TrainingMemoryControlTests(unittest.TestCase):
         pipe.transformer.forward = explode
         images_worker._PIPELINE_CACHE[("stale", "text_to_image", "bf16", "staged")] = object()
         functional = types.SimpleNamespace(mse_loss=lambda p, n: FakeTensor(dtype="float32"))
-        torch.nn = types.SimpleNamespace(functional=functional)
+        torch.nn = types.SimpleNamespace(
+            functional=functional,
+            utils=types.SimpleNamespace(clip_grad_norm_=lambda *_args, **_kwargs: None),
+        )
         modules = {
             "torch": torch,
             "torch.nn": types.SimpleNamespace(),
@@ -864,7 +879,10 @@ class TrainingMemoryControlTests(unittest.TestCase):
                 get_peft_model_state_dict=lambda net: {"a": net.parameters_list[0].data},
                 set_peft_model_state_dict=lambda *a, **k: None,
             ),
-            "PIL": types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1))),
+            "PIL": types.SimpleNamespace(
+                Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1)),
+                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None: image.resize(_size, method)),
+            ),
             "numpy": types.SimpleNamespace(asarray=lambda *a, **k: FakeArray(), float32="float32"),
             "safetensors": types.SimpleNamespace(),
             "safetensors.torch": types.SimpleNamespace(load_file=lambda *a, **k: {}, save_file=lambda *a, **k: None),
