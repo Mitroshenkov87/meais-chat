@@ -188,7 +188,7 @@
     {
       "id": "z-image-turbo-bf16",
       "repo": "Mitroshenkov87/meais-z-image-turbo-bf16",
-      "revision": "cb91c3065b63097063b49647548b22928c2a1f4e",
+      "revision": "aa79880f99d914e5f5b968d67a9e71487f6f2fcd",
       "sha256": "18c4e1b39b748bba5d4353146c9ddd0da76712c18dc512b812e200740b7e8011",
       "size": 2049,
       "license": "Apache-2.0",
@@ -199,7 +199,7 @@
     {
       "id": "z-image-turbo-bf16-16gb",
       "repo": "datasets/Mitroshenkov87/meais-model-index",
-      "revision": "aa91f633597d9f10a5e0ba6d3a73583690006e7c",
+      "revision": "be9aab12372cdffb7d86acebe125eff7ed6b9968",
       "sha256": "88c471e9cb2525c63a1c31ae8c4c75fa7a32f14d86bca64593ac623b05d72e54",
       "size": 9871,
       "license": "Apache-2.0",
