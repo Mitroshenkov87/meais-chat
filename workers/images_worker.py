@@ -385,6 +385,57 @@ def _strip_denoiser_lora_prefix(key):
     return key
 
 
+def _resolve_training_adapter_path(config, data):
+    value = (
+        config.get("training_adapter_path")
+        or data.get("training_adapter_path")
+        or config.get("training_adapter")
+        or data.get("training_adapter")
+    )
+    if not value:
+        return None
+    candidate = Path(str(value)).expanduser()
+    if candidate.is_file():
+        return candidate
+    files = resolve_model_files(str(value), (".safetensors", ".bin"))
+    if files:
+        return Path(files[0])
+    raise DomainError(f"training adapter `{value}` not found")
+
+
+def _apply_training_adapter(pipe, adapter_path, scale=1.0, load_file_fn=None):
+    adapter_path = Path(adapter_path)
+    if adapter_path.suffix.lower() == ".safetensors":
+        if load_file_fn is not None:
+            state_dict = load_file_fn(str(adapter_path))
+        else:
+            from safetensors.torch import load_file
+
+            state_dict = load_file(str(adapter_path), device="cpu")
+        try:
+            pipe.load_lora_weights(state_dict, adapter_name="training_adapter")
+        except Exception:
+            prefix = _lora_denoiser_prefix(pipe)
+            remapped = {}
+            for key, value in _denoiser_lora_state_dict(state_dict, prefix).items():
+                if key.startswith("diffusion_model."):
+                    key = prefix + key[len("diffusion_model."):]
+                elif not key.startswith(("transformer.", "unet.")):
+                    key = prefix + key
+                remapped[key] = value
+            pipe.load_lora_weights(remapped, adapter_name="training_adapter")
+    else:
+        pipe.load_lora_weights(
+            str(adapter_path.parent),
+            weight_name=adapter_path.name,
+            adapter_name="training_adapter",
+            local_files_only=True,
+        )
+    pipe.fuse_lora(lora_scale=float(scale))
+    pipe.unload_lora_weights()
+    return str(adapter_path)
+
+
 def _apply_loras(pipe, entries):
     names = []
     weights = []
@@ -829,6 +880,35 @@ def _scale_encoded_latent(latent, vae_config):
     return latent * (1.0 if scale is None else scale)
 
 
+def _sample_timestep_index(rng, count, mode="logit_normal", mean=0.0, std=1.0):
+    if count < 1:
+        raise ValueError("timestep count must be >= 1")
+    if str(mode).strip().lower() == "uniform":
+        return rng.randrange(count)
+    z = rng.gauss(mean, std)
+    u = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, z))))
+    return min(count - 1, max(0, int(u * count)))
+
+
+_sample_timestep = _sample_timestep_index
+_sample_flow_timestep = _sample_timestep_index
+
+
+def _lr_schedule_factor(step, total_steps, schedule="cosine", warmup_ratio=0.05, min_lr_ratio=0.1):
+    if total_steps <= 1 or str(schedule).strip().lower() == "constant":
+        return 1.0
+    warmup_steps = min(total_steps, max(1, int(round(total_steps * warmup_ratio)))) if warmup_ratio > 0 else 0
+    if warmup_steps > 0 and step < warmup_steps:
+        return (step + 1) / warmup_steps
+    progress = min(1.0, max(0.0, (step - warmup_steps + 1) / max(1, total_steps - warmup_steps)))
+    return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+
+
+_lr_schedule_multiplier = _lr_schedule_factor
+_lr_multiplier = _lr_schedule_factor
+_learning_rate_factor = _lr_schedule_factor
+
+
 def _clamp_fraction(value):
     return min(1.0, max(0.0, float(value)))
 
@@ -893,6 +973,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
     paths = _dataset_images(config, data)
     if not paths:
         raise DomainError("LoRA training found no dataset images")
+    training_adapter_path = _resolve_training_adapter_path(config, data)
+    training_adapter_scale = float(config.get("training_adapter_scale", data.get("training_adapter_scale", 1.0)))
     torch = None
     try:
         import random
@@ -911,6 +993,11 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         if network is None or not hasattr(pipe, "vae"):
             raise RuntimeError("the diffusion pipeline has no trainable denoiser and VAE")
         denoiser_module = network
+        if training_adapter_path is not None:
+            _apply_training_adapter(pipe, training_adapter_path, scale=training_adapter_scale)
+            network = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+            denoiser_module = network
+            emit_progress(request_id, 0.03, "loading_training_adapter", f"fused training adapter {training_adapter_path.name} at scale {training_adapter_scale}")
         for component in (pipe.vae, getattr(pipe, "text_encoder", None), getattr(pipe, "text_encoder_2", None)):
             if component is not None:
                 component.eval()
@@ -952,6 +1039,10 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             if staging_info["mode"] == "staged" or staging_info["memory"] == "pageable":
                 emit_progress(request_id, 0.05, "staging", json.dumps(staging_info, sort_keys=True))
             encoders = text_encoder_names(pipe)
+            deterministic_latents = _as_bool(
+                _lookup_option((config, data), "deterministic_vae", "deterministic_latents", "vae_deterministic", default=True),
+                True,
+            )
             for index, path in enumerate(paths):
                 check_cancelled()
                 image = Image.open(path).convert("RGB")
@@ -961,7 +1052,10 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 parking.stage("vae")
                 pixels = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to("cuda", dtype=vae_dtype, non_blocking=True)
                 with torch.no_grad():
-                    latent = _scale_encoded_latent(pipe.vae.encode(pixels).latent_dist.sample(), pipe.vae.config)
+                    latent_dist = pipe.vae.encode(pixels).latent_dist
+                    mode_fn = getattr(latent_dist, "mode", None)
+                    raw_latent = mode_fn() if deterministic_latents and callable(mode_fn) else latent_dist.sample()
+                    latent = _scale_encoded_latent(raw_latent, pipe.vae.config)
                 latent = _cache_training_tensors(parking, latent, f"latent {index + 1}")
                 parking.offload("vae")
                 caption = Path(path).with_suffix(".txt").read_text(encoding="utf-8").strip() if Path(path).with_suffix(".txt").is_file() else ""
@@ -990,15 +1084,29 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             final_loss = 0.0
             accumulation = max(1, int(config.get("grad_accum", 1)))
             max_grad_norm = float(config.get("max_grad_norm", 1.0))
+            timestep_mode = _lookup_option((config, data), "timestep_sampling", "timestep_mode", default="logit_normal")
+            timestep_mean = float(_lookup_option((config, data), "timestep_mean", "logit_normal_mean", default=0.0))
+            timestep_std = float(_lookup_option((config, data), "timestep_std", "logit_normal_std", default=1.0))
+            lr_schedule = _lookup_option((config, data), "lr_schedule", "lr_scheduler", default="cosine")
+            warmup_ratio = float(_lookup_option((config, data), "warmup_ratio", "lr_warmup_ratio", default=0.05))
+            min_lr_ratio = float(_lookup_option((config, data), "min_lr_ratio", "lr_min_ratio", default=0.1))
+            param_groups = getattr(optimizer, "param_groups", None) or []
+            base_lrs = [group.get("lr", float(config.get("learning_rate", 1e-4))) for group in param_groups]
+            index_deck = []
             for step in range(steps):
                 check_cancelled()
-                latent, embeds = cached[rng.randrange(len(cached))]
+                if not index_deck:
+                    index_deck = list(range(len(cached)))
+                    rng.shuffle(index_deck)
+                latent, embeds = cached[index_deck.pop()]
                 latent = latent.to("cuda", dtype=input_dtype, non_blocking=True)
                 embeds = _map_tensor_tree(embeds, lambda tensor: tensor.to("cuda", dtype=input_dtype, non_blocking=True))
                 noise = torch.randn(latent.shape, generator=generator, device="cuda", dtype=latent.dtype)
                 flow_matching = not hasattr(scheduler, "add_noise")
                 if flow_matching:
-                    timestep = rng.randrange(scheduler.config.num_train_timesteps)
+                    timestep = _sample_timestep_index(
+                        rng, int(scheduler.config.num_train_timesteps), timestep_mode, timestep_mean, timestep_std
+                    )
                 else:
                     timestep = torch.randint(0, scheduler.config.num_train_timesteps, (1,), generator=generator, device="cuda")
                 noisy, target, model_timestep = _training_noising(
@@ -1022,6 +1130,9 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 if (step + 1) % accumulation == 0 or step + 1 == steps:
                     if max_grad_norm > 0:
                         torch.nn.utils.clip_grad_norm_(trainable_parameters, max_grad_norm)
+                    lr_factor = _lr_schedule_factor(step, steps, lr_schedule, warmup_ratio, min_lr_ratio)
+                    for group, base_lr in zip(param_groups, base_lrs):
+                        group["lr"] = base_lr * lr_factor
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                 final_loss = float(loss.detach()) * accumulation
@@ -1041,6 +1152,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             metadata.update(_lora_identity_metadata(config, data))
             if source_lora is not None:
                 metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
+            if training_adapter_path is not None:
+                metadata["meais.lora.training_adapter"] = training_adapter_path.name
             save_file(state, str(checkpoint), metadata=metadata)
             _write_lora_model_descriptor(checkpoint, metadata)
             staging_info = parking.staging_info()
@@ -1050,6 +1163,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             "latent_cache_budget_bytes": cached.budget_bytes,
             "latent_cache_peak_bytes": cached.peak_bytes,
             "latent_cache_evictions": cached.evictions,
+            "training_adapter_used": str(training_adapter_path) if training_adapter_path is not None else None,
+            "training_adapter_scale": training_adapter_scale if training_adapter_path is not None else None,
         })
         return final_loss, staging_info
     except WorkerFailure:
