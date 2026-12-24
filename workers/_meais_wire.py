@@ -1,3 +1,4 @@
+import ctypes
 import datetime
 import json
 import math
@@ -7,6 +8,7 @@ import signal
 import struct
 import sys
 import threading
+import time
 import uuid
 import wave
 import zlib
@@ -280,9 +282,79 @@ def check_cancelled():
         raise Cancelled(state.message())
 
 
+# Polling with PeekNamedPipe instead of blocking in sys.stdin avoids a Windows
+# loader-lock/pipe deadlock when C extensions (numpy/scipy/torch) are imported
+# on the main thread while the stdin reader thread is pending on a read.
+def _iter_windows_pipe_lines(fd, handle, kernel32, get_last_error, read=None, sleep=None):
+    if read is None:
+        read = os.read
+    if sleep is None:
+        sleep = time.sleep
+    buffer = bytearray()
+    while True:
+        avail = ctypes.c_ulong(0)
+        ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+        if not ok:
+            err = get_last_error()
+            # ERROR_HANDLE_EOF, ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+            if err in (38, 109, 233):
+                if buffer:
+                    yield bytes(buffer).replace(b"\r\n", b"\n").decode("utf-8")
+                return
+            raise OSError(err, f"PeekNamedPipe failed with Win32 error {err}")
+        if avail.value == 0:
+            sleep(0.015)
+            continue
+        chunk = read(fd, min(avail.value, 65536))
+        if not chunk:
+            if buffer:
+                yield bytes(buffer).replace(b"\r\n", b"\n").decode("utf-8")
+            return
+        buffer.extend(chunk)
+        while True:
+            newline = buffer.find(b"\n")
+            if newline < 0:
+                break
+            raw = bytes(buffer[:newline])
+            del buffer[: newline + 1]
+            if raw.endswith(b"\r"):
+                raw = raw[:-1]
+            yield raw.decode("utf-8") + "\n"
+
+
+def _iter_stdin_lines(stream):
+    if sys.platform != "win32":
+        yield from stream
+        return
+    import msvcrt
+
+    try:
+        fd = stream.fileno()
+        handle = msvcrt.get_osfhandle(fd)
+    except (AttributeError, OSError, ValueError):
+        yield from stream
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFileType.argtypes = [ctypes.c_void_p]
+    kernel32.GetFileType.restype = ctypes.c_ulong
+    kernel32.PeekNamedPipe.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    kernel32.PeekNamedPipe.restype = ctypes.c_int
+    if kernel32.GetFileType(handle) != 0x0003:
+        yield from stream
+        return
+    yield from _iter_windows_pipe_lines(fd, handle, kernel32, ctypes.get_last_error)
+
+
 def _stdin_reader(state, messages):
     try:
-        for line in sys.stdin:
+        for line in _iter_stdin_lines(sys.stdin):
             if not line.strip():
                 continue
             try:

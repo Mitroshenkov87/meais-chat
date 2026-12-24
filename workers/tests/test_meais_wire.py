@@ -1,4 +1,6 @@
+import ctypes
 import datetime
+import io
 import json
 import os
 import queue
@@ -6,11 +8,16 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 WORKERS_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(WORKERS_DIR))
+
+import _meais_wire
 
 WORKER_BOOTSTRAP = r"""
 import os
@@ -274,6 +281,143 @@ class MeaisWireKeepAliveTests(unittest.TestCase):
     @staticmethod
     def _has_type(worker, message_type):
         return bool(worker.recv_type(message_type, timeout=2.0))
+
+
+class _FakeKernel32:
+    def __init__(self, steps, file_type=0x0003):
+        self._steps = list(steps)
+        self._file_type = file_type
+        self.peek_calls = 0
+        self._last_error = 0
+
+        def get_file_type(handle):
+            return self._file_type
+
+        def peek_named_pipe(handle, buf, size, read_ptr, avail_ptr, total_ptr):
+            self.peek_calls += 1
+            ok, value = self._steps.pop(0)
+            if ok:
+                ctypes.cast(
+                    avail_ptr, ctypes.POINTER(ctypes.c_ulong)
+                ).contents.value = value
+            self._last_error = 0 if ok else value
+            return ok
+
+        self.GetFileType = get_file_type
+        self.PeekNamedPipe = peek_named_pipe
+
+
+class _FakeStream:
+    def __init__(self, lines, fd=11):
+        self._lines = lines
+        self._fd = fd
+
+    def fileno(self):
+        return self._fd
+
+    def __iter__(self):
+        return iter(self._lines)
+
+
+class StdinPipeReaderTests(unittest.TestCase):
+    def _run_pipe(self, steps, chunks):
+        kernel32 = _FakeKernel32(steps)
+        chunks = list(chunks)
+        sleeps = []
+
+        def read(fd, n):
+            self.assertLessEqual(n, 65536)
+            chunk = chunks.pop(0)
+            self.assertLessEqual(len(chunk), n)
+            return chunk
+
+        def get_last_error():
+            return kernel32._last_error
+
+        lines = list(
+            _meais_wire._iter_windows_pipe_lines(
+                7,
+                1234,
+                kernel32,
+                get_last_error,
+                read=read,
+                sleep=sleeps.append,
+            )
+        )
+        return lines, sleeps, kernel32
+
+    def test_multi_chunk_utf8_crlf_and_trailing_line(self):
+        text = "Привет, мир!\r\nВторая строка\nбез переноса"
+        encoded = text.encode("utf-8")
+        # Split inside the 2-byte Cyrillic sequences and across CRLF boundaries.
+        cut1, cut2 = 5, len(encoded) - 4
+        chunks = [encoded[:cut1], encoded[cut1:cut2], encoded[cut2:]]
+        steps = [(1, len(c)) for c in chunks] + [(0, 109)]
+        lines, _, _ = self._run_pipe(steps, chunks)
+        self.assertEqual(lines, ["Привет, мир!\n", "Вторая строка\n", "без переноса"])
+
+    def test_avail_zero_sleeps_until_bytes_arrive(self):
+        payload = b"ready\n"
+        steps = [(1, 0), (1, 0), (1, len(payload)), (0, 109)]
+        lines, sleeps, _ = self._run_pipe(steps, [payload])
+        self.assertEqual(lines, ["ready\n"])
+        self.assertEqual(sleeps, [0.015, 0.015])
+
+    def test_clean_eof_broken_pipe_without_trailing_line(self):
+        steps = [(1, 4), (0, 109)]
+        lines, _, _ = self._run_pipe(steps, [b"a\nbb"])
+        self.assertEqual(lines, ["a\n", "bb"])
+
+        lines_empty, _, _ = self._run_pipe([(0, 109)], [])
+        self.assertEqual(lines_empty, [])
+
+    def test_clean_eof_other_pipe_closed_codes(self):
+        for err in (38, 233):
+            lines, _, _ = self._run_pipe([(0, err)], [])
+            self.assertEqual(lines, [])
+
+    def test_os_read_empty_bytes_flushes_buffer_and_returns(self):
+        steps = [(1, 5), (1, 4)]
+        lines, _, _ = self._run_pipe(steps, [b"part", b""])
+        self.assertEqual(lines, ["part"])
+
+    def test_non_eof_error_raises_oserror(self):
+        kernel32 = _FakeKernel32([(0, 5)])
+        with self.assertRaises(OSError) as ctx:
+            list(
+                _meais_wire._iter_windows_pipe_lines(
+                    7,
+                    1234,
+                    kernel32,
+                    lambda: kernel32._last_error,
+                    read=lambda fd, n: b"",
+                    sleep=lambda s: None,
+                )
+            )
+        self.assertIn("PeekNamedPipe failed with Win32 error 5", str(ctx.exception))
+
+    def test_invalid_utf8_raises_unicode_error(self):
+        with self.assertRaises(UnicodeError):
+            self._run_pipe([(1, 3), (0, 109)], [b"\xff\xfe\n"])
+
+    def test_non_pipe_handle_falls_back_to_stream_iteration(self):
+        stream = _FakeStream(["alpha\n", "beta\n"])
+        kernel32 = _FakeKernel32([], file_type=0x0001)
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 4321)
+        with mock.patch.object(_meais_wire.sys, "platform", "win32"), mock.patch.dict(
+            sys.modules, {"msvcrt": fake_msvcrt}
+        ), mock.patch.object(ctypes, "WinDLL", return_value=kernel32, create=True):
+            lines = list(_meais_wire._iter_stdin_lines(stream))
+        self.assertEqual(lines, ["alpha\n", "beta\n"])
+        self.assertEqual(kernel32.peek_calls, 0)
+
+    def test_stream_without_fileno_falls_back_to_iteration(self):
+        stream = io.StringIO("plain\n")
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 4321)
+        with mock.patch.object(_meais_wire.sys, "platform", "win32"), mock.patch.dict(
+            sys.modules, {"msvcrt": fake_msvcrt}
+        ):
+            self.assertEqual(list(_meais_wire._iter_stdin_lines(stream)), ["plain\n"])
 
 
 if __name__ == "__main__":
