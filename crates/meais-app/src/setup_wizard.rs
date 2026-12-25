@@ -445,7 +445,7 @@ impl AppState {
                 );
             }
             WizardExample::ModelForge => {
-                self.images.forge_tab = ModelForgeTab::ImageLora;
+                self.images.forge_tab = ModelForgeTab::Image;
                 self.images.training.mode = meais_images::forge::LoraTrainingMode::New;
                 self.images.training.adult_context = meais_images::policy::AdultContext::General;
                 self.images.model_age_input = "18".into();

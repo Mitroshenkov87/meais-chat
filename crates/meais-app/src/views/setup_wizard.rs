@@ -418,7 +418,7 @@ fn examples_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUi
             WizardExample::Chat => tr("Load a short story prompt into Chat without sending it."),
             WizardExample::Books => tr("Load a short paragraph into Books without queuing narration."),
             WizardExample::Canvas => tr("Load a landscape prompt and the recommended image settings without generating."),
-            WizardExample::ModelForge => tr("Open a general Model Forge setup with Model age 18; no dataset is scanned and no training starts."),
+            WizardExample::ModelForge => tr("Open a general LoRA Studio setup with Model age 18; no dataset is scanned and no training starts."),
             WizardExample::Dubbing => tr("Open Dubbing with instructions for an existing local video."),
             WizardExample::Viewer => tr("Generate and open a small local sample image in Viewer."),
         };

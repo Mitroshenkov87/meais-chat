@@ -57,7 +57,7 @@ meais gui quit
 
 `gui open` starts the GUI when necessary. `gui launch` starts it without changing the selected screen. The launcher checks for `meais-app` next to the `meais` executable, then uses `MEAIS_APP_BIN`, then searches `PATH`. Startup waits up to 20 seconds for the control channel. Other GUI commands fail with a start hint when the GUI is not running.
 
-`gui status` reports the current screen, panels, interface language, reduced-motion setting, autosave status, setup wizard state and plan, toasts, jobs, job history count, and selected paths. `gui set language en|ru` selects English or Russian, and `gui action toggle-language` switches between them. The choice is stored in the autosaved settings snapshot. `start-training` runs the same validation as the Model Forge button; restricted LoRA training is refused unless Model age is at least 18. Screenshots use egui's viewport screenshot support and return an error when the window backend does not provide an image.
+`gui status` reports the current screen, panels, interface language, reduced-motion setting, autosave status, setup wizard state and plan, toasts, jobs, job history count, and selected paths. `gui set language en|ru` selects English or Russian, and `gui action toggle-language` switches between them. The choice is stored in the autosaved settings snapshot. `start-training` runs the same validation as the LoRA Studio button; restricted LoRA training is refused unless Model age is at least 18. Screenshots use egui's viewport screenshot support and return an error when the window backend does not provide an image.
 
 ## Session autosave and restore
 
@@ -70,7 +70,7 @@ meais session restore --json
 meais session discard --json
 ```
 
-The GUI saves meaningful changes after a short debounce and saves periodically every 30 seconds by default. Theme & Settings provides an autosave toggle, an interval from 5 to 3600 seconds, and save, restore, and discard actions. The snapshot includes the interface language, open chats and drafts, books, Canvas and Model Forge settings, dubbing, Viewer state, and the selected screen. Active workers are not restarted by a restore.
+The GUI saves meaningful changes after a short debounce and saves periodically every 30 seconds by default. Theme & Settings provides an autosave toggle, an interval from 5 to 3600 seconds, and save, restore, and discard actions. The snapshot includes the interface language, open chats and drafts, books, Canvas and LoRA Studio settings, dubbing, Viewer state, and the selected screen. Active workers are not restarted by a restore.
 
 Snapshots are written to `<data>/autosave/session.json` using a synced temporary file and atomic replacement. The previous valid copy is `<data>/autosave/session.json.bak`; a corrupt main file falls back to that backup. `<data>/autosave/running.lock` is created at startup and removed on clean GUI exit, including `meais gui quit`.
 
@@ -100,7 +100,7 @@ The Downloads step lists the recommended models, known package sizes, installati
 
 The signed bundled catalog currently supplies verified file sources for the recommended Z-Image packages. Default chat and dubbing IDs without bundled source metadata are still listed with their installed state, but must be installed through Model Manager. The plan marks these entries `download_available: false`.
 
-Examples only load prompts, text, or instructions, except Viewer which generates a small local PNG. They do not download models, send chat messages, start generation or training, or run dubbing. The Model Forge example uses General mode and preserves the Model age validation rules; NSFW modes still require Model age 18 or more.
+Examples only load prompts, text, or instructions, except Viewer which generates a small local PNG. They do not download models, send chat messages, start generation or training, or run dubbing. The LoRA Studio example uses General mode and preserves the Model age validation rules; NSFW modes still require Model age 18 or more.
 
 ## GUI jobs
 
@@ -155,7 +155,7 @@ meais images canvas "A watercolor landscape" --execute --output ./canvas.webp
 Execution is opt-in. `--output` requires `--execute`; without `--output`, the generated image is
 written beneath `canvas-output/`. The worker may require an installed model and age estimator.
 
-## Model Forge validation
+## LoRA Studio validation
 
 ```bash
 meais images forge check --dataset ./dataset --output ./output

@@ -105,6 +105,8 @@ pub struct BooksSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagesSnapshot {
     pub forge_tab: ModelForgeTab,
+    #[serde(default)]
+    pub merge: crate::state::LoraMergeState,
     pub job: CanvasJobSpec,
     pub seed_input: String,
     pub last_canvas_plan: Option<CanvasJobSpec>,
@@ -181,6 +183,8 @@ pub struct SettingsSnapshot {
     #[serde(default)]
     pub quality_preset: QualityPreset,
     #[serde(default)]
+    pub nsfw_enabled: bool,
+    #[serde(default)]
     pub p2p: crate::state::P2pSettings,
 }
 
@@ -234,6 +238,7 @@ impl SessionSnapshot {
             },
             images: ImagesSnapshot {
                 forge_tab: state.images.forge_tab,
+                merge: state.images.merge.clone(),
                 job: state.images.job.clone(),
                 seed_input: state.images.seed_input.clone(),
                 last_canvas_plan: state.images.last_canvas_plan.clone(),
@@ -299,6 +304,7 @@ impl SessionSnapshot {
                 autosave_interval_seconds: state.settings.autosave_interval_seconds,
                 project_export_output: state.settings.project_export_output.clone(),
                 quality_preset: state.quality_preset,
+                nsfw_enabled: state.settings.nsfw_enabled,
                 p2p: state.settings.p2p.clone(),
             },
         }
@@ -367,6 +373,7 @@ impl SessionSnapshot {
         state.books.manuscript_output = self.books.manuscript_output;
 
         state.images.forge_tab = self.images.forge_tab;
+        state.images.merge = self.images.merge;
         state.images.job = self.images.job;
         state.images.seed_input = self.images.seed_input;
         state.images.last_canvas_plan = self.images.last_canvas_plan;
@@ -435,6 +442,7 @@ impl SessionSnapshot {
             state.settings.project_export_output = self.settings.project_export_output;
         }
         state.quality_preset = self.settings.quality_preset;
+        state.set_nsfw_enabled(self.settings.nsfw_enabled);
         state.settings.p2p = self.settings.p2p;
         Ok(())
     }
@@ -730,6 +738,51 @@ mod tests {
         restored.apply(&mut state).unwrap();
         assert!(state.settings.p2p.seeding_enabled);
         assert_eq!(state.settings.p2p.upload_limit_kib_s, None);
+    }
+
+    #[test]
+    fn nsfw_setting_defaults_off_for_legacy_sessions_and_round_trips() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        assert!(!state.settings.nsfw_enabled);
+
+        let mut legacy = serde_json::to_value(SessionSnapshot::capture(&state)).unwrap();
+        legacy["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nsfw_enabled");
+        let legacy: SessionSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.settings.nsfw_enabled);
+
+        state.set_nsfw_enabled(true);
+        let saved = serde_json::to_value(SessionSnapshot::capture(&state)).unwrap();
+        let restored: SessionSnapshot = serde_json::from_value(saved).unwrap();
+        restored.apply(&mut state).unwrap();
+        assert!(state.settings.nsfw_enabled);
+    }
+
+    #[test]
+    fn legacy_studio_tab_aliases_and_new_names_round_trip() {
+        for (token, expected) in [
+            ("image-lora", ModelForgeTab::Image),
+            ("image_lora", ModelForgeTab::Image),
+            ("voices", ModelForgeTab::Voice),
+            ("voice_lora", ModelForgeTab::Voice),
+        ] {
+            let parsed: ModelForgeTab =
+                serde_json::from_value(serde_json::Value::String(token.into())).unwrap();
+            assert_eq!(parsed, expected);
+        }
+        let mut snapshot = serde_json::to_value(SessionSnapshot::capture(&AppState::new(
+            meais_core::MeaisPaths::from_home("/tmp/meais-alias-test"),
+        )))
+        .unwrap();
+        snapshot["active_tab"] = serde_json::json!("model-forge");
+        snapshot["images"]["forge_tab"] = serde_json::json!("voices");
+        let snapshot: SessionSnapshot = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(snapshot.active_tab, StudioTab::ModelForge);
+        assert_eq!(snapshot.images.forge_tab, ModelForgeTab::Voice);
     }
 
     #[test]

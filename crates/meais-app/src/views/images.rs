@@ -41,7 +41,9 @@ pub fn show_canvas(
     thumbnails: &mut ThumbnailCache,
     manual_settings: bool,
     reduced_motion: bool,
+    nsfw_enabled: bool,
 ) -> Option<CrossTabCommand> {
+    state.set_nsfw_enabled(nsfw_enabled);
     let mut open_in_viewer = None;
     let mut action = None;
     page_header(
@@ -102,16 +104,22 @@ pub fn show_forge(
     thumbnails: &mut ThumbnailCache,
     manual_settings: bool,
     reduced_motion: bool,
+    runtime: &tokio::runtime::Runtime,
+    nsfw_enabled: bool,
 ) -> ForgeOutput {
+    state.set_nsfw_enabled(nsfw_enabled);
     let mut output = ForgeOutput::default();
     let (title, subtitle) = match state.forge_tab {
-        ModelForgeTab::ImageLora => (
-            t(language, "LoRA training"),
-            t(language, "ForgeCraft · personal LoRA training"),
+        ModelForgeTab::Image => (
+            t(language, "Image LoRA"),
+            t(
+                language,
+                "Character, style and merger tools with optimal defaults",
+            ),
         ),
-        ModelForgeTab::Voices => (
-            t(language, "Model Forge"),
-            t(language, "ForgeCraft · image LoRA and voice training"),
+        ModelForgeTab::Voice => (
+            t(language, "Voice LoRA"),
+            t(language, "Voice preparation and adapter training"),
         ),
     };
     page_header(ui, title, Some(subtitle));
@@ -119,18 +127,18 @@ pub fn show_forge(
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(
             &mut state.forge_tab,
-            ModelForgeTab::ImageLora,
+            ModelForgeTab::Image,
             t(language, "Image LoRA"),
         );
         ui.selectable_value(
             &mut state.forge_tab,
-            ModelForgeTab::Voices,
-            t(language, "Voices"),
+            ModelForgeTab::Voice,
+            t(language, "Voice LoRA"),
         );
     });
     ui.add_space(SPACE_3);
     match state.forge_tab {
-        ModelForgeTab::ImageLora => {
+        ModelForgeTab::Image => {
             state.ensure_forge_storage(paths);
             let mut action = None;
             forge(
@@ -144,6 +152,9 @@ pub fn show_forge(
                 reduced_motion,
                 &mut action,
             );
+            if let Some(action) = super::lora_merge::show(ui, language, state) {
+                super::lora_merge::run_action(action, state, runtime);
+            }
             notice(ui, language, &state.notice);
             if let Some(action) = action {
                 match action {
@@ -174,7 +185,7 @@ pub fn show_forge(
                 }
             }
         }
-        ModelForgeTab::Voices => {
+        ModelForgeTab::Voice => {
             output.registered_voice = crate::views::voices::show(
                 ui,
                 language,
@@ -409,6 +420,15 @@ fn canvas(
                 }
             }
 
+            base_lora_underlay(
+                ui,
+                language,
+                state.job.nsfw_enabled,
+                &state.lora_library,
+                &mut state.job.base_lora_path,
+                &mut state.job.base_lora_scale,
+            );
+
             if manual_settings {
                 CollapsingHeader::new(tr("Advanced"))
                     .default_open(true)
@@ -600,6 +620,107 @@ fn canvas(
     });
 }
 
+fn base_lora_underlay(
+    ui: &mut egui::Ui,
+    language: Language,
+    nsfw_enabled: bool,
+    library: &[meais_images::forge::LoraLibraryEntry],
+    path: &mut Option<PathBuf>,
+    scale: &mut Option<f32>,
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 112.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            if !nsfw_enabled {
+                ui.add_space(SPACE_2);
+                ui.label(
+                    RichText::new(t(language, "SFW base · compact NSFW underlay is hidden"))
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
+                return;
+            }
+            let preset = meais_images::forge::z_image_turbo_nsfw_base_lora_preset();
+            ui.label(
+                RichText::new(format!(
+                    "{} · ~{} MB · {}",
+                    preset.name, preset.approximate_size_mb, preset.license
+                ))
+                .small()
+                .color(TEXT_SECONDARY),
+            );
+            let mut selected = path.is_some();
+            if ui
+                .checkbox(
+                    &mut selected,
+                    t(language, "Use compact base NSFW LoRA underlay"),
+                )
+                .changed()
+                && !selected
+            {
+                *path = None;
+                *scale = None;
+            }
+            if selected {
+                let mut value = path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut value)
+                                .hint_text(t(language, "Local .safetensors underlay"))
+                                .desired_width(240.0),
+                        )
+                        .changed()
+                    {
+                        *path = (!value.trim().is_empty()).then(|| PathBuf::from(value.trim()));
+                    }
+                    if icon_text_button(ui, OrbIcon::Folder, t(language, "Choose local file..."))
+                        .clicked()
+                    {
+                        let initial = path.clone().unwrap_or_else(|| {
+                            meais_images::forge::standard_lora_dir().join(preset.id)
+                        });
+                        if let Some(chosen) = crate::views::native_pick_file(
+                            &initial,
+                            t(language, "Choose base LoRA..."),
+                        ) {
+                            *path = Some(chosen);
+                        }
+                    }
+                });
+                if let Some(local) = library
+                    .iter()
+                    .find(|entry| entry.model_id == preset.id)
+                    .and_then(|entry| entry.path.clone())
+                {
+                    if ui
+                        .link(t(language, "Use installed compact preset"))
+                        .clicked()
+                    {
+                        *path = Some(local);
+                    }
+                }
+                let mut value = scale.unwrap_or(preset.default_scale);
+                if ui
+                    .add(
+                        DragValue::new(&mut value)
+                            .range(0.0..=2.0)
+                            .speed(0.05)
+                            .prefix(t(language, "Scale ")),
+                    )
+                    .changed()
+                {
+                    *scale = Some(value);
+                }
+            }
+        },
+    );
+}
+
 fn canvas_mode_label(language: Language, mode: GenerationMode) -> &'static str {
     match mode {
         GenerationMode::TextToImage => t(language, "Text to image"),
@@ -696,7 +817,11 @@ fn forge(
                         LoraTrainingMode::Correct,
                         LoraTrainingMode::MakeCensored,
                         LoraTrainingMode::MakeUncensored,
-                    ] {
+                    ]
+                    .into_iter()
+                    .filter(|mode| {
+                        state.training.nsfw_enabled || *mode != LoraTrainingMode::MakeUncensored
+                    }) {
                         ui.selectable_value(
                             &mut state.training.mode,
                             mode,
@@ -709,6 +834,14 @@ fn forge(
                 state.apply_forge_quality(state.forge_quality);
             }
         });
+        base_lora_underlay(
+            ui,
+            language,
+            state.training.nsfw_enabled,
+            &state.lora_library,
+            &mut state.training.base_lora_path,
+            &mut state.training.base_lora_scale,
+        );
 
         ui.label(RichText::new(tr("LoRA name")).strong().color(TEXT_PRIMARY));
         ui.add(

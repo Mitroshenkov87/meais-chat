@@ -240,7 +240,7 @@ fn audiobook(
             }
         });
         if state.voices.is_empty() {
-            ui.label(RichText::new(tr("Train voices in Model Forge")).color(HONEY));
+            ui.label(RichText::new(tr("Train voices in LoRA Studio")).color(HONEY));
         }
         if quality_combo(ui, "books-quality-preset", language, quality_preset) {
             apply_audiobook_quality(*quality_preset, state);

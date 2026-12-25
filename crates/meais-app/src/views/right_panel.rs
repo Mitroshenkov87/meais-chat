@@ -28,6 +28,7 @@ pub fn show(
     images: &ImagesViewState,
     voices: &VoiceTrainingState,
     installed: &[InstalledModel],
+    nsfw_enabled: &mut bool,
     jobs: &mut JobsState,
     reduced_motion: bool,
     runtime: &Runtime,
@@ -53,7 +54,7 @@ pub fn show(
     ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            mode_controls(ui, language, state);
+            mode_controls(ui, language, state, nsfw_enabled);
             ui.add_space(SPACE_3);
             hardware_summary(ui, language, hardware);
             if matches!(active_tab, StudioTab::CanvasStudio | StudioTab::ModelForge) {
@@ -75,7 +76,12 @@ pub fn show(
         });
 }
 
-fn mode_controls(ui: &mut egui::Ui, language: Language, state: &mut RightPanelViewState) {
+fn mode_controls(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut RightPanelViewState,
+    nsfw_enabled: &mut bool,
+) {
     show_card(ui, |ui| {
         let mut expert = state.manual_settings;
         if ui
@@ -84,6 +90,19 @@ fn mode_controls(ui: &mut egui::Ui, language: Language, state: &mut RightPanelVi
         {
             state.set_manual_settings(expert);
         }
+        ui.add_space(SPACE_2);
+        ui.checkbox(
+            nsfw_enabled,
+            t(language, "NSFW mode (Images & LoRA Studio)"),
+        );
+        ui.label(
+            RichText::new(t(
+                language,
+                "Visibility only: reveals NSFW LoRAs and compact base underlays. SFW by default.",
+            ))
+            .small()
+            .color(TEXT_SECONDARY),
+        );
         ui.label(
             RichText::new(if expert {
                 t(
@@ -149,7 +168,7 @@ fn automatic_summary(
             },
             Some(match active_tab {
                 StudioTab::CanvasStudio => t(language, "Canvas Studio image generation"),
-                StudioTab::ModelForge if forge_tab == ModelForgeTab::Voices => {
+                StudioTab::ModelForge if forge_tab == ModelForgeTab::Voice => {
                     t(language, "Voice training")
                 }
                 _ => t(language, "Image LoRA training"),
@@ -180,7 +199,7 @@ fn automatic_summary(
                     images.job.sampler.guidance_scale
                 ));
             }
-            StudioTab::ModelForge if forge_tab == ModelForgeTab::ImageLora => {
+            StudioTab::ModelForge if forge_tab == ModelForgeTab::Image => {
                 ui.add(
                     Label::new(
                         RichText::new(images.training.base_model.model_id())
@@ -452,7 +471,7 @@ fn model_sources(
 fn hf_pipeline_tag(active_tab: StudioTab, forge_tab: ModelForgeTab) -> Option<&'static str> {
     match active_tab {
         StudioTab::CanvasStudio => Some("text-to-image"),
-        StudioTab::ModelForge if forge_tab == ModelForgeTab::Voices => Some("text-to-speech"),
+        StudioTab::ModelForge if forge_tab == ModelForgeTab::Voice => Some("text-to-speech"),
         StudioTab::ModelForge => Some("text-to-image"),
         StudioTab::Chat | StudioTab::Books => Some("text-generation"),
         _ => None,

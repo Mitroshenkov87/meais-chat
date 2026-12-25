@@ -42,6 +42,7 @@ pub enum StudioTab {
     Chat,
     Books,
     CanvasStudio,
+    #[serde(alias = "model-forge", alias = "model_forge")]
     ModelForge,
     Dubbing,
     Viewer,
@@ -64,7 +65,7 @@ impl StudioTab {
                 Self::Chat => "Chat",
                 Self::Books => "Books",
                 Self::CanvasStudio => "Canvas Studio",
-                Self::ModelForge => "Model Forge",
+                Self::ModelForge => "LoRA Studio",
                 Self::Dubbing => "Dubbing",
                 Self::Viewer => "Viewer",
             },
@@ -78,7 +79,7 @@ impl StudioTab {
                 Self::Chat => "MEAIS Chat · local conversations",
                 Self::Books => "BookCraft · narration and drafting",
                 Self::CanvasStudio => "ForgeCraft · image generation",
-                Self::ModelForge => "ForgeCraft · image LoRA and voice training",
+                Self::ModelForge => "LoRA Studio · image and voice adapters",
                 Self::Dubbing => "Dubbing · resumable local pipelines",
                 Self::Viewer => "ViewCraft · inspection and restoration",
             },
@@ -434,6 +435,11 @@ impl AppState {
         }
     }
 
+    pub fn set_nsfw_enabled(&mut self, enabled: bool) {
+        self.settings.nsfw_enabled = enabled;
+        self.images.set_nsfw_enabled(enabled);
+    }
+
     pub fn apply_automatic_mode(&mut self) {
         if !self.right_panel.automatic {
             self.right_panel.last_automatic = None;
@@ -442,8 +448,8 @@ impl AppState {
         let task = match self.active_tab {
             StudioTab::CanvasStudio => AutomaticTask::Canvas,
             StudioTab::ModelForge => match self.images.forge_tab {
-                ModelForgeTab::ImageLora => AutomaticTask::ImageLora,
-                ModelForgeTab::Voices => AutomaticTask::Voices,
+                ModelForgeTab::Image => AutomaticTask::ImageLora,
+                ModelForgeTab::Voice => AutomaticTask::Voices,
             },
             _ => return,
         };
@@ -772,7 +778,7 @@ impl AppState {
                 caption,
                 asset_path,
             } => {
-                self.images.forge_tab = ModelForgeTab::ImageLora;
+                self.images.forge_tab = ModelForgeTab::Image;
                 self.images.incoming_caption = Some((caption, asset_path));
                 self.active_tab = StudioTab::ModelForge;
             }
@@ -838,6 +844,7 @@ impl DispatchTargetTitle for CrossTabDispatch {
 
 pub struct SettingsViewState {
     pub p2p: P2pSettings,
+    pub nsfw_enabled: bool,
     pub command_query: String,
     pub command_selection: usize,
     pub license_gate: LicenseGate,
@@ -852,6 +859,7 @@ impl Default for SettingsViewState {
     fn default() -> Self {
         Self {
             p2p: P2pSettings::default(),
+            nsfw_enabled: false,
             command_query: String::new(),
             command_selection: 0,
             license_gate: LicenseGate::default(),

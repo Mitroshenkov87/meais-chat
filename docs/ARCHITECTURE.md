@@ -18,7 +18,7 @@ meais-chat/
     ├── meais-core/            # Integrated meais-common internals (paths, MDL, GPU lock, worker protocol, provenance, license gate, theme)
     ├── meais-chat-engine/     # Local llama-server sidecar, streaming inference, chat store, cross-tab dispatch
     ├── meais-books/           # BookCraft: audiobook production + Plotweaver drafting
-    ├── meais-images/          # ForgeCraft: Canvas generation/editing + Model Forge LoRA training
+    ├── meais-images/          # ForgeCraft: Canvas generation/editing + LoRA Studio LoRA training
     ├── meais-dubbing/         # Movie Dubber: end-to-end local video dubbing pipeline
     ├── meais-viewer/          # ViewCraft: ImageGlass-style viewer, batch converter, Enlarge/Clarity hooks
     ├── meais-app/             # Unified eframe/egui desktop shell (6 tabs + GPU/worker bar + MDL manager)
@@ -57,5 +57,5 @@ meais-chat/
 
 ## Desktop Tab Layout (`crates/meais-app`)
 
-- **Collapsible Sidebar**: `Chat` | `Books` | `Canvas Studio` | `Model Forge` | `Dubbing` | `Viewer` + quick buttons for **Model Manager** and **Theme & Settings**. Model Forge contains Image LoRA and Voices tabs; Books selects trained voices for narration.
+- **Collapsible Sidebar**: `Chat` | `Books` | `Canvas Studio` | `LoRA Studio` | `Dubbing` | `Viewer` + quick buttons for **Model Manager** and **Theme & Settings**. LoRA Studio contains Image LoRA and Voices tabs; Books selects trained voices for narration.
 - **Bottom Status Bar**: Live GPU lock owner, active VRAM budget, and worker queue progress with one-click cancel.

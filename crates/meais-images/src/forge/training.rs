@@ -193,6 +193,12 @@ pub struct LoraTrainingConfig {
     #[serde(default)]
     pub nsfw_enabled: bool,
     #[serde(default)]
+    pub base_lora_path: Option<PathBuf>,
+    #[serde(default)]
+    pub base_lora_scale: Option<f32>,
+    #[serde(default)]
+    pub content_rating: crate::forge::ContentRating,
+    #[serde(default)]
     pub lora_name: String,
     #[serde(default)]
     pub lora_description: String,
@@ -223,6 +229,9 @@ impl Default for LoraTrainingConfig {
             training_seed: random_seed(),
             adult_context: AdultContext::General,
             nsfw_enabled: false,
+            base_lora_path: None,
+            base_lora_scale: None,
+            content_rating: crate::forge::ContentRating::Sfw,
             lora_name: String::new(),
             lora_description: String::new(),
         }
@@ -383,6 +392,33 @@ impl LoraTrainingConfig {
                 "training previews",
                 "portrait strength must be a finite positive number",
             ));
+        }
+        if self.base_lora_path.is_some() || self.base_lora_scale.is_some() {
+            if !self.nsfw_enabled {
+                return Err(ImagesError::invalid_input(
+                    "base NSFW LoRA",
+                    "enable NSFW mode to use a base LoRA underlay",
+                ));
+            }
+            let path = self.base_lora_path.as_ref().ok_or_else(|| {
+                ImagesError::invalid_input(
+                    "base LoRA path",
+                    "path is required when an underlay is enabled",
+                )
+            })?;
+            if !path.is_file() {
+                return Err(ImagesError::invalid_input(
+                    "base LoRA path",
+                    format!("{} does not exist", path.display()),
+                ));
+            }
+            let scale = self.base_lora_scale.unwrap_or(1.0);
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(ImagesError::invalid_input(
+                    "base LoRA scale",
+                    "scale must be finite and greater than zero",
+                ));
+            }
         }
         self.adult_test_prompts.validate()?;
         Ok(())

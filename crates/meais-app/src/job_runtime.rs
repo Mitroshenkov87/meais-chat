@@ -1591,7 +1591,7 @@ async fn run_voice_worker(
     }
 }
 
-fn python_worker_spec(script: &str) -> WorkerSpec {
+pub(crate) fn python_worker_spec(script: &str) -> WorkerSpec {
     let mut spec = WorkerSpec::new("python3");
     spec.args
         .push(resolve_worker_script(script).to_string_lossy().into_owned());
