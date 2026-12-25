@@ -5,6 +5,7 @@ import inspect
 import json
 import math
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -515,6 +516,7 @@ def _collect_canvas_lora_entries(data):
 
 
 def _canvas_model_generate(request_id, data, parameters, model_id):
+    _enforce_nsfw_lora_policy(data, parameters)
     if force_cpu() or not has_torch() or not has_cuda() or not has_package("diffusers") or not resolve_model_files(model_id):
         return None
     torch = None
@@ -597,6 +599,7 @@ def _save_canvas(image, path, output_format):
 def canvas_generate(request_id, data, parameters):
     if not isinstance(data, dict):
         raise InvalidRequest("Canvas input must be an object")
+    _enforce_nsfw_lora_policy(data, parameters)
     job_id = str(data.get("id") or request_id)
     width = data.get("width", 64)
     height = data.get("height", 64)
@@ -986,38 +989,131 @@ def _lora_identity_metadata(config, data):
     return metadata
 
 
-def _write_lora_model_descriptor(checkpoint, metadata):
+def _build_lora_descriptor(checkpoint, metadata, existing=None, extra_metadata=None):
+    metadata = metadata if isinstance(metadata, dict) else {}
+    existing = existing if isinstance(existing, dict) else {}
+    model_id = checkpoint.parent.name if valid_model_id(checkpoint.parent.name) else checkpoint.stem
+    rating = str(metadata.get("meais.lora.content_rating") or "sfw").strip().lower()
+    if rating not in ("sfw", "nsfw"):
+        rating = "sfw"
+    old_tags = existing.get("tags") if isinstance(existing.get("tags"), list) else []
+    tags = [tag for tag in old_tags if isinstance(tag, str) and tag.lower() not in ("sfw", "nsfw")]
+    if rating not in tags:
+        tags.append(rating)
+    extra = {"content_rating": rating}
+    if extra_metadata:
+        extra.update(extra_metadata)
+    descriptor = dict(existing)
+    descriptor.update({
+        "schema": "meais-model/1",
+        "id": existing.get("id") or model_id,
+        "name": metadata.get("meais.lora.name") or existing.get("name") or model_id,
+        "version": existing.get("version") or "1",
+        "kind": "lora",
+        "license": existing.get("license") or {"spdx": "Apache-2.0"},
+        "files": [{"path": checkpoint.name}],
+        "tags": tags,
+        "metadata": dict(existing.get("metadata") or {}, **extra),
+    })
+    return descriptor
+
+
+def _write_descriptor_json(descriptor_path, descriptor):
+    descriptor_path.write_text(json.dumps(descriptor, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return descriptor_path
+
+
+def _write_lora_model_descriptor(checkpoint, metadata, force=False):
+    checkpoint = Path(checkpoint)
+    metadata = metadata if isinstance(metadata, dict) else {}
     parent = checkpoint.parent
     descriptor_path = parent / "meais-model.json"
-    model_id = parent.name if valid_model_id(parent.name) else checkpoint.stem
+    existing = {}
     if descriptor_path.exists():
         try:
-            existing = json.loads(descriptor_path.read_text(encoding="utf-8"))
+            loaded = json.loads(descriptor_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return
-        if not isinstance(existing, dict):
-            return
-        files = existing.get("files")
+            if not force:
+                return None
+            loaded = None
+        files = loaded.get("files") if isinstance(loaded, dict) else None
         listed = {item.get("path") for item in files if isinstance(item, dict)} if isinstance(files, list) else set()
-        if listed != {checkpoint.name}:
-            return
-    else:
+        if listed == {checkpoint.name}:
+            existing = loaded
+        elif force:
+            descriptor_path = parent / f"{checkpoint.name}.meais-model.json"
+            try:
+                loaded = json.loads(descriptor_path.read_text(encoding="utf-8")) if descriptor_path.exists() else None
+            except (OSError, ValueError):
+                loaded = None
+            files = loaded.get("files") if isinstance(loaded, dict) else None
+            listed = {item.get("path") for item in files if isinstance(item, dict)} if isinstance(files, list) else set()
+            if isinstance(loaded, dict) and listed == {checkpoint.name}:
+                existing = loaded
+        else:
+            return None
+    elif not force:
         allowed = {checkpoint.name, f"{checkpoint.name}.lora.json"}
         try:
             if any(path.name not in allowed for path in parent.iterdir()):
-                return
+                return None
         except OSError:
-            return
-    descriptor = {
-        "schema": "meais-model/1",
-        "id": model_id,
-        "name": metadata.get("meais.lora.name") or model_id,
-        "version": "1",
-        "kind": "lora",
-        "license": {"spdx": "Apache-2.0"},
-        "files": [{"path": checkpoint.name}],
-    }
-    descriptor_path.write_text(json.dumps(descriptor, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            return None
+    return _write_descriptor_json(
+        descriptor_path, _build_lora_descriptor(checkpoint, metadata, existing=existing)
+    )
+
+
+def _training_owns_directory_descriptor(descriptor_path, checkpoint):
+    if not descriptor_path.exists():
+        return True
+    try:
+        existing = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(existing, dict):
+        return False
+    files = existing.get("files")
+    listed = {item.get("path") for item in files if isinstance(item, dict)} if isinstance(files, list) else set()
+    if listed == {checkpoint.name}:
+        return True
+    nested = existing.get("metadata")
+    return isinstance(nested, dict) and nested.get("training_checkpoint") is True
+
+
+def _write_training_checkpoint_descriptors(checkpoint, metadata):
+    if not checkpoint.is_file():
+        return
+    sidecar_path = checkpoint.parent / f"{checkpoint.name}.meais-model.json"
+    existing_sidecar = {}
+    if sidecar_path.exists():
+        try:
+            loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        files = loaded.get("files") if isinstance(loaded, dict) else None
+        listed = {item.get("path") for item in files if isinstance(item, dict)} if isinstance(files, list) else set()
+        if isinstance(loaded, dict) and listed and listed != {checkpoint.name}:
+            write_sidecar = False
+        else:
+            write_sidecar = True
+            if isinstance(loaded, dict) and listed == {checkpoint.name}:
+                existing_sidecar = loaded
+    else:
+        write_sidecar = True
+    if write_sidecar:
+        _write_descriptor_json(
+            sidecar_path,
+            _build_lora_descriptor(checkpoint, metadata, existing=existing_sidecar),
+        )
+    main_path = checkpoint.parent / "meais-model.json"
+    if _training_owns_directory_descriptor(main_path, checkpoint):
+        _write_descriptor_json(
+            main_path,
+            _build_lora_descriptor(
+                checkpoint, metadata, extra_metadata={"training_checkpoint": True}
+            ),
+        )
 
 
 def _resolve_lora_target_modules(config, network):
@@ -1078,8 +1174,11 @@ def _save_lora_checkpoint(network, denoiser, pipe, checkpoint_path, metadata):
         for key, value in _denoiser_lora_state_dict(get_peft_model_state_dict(network), prefix).items()
     }
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    metadata = dict(metadata or {})
+    metadata.setdefault("meais.lora.content_rating", "sfw")
     save_file(state, str(checkpoint_path), metadata=metadata)
     _write_lora_model_descriptor(checkpoint_path, metadata)
+    _write_training_checkpoint_descriptors(checkpoint_path, metadata)
     return checkpoint_path
 
 
@@ -1103,6 +1202,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
     raw_trigger_word = config.get("trigger_word") or data.get("trigger_word")
     trigger_word = raw_trigger_word.strip() if isinstance(raw_trigger_word, str) else ""
     base_lora_path = _resolve_base_lora_path(config, data)
+    content_rating = _resolve_training_content_rating(config, data, base_lora_path=base_lora_path)
     base_lora_scale = float(config.get("base_lora_scale", data.get("base_lora_scale", 1.0)))
     training_adapter_path = _resolve_training_adapter_path(config, data)
     training_adapter_scale = float(config.get("training_adapter_scale", data.get("training_adapter_scale", 1.0)))
@@ -1167,6 +1267,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             "meais.lora.alpha": str(lora_alpha),
             "meais.lora.training_mode": mode,
             "meais.lora.training_steps": str(steps),
+            "meais.lora.content_rating": content_rating,
         }
         metadata.update(_lora_identity_metadata(config, data))
         if trigger_word:
@@ -1356,6 +1457,7 @@ def train_lora(request_id, data, parameters=None):
     base_id = base.get("model_id") if isinstance(base, dict) else base
     model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-bf16-16gb")
     mode, source_lora = _validate_training_request(config, data, model_id, checkpoint)
+    content_rating = _resolve_training_content_rating(config, data)
     real_loss = _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora)
     staging_info = None
     if isinstance(real_loss, tuple):
@@ -1377,6 +1479,7 @@ def train_lora(request_id, data, parameters=None):
             "steps_completed": steps,
             "final_loss": real_loss,
             "training_mode": mode,
+            "content_rating": content_rating,
             "source_lora": str(source_lora) if source_lora else None,
             **runtime_info("diffusers_peft", "cuda", model_id),
         }
@@ -1446,6 +1549,475 @@ def age_estimate(data, parameters=None):
         raise DomainError(f"age estimation failed: {error}") from error
 
 
+_CONTENT_RATINGS = ("auto", "sfw", "nsfw")
+_MERGE_DTYPES = ("bf16", "fp16", "fp32")
+_KOHYA_PREFIXES = ("lora_unet_", "lora_transformer_")
+_MERGE_A_SUFFIXES = (
+    ".lora_A.weight", ".lora_down.weight", ".lora.down.weight",
+    ".lora_A", ".lora_down", ".lora.down",
+)
+_MERGE_B_SUFFIXES = (
+    ".lora_B.weight", ".lora_up.weight", ".lora.up.weight",
+    ".lora_B", ".lora_up", ".lora.up",
+)
+_SINGLE_TOKEN_KOHYA_MODULES = ("to_q", "to_k", "to_v", "w1", "w2", "w3")
+
+
+def _sidecar_marks_nsfw(record):
+    if not isinstance(record, dict):
+        return False
+    rating = record.get("content_rating")
+    if isinstance(rating, str) and rating.strip().lower() == "nsfw":
+        return True
+    nested = record.get("metadata")
+    if isinstance(nested, dict):
+        nested_rating = nested.get("content_rating")
+        if isinstance(nested_rating, str) and nested_rating.strip().lower() == "nsfw":
+            return True
+    tags = record.get("tags")
+    if isinstance(tags, list) and any(isinstance(tag, str) and tag.strip().lower() == "nsfw" for tag in tags):
+        return True
+    return False
+
+
+def _safetensors_metadata_only(path):
+    try:
+        with Path(path).open("rb") as source:
+            length_bytes = source.read(8)
+            if len(length_bytes) != 8:
+                return {}
+            header_length = int.from_bytes(length_bytes, "little")
+            if not 0 < header_length <= 128 * 1024 * 1024:
+                return {}
+            header = json.loads(source.read(header_length))
+        metadata = header.get("__metadata__", {}) if isinstance(header, dict) else {}
+        return metadata if isinstance(metadata, dict) else {}
+    except Exception:
+        return {}
+
+
+def _matching_directory_descriptor(candidate):
+    descriptor_path = candidate.parent / "meais-model.json"
+    if not descriptor_path.is_file():
+        return None
+    try:
+        record = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    files = record.get("files")
+    listed = (
+        {item.get("path") for item in files if isinstance(item, dict) and isinstance(item.get("path"), str)}
+        if isinstance(files, list)
+        else set()
+    )
+    if candidate.name in listed or candidate.name in {Path(name).name for name in listed}:
+        return record
+    try:
+        has_other_loras = any(
+            path.suffix.lower() == ".safetensors" and path.name != candidate.name
+            for path in candidate.parent.iterdir()
+        )
+    except OSError:
+        return None
+    return None if has_other_loras else record
+
+
+def _lora_is_nsfw(path):
+    if not isinstance(path, (str, os.PathLike)) or not str(path):
+        return False
+    try:
+        candidate = Path(path).expanduser()
+    except (OSError, ValueError, TypeError):
+        return False
+    if candidate.is_file() and candidate.suffix.lower() == ".safetensors":
+        meta_rating = _safetensors_metadata_only(candidate).get("meais.lora.content_rating")
+        if isinstance(meta_rating, str) and meta_rating.strip().lower() == "nsfw":
+            return True
+    sidecars = (
+        Path(str(candidate) + ".meais-model.json"),
+        Path(str(candidate) + ".lora.json"),
+        candidate.with_suffix(".meais-model.json"),
+        candidate.with_suffix(".lora.json"),
+    )
+    for sidecar in sidecars:
+        if not sidecar.is_file():
+            continue
+        try:
+            record = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if _sidecar_marks_nsfw(record):
+            return True
+    directory_record = _matching_directory_descriptor(candidate)
+    if directory_record is not None and _sidecar_marks_nsfw(directory_record):
+        return True
+    return re.search(r"(?<![a-z0-9])nsfw(?![a-z0-9])", candidate.name.lower()) is not None
+
+
+_is_nsfw_lora = _lora_is_nsfw
+
+
+def _validate_content_rating(value):
+    if not isinstance(value, str) or value.strip().lower() not in _CONTENT_RATINGS:
+        raise InvalidRequest(f"content_rating must be one of auto, sfw, nsfw; got {value!r}")
+    return value.strip().lower()
+
+
+def _resolve_training_content_rating(config, data, base_lora_path=None):
+    config = config if isinstance(config, dict) else {}
+    data = data if isinstance(data, dict) else {}
+    rating = _validate_content_rating(_lookup_option((config, data), "content_rating", default="auto"))
+    base_path = Path(base_lora_path).expanduser() if base_lora_path else None
+    if base_path is None:
+        raw_base = _lookup_option((config, data), "base_lora_path", "base_lora", default=None)
+        if isinstance(raw_base, str) and raw_base:
+            base_path = Path(raw_base).expanduser()
+    base_is_nsfw = base_path is not None and _lora_is_nsfw(base_path)
+    raw_nsfw_enabled = _lookup_option((config, data), "nsfw_enabled", default=None)
+    explicit_nsfw_off = raw_nsfw_enabled is False or (
+        isinstance(raw_nsfw_enabled, str)
+        and raw_nsfw_enabled.strip().lower() in ("false", "0", "no", "off", "disabled")
+    )
+    if base_is_nsfw and explicit_nsfw_off:
+        raise DomainError("NSFW base LoRA requires NSFW mode, but nsfw_enabled is explicitly false")
+    if rating == "auto":
+        return "nsfw" if base_is_nsfw else "sfw"
+    return rating
+
+
+def _model_descriptor_marks_nsfw(model_dir):
+    descriptor_path = Path(model_dir) / "meais-model.json"
+    if not descriptor_path.is_file():
+        return False
+    try:
+        record = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return _sidecar_marks_nsfw(record)
+
+
+def _resolved_store_lora_is_nsfw(files):
+    for item in files or []:
+        if _lora_is_nsfw(item) or _model_descriptor_marks_nsfw(Path(item).parent):
+            return True
+    return False
+
+
+def _lora_reference_is_nsfw(value):
+    candidate = Path(value).expanduser()
+    if candidate.is_file():
+        return _lora_is_nsfw(candidate)
+    try:
+        resolved = resolve_model_files(value, (".safetensors", ".bin"))
+    except Exception:
+        resolved = []
+    if resolved:
+        return _resolved_store_lora_is_nsfw(resolved)
+    return _lora_is_nsfw(candidate)
+
+
+def _model_id_lora_is_nsfw(model_id):
+    try:
+        resolved = resolve_model_files(str(model_id), (".safetensors", ".bin"))
+    except Exception:
+        resolved = []
+    if _resolved_store_lora_is_nsfw(resolved):
+        return True
+    if resolved:
+        return False
+    return re.search(r"(?<![a-z0-9])nsfw(?![a-z0-9])", str(model_id).lower()) is not None
+
+
+def _enforce_nsfw_lora_policy(data, parameters):
+    data = data if isinstance(data, dict) else {}
+    parameters = parameters if isinstance(parameters, dict) else {}
+    if _as_bool(_lookup_option((data, parameters), "nsfw_enabled", default=False), False):
+        return
+    path_candidates = []
+    id_candidates = []
+    for source in (data, parameters):
+        for key in ("base_lora_path", "lora_path"):
+            value = source.get(key)
+            if isinstance(value, str) and value:
+                path_candidates.append(value)
+        entries = source.get("loras")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, str) and entry:
+                    path_candidates.append(entry)
+                elif isinstance(entry, dict):
+                    path_value = entry.get("path")
+                    if isinstance(path_value, str) and path_value:
+                        path_candidates.append(path_value)
+                    model_id = entry.get("model_id")
+                    if isinstance(model_id, str) and model_id:
+                        id_candidates.append(model_id)
+    for candidate in path_candidates:
+        if _lora_reference_is_nsfw(candidate):
+            raise DomainError(
+                f"LoRA `{candidate}` is tagged nsfw and NSFW mode is off; "
+                "set nsfw_enabled=true to use NSFW-tagged LoRAs"
+            )
+    for model_id in id_candidates:
+        if _model_id_lora_is_nsfw(model_id):
+            raise DomainError(
+                f"LoRA model `{model_id}` is tagged nsfw and NSFW mode is off; "
+                "set nsfw_enabled=true to use NSFW-tagged LoRAs"
+            )
+
+
+def _normalize_merge_module_stem(stem, original_key):
+    if not stem:
+        raise InvalidRequest(f"LoRA tensor `{original_key}` has an empty module name")
+    if stem.startswith(_KOHYA_PREFIXES):
+        remainder = ""
+        for prefix in _KOHYA_PREFIXES:
+            if stem.startswith(prefix):
+                remainder = stem[len(prefix):]
+                break
+        if "." in remainder:
+            return remainder
+        if "_" not in remainder or remainder in _SINGLE_TOKEN_KOHYA_MODULES:
+            return remainder
+        raise InvalidRequest(
+            f"kohya LoRA key `{original_key}` has an ambiguous underscore module path "
+            f"(`{remainder}`); convert it to dot-separated PEFT keys before merging"
+        )
+    module = stem
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("base_model.model.", "base_model.", "diffusion_model.", "transformer.", "unet."):
+            if module.startswith(prefix):
+                module = module[len(prefix):]
+                changed = True
+                break
+    if not module:
+        raise InvalidRequest(f"LoRA tensor `{original_key}` has an empty module name")
+    return module
+
+
+def _normalize_merge_lora_key(key):
+    if key.endswith(".alpha"):
+        module = _normalize_merge_module_stem(key[:-len(".alpha")], key)
+        return module, "alpha"
+    for suffixes, role in ((_MERGE_A_SUFFIXES, "A"), (_MERGE_B_SUFFIXES, "B")):
+        for suffix in suffixes:
+            if key.endswith(suffix):
+                module = _normalize_merge_module_stem(key[:-len(suffix)], key)
+                return module, role
+    return None
+
+
+def _merge_alpha_scalar(tensor, key):
+    import torch
+
+    if not isinstance(tensor, torch.Tensor) or tensor.numel() != 1:
+        raise InvalidRequest(f"LoRA alpha tensor `{key}` must be a scalar")
+    value = float(tensor.detach().cpu().float().reshape(-1)[0].item())
+    if not math.isfinite(value) or value <= 0:
+        raise InvalidRequest(f"LoRA alpha tensor `{key}` must be a positive finite number")
+    return value
+
+
+def _merge_lora_options(data):
+    if not isinstance(data, dict):
+        raise InvalidRequest("merge_lora input must be an object")
+    config = data.get("config") if isinstance(data.get("config"), dict) else data
+    raw_loras = config.get("loras")
+    if not isinstance(raw_loras, list) or len(raw_loras) < 2:
+        raise InvalidRequest("merge_lora requires at least 2 input LoRAs in `loras`")
+    loras = []
+    for item in raw_loras:
+        if isinstance(item, str):
+            raw_path, raw_weight = item, 1.0
+        elif isinstance(item, dict):
+            raw_path = item.get("path")
+            raw_weight = item.get("weight", 1.0)
+            if raw_weight is None:
+                raw_weight = 1.0
+        else:
+            raise InvalidRequest("each `loras` entry must be an object with `path` and optional `weight`")
+        path = _path(raw_path, "lora path").expanduser()
+        if not path.is_file():
+            raise DomainError(f"input LoRA file does not exist: {path}")
+        if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)) or not math.isfinite(float(raw_weight)):
+            raise InvalidRequest(f"LoRA weight must be a finite number; got {raw_weight!r}")
+        loras.append((path, float(raw_weight)))
+    output_value = config.get("output_path")
+    output_path = _path(output_value, "output_path").expanduser()
+    if output_path.exists():
+        raise InvalidRequest(f"output LoRA already exists and will not be overwritten: {output_path}")
+    rank = config.get("rank", 16)
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+        raise InvalidRequest(f"rank must be a positive integer; got {rank!r}")
+    alpha_raw = config.get("alpha", rank)
+    if isinstance(alpha_raw, bool) or not isinstance(alpha_raw, (int, float)) or not math.isfinite(float(alpha_raw)) or alpha_raw <= 0:
+        raise InvalidRequest(f"alpha must be a positive number; got {alpha_raw!r}")
+    alpha = int(alpha_raw) if float(alpha_raw).is_integer() else float(alpha_raw)
+    dtype_raw = config.get("dtype", "bf16")
+    dtype_name = dtype_raw.strip().lower() if isinstance(dtype_raw, str) else ""
+    if dtype_name not in _MERGE_DTYPES:
+        raise InvalidRequest(f"dtype must be one of bf16, fp16, fp32; got {dtype_raw!r}")
+    rating = _validate_content_rating(config.get("content_rating", "auto"))
+    name = config.get("name")
+    name = name.strip() if isinstance(name, str) and name.strip() else None
+    return loras, output_path, rank, alpha, dtype_name, rating, name
+
+
+def _read_merge_lora_input(path, weight, torch):
+    from safetensors.torch import load_file
+
+    try:
+        state = load_file(str(path), device="cpu")
+        metadata = _read_safetensors_header(path)[0]
+    except WorkerFailure:
+        raise
+    except Exception as error:
+        raise DomainError(f"could not read input LoRA `{path}`: {error}") from error
+    modules = {}
+    alphas = {}
+    for key, tensor in state.items():
+        parsed = _normalize_merge_lora_key(key)
+        if parsed is None:
+            continue
+        module, role = parsed
+        if role == "alpha":
+            alphas[module] = _merge_alpha_scalar(tensor, key)
+        else:
+            modules.setdefault(module, {})[role] = tensor
+    if not modules:
+        raise InvalidRequest(f"input LoRA `{path}` contains no supported LoRA A/B tensor pairs")
+    global_alpha = None
+    global_rank = None
+    if metadata.get("meais.lora.alpha") is not None:
+        try:
+            global_alpha = float(metadata["meais.lora.alpha"])
+            if metadata.get("meais.lora.rank") is not None:
+                global_rank = float(metadata["meais.lora.rank"])
+        except (TypeError, ValueError) as error:
+            raise InvalidRequest(f"invalid global alpha metadata in `{path}`: {error}") from error
+        if not math.isfinite(global_alpha) or global_alpha <= 0 or (global_rank is not None and global_rank <= 0):
+            raise InvalidRequest(f"invalid global alpha metadata in `{path}`")
+
+    prepared = {}
+    for module, pair in modules.items():
+        if "A" not in pair or "B" not in pair:
+            raise InvalidRequest(f"LoRA module `{module}` in `{path}` is missing its lora_A or lora_B tensor")
+        a_tensor = pair["A"].detach().cpu().float()
+        b_tensor = pair["B"].detach().cpu().float()
+        if a_tensor.dim() == 2 and b_tensor.dim() == 2:
+            if a_tensor.shape[0] != b_tensor.shape[1]:
+                raise InvalidRequest(f"rank mismatch for module `{module}` in `{path}`")
+            factor_b, factor_a = b_tensor, a_tensor
+            conv_shape = None
+        elif a_tensor.dim() == 4 and b_tensor.dim() == 4 and b_tensor.shape[2:] == (1, 1):
+            if a_tensor.shape[0] != b_tensor.shape[1]:
+                raise InvalidRequest(f"rank mismatch for conv module `{module}` in `{path}`")
+            factor_b = b_tensor.reshape(b_tensor.shape[0], a_tensor.shape[0])
+            factor_a = a_tensor.reshape(a_tensor.shape[0], -1)
+            conv_shape = (int(b_tensor.shape[0]), int(a_tensor.shape[1]), int(a_tensor.shape[2]), int(a_tensor.shape[3]))
+        else:
+            raise InvalidRequest(
+                f"unsupported LoRA tensor shapes for module `{module}` in `{path}`: "
+                f"A={tuple(a_tensor.shape)}, B={tuple(b_tensor.shape)}"
+            )
+        r = int(a_tensor.shape[0])
+        scale = weight
+        if module in alphas:
+            scale *= alphas[module] / float(r)
+        elif global_alpha is not None:
+            scale *= global_alpha / (global_rank if global_rank is not None else float(r))
+        prepared[module] = (factor_b @ factor_a * scale, conv_shape)
+    input_rating = "nsfw" if _lora_is_nsfw(path) else "sfw"
+    return prepared, metadata.get("meais.lora.base"), input_rating
+
+
+def merge_lora(request_id, data, parameters=None):
+    import torch
+    from safetensors.torch import save_file
+
+    loras, output_path, target_rank, alpha_out, dtype_name, rating_request, name = _merge_lora_options(data)
+    dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+    accumulated = {}
+    conv_shapes = {}
+    bases = []
+    merged_from = []
+    input_ratings = []
+    for path, weight in loras:
+        prepared, base_id, input_rating = _read_merge_lora_input(path, weight, torch)
+        bases.append(base_id)
+        input_ratings.append(input_rating)
+        merged_from.append({"name": path.name, "weight": weight, "content_rating": input_rating})
+        for module, (delta, conv_shape) in prepared.items():
+            if module in accumulated:
+                if tuple(accumulated[module].shape) != tuple(delta.shape):
+                    raise InvalidRequest(f"layer `{module}` has inconsistent output shapes across input LoRAs")
+                accumulated[module] += delta
+            else:
+                accumulated[module] = delta.clone()
+                conv_shapes[module] = conv_shape
+
+    resolved_rating = ("nsfw" if "nsfw" in input_ratings else "sfw") if rating_request == "auto" else rating_request
+    out_metadata = {
+        "meais.lora.content_rating": resolved_rating,
+        "meais.lora.rank": str(target_rank),
+        "meais.lora.alpha": str(alpha_out),
+        "meais.lora.merged_from": json.dumps(merged_from, ensure_ascii=False),
+        "meais.lora.format": "peft-transformer",
+    }
+    if name:
+        out_metadata["meais.lora.name"] = name
+    if bases and all(base is not None and base == bases[0] for base in bases):
+        out_metadata["meais.lora.base"] = str(bases[0])
+
+    # Factors are stored divided by sqrt(alpha_out / target_rank) so a loader applying
+    # (alpha_out / rank_out) * (B @ A) reconstructs the compressed dense delta exactly.
+    # Layers with effective rank below target_rank are zero-padded up to target_rank.
+    out_dtype = dtype_map[dtype_name]
+    factor_divisor = math.sqrt(float(alpha_out) / float(target_rank))
+    state_dict = {}
+    for module in sorted(accumulated):
+        delta_2d = accumulated[module]
+        u, s, vh = torch.linalg.svd(delta_2d, full_matrices=False)
+        k = min(target_rank, int(s.numel()))
+        sqrt_s = torch.sqrt(s[:k].clamp_min(0))
+        b_new = u[:, :k] * sqrt_s[None, :]
+        a_new = sqrt_s[:, None] * vh[:k, :]
+        if k < target_rank:
+            b_new = torch.cat([b_new, torch.zeros(b_new.shape[0], target_rank - k, dtype=torch.float32)], dim=1)
+            a_new = torch.cat([a_new, torch.zeros(target_rank - k, a_new.shape[1], dtype=torch.float32)], dim=0)
+        b_new = b_new / factor_divisor
+        a_new = a_new / factor_divisor
+        conv_shape = conv_shapes[module]
+        if conv_shape is not None:
+            out_c, in_c, kh, kw = conv_shape
+            b_new = b_new.reshape(out_c, target_rank, 1, 1)
+            a_new = a_new.reshape(target_rank, in_c, kh, kw)
+        prefix = f"transformer.{module}"
+        state_dict[f"{prefix}.lora_A.weight"] = a_new.contiguous().to(dtype=out_dtype)
+        state_dict[f"{prefix}.lora_B.weight"] = b_new.contiguous().to(dtype=out_dtype)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        save_file(state_dict, str(output_path), metadata=out_metadata)
+    except Exception as error:
+        raise DomainError(f"could not write merged LoRA `{output_path}`: {error}") from error
+    descriptor_path = _write_lora_model_descriptor(output_path, out_metadata, force=True)
+    return {
+        "output_path": str(output_path),
+        "sidecar_path": str(descriptor_path),
+        "rank": target_rank,
+        "alpha": alpha_out,
+        "dtype": dtype_name,
+        "content_rating": resolved_rating,
+        "merged_from": merged_from,
+        "layers": len(accumulated),
+    }
+
+
 def dispatch(request_id, operation, data, parameters):
     if operation == "forgecraft.canvas.generate":
         return canvas_generate(request_id, data, parameters)
@@ -1453,6 +2025,8 @@ def dispatch(request_id, operation, data, parameters):
         return caption_generate(request_id, data, parameters)
     if operation == "forgecraft.forge.train_lora":
         return train_lora(request_id, data, parameters)
+    if operation == "forgecraft.forge.merge_lora":
+        return merge_lora(request_id, data, parameters)
     if operation == "forgecraft.age_estimate":
         emit_progress(request_id, 0.5, "estimating")
         return age_estimate(data, parameters)
