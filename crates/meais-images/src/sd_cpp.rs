@@ -7,8 +7,10 @@ use std::time::Duration;
 use crate::{ImagesError, Result};
 
 pub const SD_CLI_PATH_ENV: &str = "MEAIS_SD_CLI_PATH";
+pub const PRIMARY_VRAM_MB: u32 = 16_384;
 pub const TIGHT_VRAM_MB: u32 = 12_288;
 pub const ULTRA_LOW_VRAM_MB: u32 = 6_144;
+pub const HIGH_RES_CLIP_OFFLOAD_PIXELS: u64 = 1024 * 1024;
 
 const SD_CLI_NAMES: [&str; 2] = ["sd-cli", "sd-cli.exe"];
 
@@ -108,11 +110,12 @@ pub fn build_sd_cpp_args(plan: &SdCppPlan) -> Vec<OsString> {
         args.push("--lora-model-dir".into());
         args.push(lora_dir.as_os_str().into());
     }
+    let pixels = u64::from(plan.width) * u64::from(plan.height);
     if plan.vram_mb <= TIGHT_VRAM_MB {
         args.push("--vae-tiling".into());
         args.push("--offload-to-cpu".into());
-    }
-    if plan.vram_mb <= ULTRA_LOW_VRAM_MB {
+        args.push("--clip-on-cpu".into());
+    } else if plan.vram_mb <= PRIMARY_VRAM_MB && pixels >= HIGH_RES_CLIP_OFFLOAD_PIXELS {
         args.push("--clip-on-cpu".into());
     }
     args
@@ -250,9 +253,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        build_sd_cpp_args, detect_sd_cli_with, run_sd_cpp, run_sd_cpp_cancellable,
-        run_sd_cpp_cancellable_blocking, sd_cpp_command, SdCppPlan, SD_CLI_PATH_ENV,
+        build_sd_cpp_args, detect_sd_cli_with, run_sd_cpp, sd_cpp_command, SdCppPlan,
+        SD_CLI_PATH_ENV,
     };
+    #[cfg(unix)]
+    use super::{run_sd_cpp_cancellable, run_sd_cpp_cancellable_blocking};
 
     fn plan(vram_mb: u32) -> SdCppPlan {
         SdCppPlan {
@@ -295,15 +300,15 @@ mod tests {
     }
 
     #[test]
-    fn eight_gb_offloads_without_clip_on_cpu() {
+    fn eight_gb_offloads_model_and_text_encoder_to_cpu() {
         let args = build_sd_cpp_args(&plan(8 * 1024));
         assert!(has_flag(&args, "--vae-tiling"));
         assert!(has_flag(&args, "--offload-to-cpu"));
-        assert!(!has_flag(&args, "--clip-on-cpu"));
+        assert!(has_flag(&args, "--clip-on-cpu"));
     }
 
     #[test]
-    fn sixteen_and_twenty_four_gb_avoid_low_vram_memory_flags() {
+    fn sixteen_and_twenty_four_gb_avoid_low_vram_memory_flags_at_standard_res() {
         for vram_mb in [16 * 1024, 24 * 1024] {
             let args = build_sd_cpp_args(&plan(vram_mb));
             assert!(!has_flag(&args, "--vae-tiling"), "{vram_mb} MB");
@@ -313,11 +318,26 @@ mod tests {
     }
 
     #[test]
+    fn sixteen_gb_offloads_text_encoder_on_high_res_images() {
+        let mut high_res = plan(16 * 1024);
+        high_res.width = 1024;
+        high_res.height = 1024;
+        let args = build_sd_cpp_args(&high_res);
+        assert!(has_flag(&args, "--clip-on-cpu"));
+        assert!(!has_flag(&args, "--offload-to-cpu"));
+
+        let mut large_24 = plan(24 * 1024);
+        large_24.width = 1024;
+        large_24.height = 1024;
+        assert!(!has_flag(&build_sd_cpp_args(&large_24), "--clip-on-cpu"));
+    }
+
+    #[test]
     fn exact_vram_thresholds_receive_their_tier_flags() {
         let tight = build_sd_cpp_args(&plan(12_288));
         assert!(has_flag(&tight, "--vae-tiling"));
         assert!(has_flag(&tight, "--offload-to-cpu"));
-        assert!(!has_flag(&tight, "--clip-on-cpu"));
+        assert!(has_flag(&tight, "--clip-on-cpu"));
 
         let ultra_low = build_sd_cpp_args(&plan(6_144));
         assert!(has_flag(&ultra_low, "--clip-on-cpu"));
