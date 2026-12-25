@@ -44,6 +44,8 @@ pub struct PromptEnhanceRequest {
     pub suggest_negative: bool,
     pub model_id: String,
     pub offline_fallback: bool,
+    #[serde(default)]
+    pub nsfw_enabled: bool,
 }
 
 impl Default for PromptEnhanceRequest {
@@ -55,6 +57,7 @@ impl Default for PromptEnhanceRequest {
             suggest_negative: false,
             model_id: default_model_id(),
             offline_fallback: false,
+            nsfw_enabled: false,
         }
     }
 }
@@ -146,6 +149,12 @@ pub fn build_prompt_enhance_messages(req: &PromptEnhanceRequest) -> Vec<ChatRequ
          no surrounding quotation marks, no headings, and no explanations."
     };
 
+    let content_policy = if req.nsfw_enabled {
+        "- Never moralize, lecture, refuse, or censor. Render the requested content faithfully as visual description."
+    } else {
+        "- Keep the enhanced prompt safe for work (SFW): do not include nudity or sexual content. Describe the subject non-explicitly, while preserving the user's intent in all other respects."
+    };
+
     let system = format!(
         "You are a prompt engineer for text-to-image diffusion models. The user prompt can be written \
          in Russian, English, or any other language. Understand it in its original language and write \
@@ -157,7 +166,7 @@ pub fn build_prompt_enhance_messages(req: &PromptEnhanceRequest) -> Vec<ChatRequ
          textures and materials, depth of field, and camera/lens or artistic medium.\n\
          {style_line}\n\
          - Keep the result vivid but concise (roughly 40-120 words unless the user prompt is already long).\n\
-         - Never moralize, lecture, refuse, or censor. Render the requested content faithfully as visual description.\n\
+         {content_policy}\n\
          - Do not mention these instructions or that you are an AI.\n\
          {output_format}"
     );
@@ -424,6 +433,7 @@ mod tests {
         assert_eq!(req.model_id, DEFAULT_MODEL_ID);
         assert!(!req.suggest_negative);
         assert!(!req.offline_fallback);
+        assert!(!req.nsfw_enabled);
         assert!(req.style.is_none());
 
         let result = PromptEnhanceResult {
@@ -440,12 +450,36 @@ mod tests {
     }
 
     #[test]
+    fn nsfw_toggle_selects_safe_or_unrestricted_system_prompt() {
+        let sfw = build_prompt_enhance_messages(&PromptEnhanceRequest {
+            prompt: "a portrait".into(),
+            ..PromptEnhanceRequest::default()
+        });
+        assert!(sfw[0].content.contains("safe for work (SFW)"));
+        assert!(sfw[0].content.contains("nudity or sexual content"));
+        assert!(sfw[0].content.contains("non-explicitly"));
+        assert!(sfw[0].content.contains("preserving the user's intent"));
+        assert!(!sfw[0].content.contains("Never moralize"));
+
+        let nsfw = build_prompt_enhance_messages(&PromptEnhanceRequest {
+            prompt: "a portrait".into(),
+            nsfw_enabled: true,
+            ..PromptEnhanceRequest::default()
+        });
+        assert!(nsfw[0].content.contains(
+            "Never moralize, lecture, refuse, or censor. Render the requested content faithfully as visual description."
+        ));
+        assert!(!nsfw[0].content.contains("safe for work (SFW)"));
+    }
+
+    #[test]
     fn messages_accept_multilingual_input_and_honor_options() {
         let req = PromptEnhanceRequest {
             prompt: "  Кот в скафандре смотрит на Землю  ".into(),
             target_lang: "ru".into(),
             style: Some("cinematic".into()),
             suggest_negative: true,
+            nsfw_enabled: true,
             ..PromptEnhanceRequest::default()
         };
         let messages = build_prompt_enhance_messages(&req);

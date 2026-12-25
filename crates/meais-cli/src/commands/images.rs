@@ -16,8 +16,9 @@ use meais_images::canvas::{
 };
 use meais_images::forge::lora_record::{verify_lora_file_hash, LoraRecord};
 use meais_images::forge::{
-    forge_validation_rows, scan_dataset, BaseModelKind, DatasetMode, LoraTrainingConfig,
-    LoraTrainingMode, QualityGateConfig, ValidationRow, ValidationStatus,
+    forge_validation_rows, scan_dataset, BaseModelKind, DatasetMode, LoraMergeConfig,
+    LoraMergeContentRating, LoraMergeInput, LoraTrainingConfig, LoraTrainingMode,
+    QualityGateConfig, ValidationRow, ValidationStatus,
 };
 use meais_images::policy::{AdultContext, WorkerAgeEstimator, PLANNED_AGE_ESTIMATOR};
 use meais_images::CancellationToken;
@@ -60,6 +61,8 @@ enum ImagesCommand {
         #[arg(long)]
         base_lora: Option<PathBuf>,
         #[arg(long)]
+        nsfw: bool,
+        #[arg(long)]
         signed_provenance: bool,
         /// Execute images_worker.py; by default only validate and print the plan.
         #[arg(long)]
@@ -78,6 +81,7 @@ enum ImagesCommand {
         llm_model: String,
     },
     TrainLora(TrainLoraArgs),
+    MergeLora(MergeLoraArgs),
     EnhancePrompt {
         prompt: String,
         #[arg(long, default_value = "en")]
@@ -90,6 +94,8 @@ enum ImagesCommand {
         llm_model: String,
         #[arg(long)]
         offline_fallback: bool,
+        #[arg(long)]
+        nsfw: bool,
     },
     Forge(ForgeArgs),
 }
@@ -116,6 +122,8 @@ struct TrainLoraArgs {
     checkpoint_every: Option<u32>,
     #[arg(long, default_value = meais_images::canvas::DEFAULT_BASE_MODEL_ID)]
     model_id: String,
+    #[arg(long)]
+    nsfw: bool,
     #[arg(long)]
     execute: bool,
 }
@@ -164,6 +172,7 @@ impl TrainLoraArgs {
             ("output_path".into(), json!(self.output)),
             ("trigger_word".into(), json!(self.trigger)),
             ("steps".into(), json!(self.steps)),
+            ("nsfw_enabled".into(), json!(self.nsfw)),
         ]);
         if let Some(rank) = self.rank {
             config.insert("rank".into(), json!(rank));
@@ -185,6 +194,68 @@ impl TrainLoraArgs {
             parameters: Default::default(),
         })
     }
+}
+
+#[derive(Debug, Args)]
+struct MergeLoraArgs {
+    /// LoRA input as PATH or PATH=WEIGHT. Repeat at least twice.
+    #[arg(long, value_name = "PATH[=WEIGHT]", value_parser = parse_lora_merge_input, required = true)]
+    lora: Vec<LoraMergeInput>,
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long, default_value_t = 16)]
+    rank: u32,
+    #[arg(long)]
+    alpha: Option<u32>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "sfw", "nsfw"])]
+    content_rating: String,
+    /// Execute images_worker.py; by default only validate and print the merge plan.
+    #[arg(long)]
+    execute: bool,
+}
+
+impl MergeLoraArgs {
+    fn config(&self) -> Result<LoraMergeConfig> {
+        let content_rating = match self.content_rating.as_str() {
+            "auto" => LoraMergeContentRating::Auto,
+            "sfw" => LoraMergeContentRating::Sfw,
+            "nsfw" => LoraMergeContentRating::Nsfw,
+            _ => unreachable!("clap validates the merge content rating"),
+        };
+        Ok(LoraMergeConfig {
+            loras: self.lora.clone(),
+            output_path: self.output.clone(),
+            rank: self.rank,
+            alpha: self.alpha,
+            name: self.name.clone(),
+            content_rating,
+        })
+    }
+
+    fn request(&self) -> Result<WorkerRequest> {
+        self.config()?.worker_request().map_err(anyhow::Error::new)
+    }
+}
+
+fn parse_lora_merge_input(value: &str) -> std::result::Result<LoraMergeInput, String> {
+    let (path, weight) = match value.rsplit_once('=') {
+        Some((path, weight)) => {
+            let weight = weight
+                .parse::<f64>()
+                .map_err(|_| format!("invalid LoRA weight `{weight}`"))?;
+            (path, weight)
+        }
+        None => (value, 1.0),
+    };
+    if path.trim().is_empty() {
+        return Err("LoRA input path must not be empty".into());
+    }
+    if !weight.is_finite() {
+        return Err("LoRA weight must be finite".into());
+    }
+    Ok(LoraMergeInput::new(path, weight))
 }
 
 #[derive(Debug, Args)]
@@ -242,6 +313,7 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
             lora_scale,
             base_lora,
             base_lora_scale,
+            nsfw,
             signed_provenance,
             execute,
             output,
@@ -258,6 +330,7 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
                     suggest_negative: false,
                     model_id: llm_model,
                     offline_fallback: false,
+                    nsfw_enabled: nsfw,
                 };
                 enhance_prompt_with_sidecar(&req, paths)
                     .await
@@ -286,6 +359,7 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 job.base_lora_scale = Some(base_lora_scale);
             }
             job.metadata = signed_provenance;
+            job.nsfw_enabled = nsfw;
             job.output_format = OutputFormat::Webp;
             if let Some(path) = &output {
                 job.parameters.insert(
@@ -367,6 +441,33 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 )
             }
         }
+        ImagesCommand::MergeLora(args) => {
+            let request = args.request()?;
+            let human = format!(
+                "Merging {} LoRAs\nOutput: {}\nRank: {}\nContent rating: {}\nExecute: {}",
+                args.lora.len(),
+                args.output.display(),
+                args.rank,
+                args.content_rating,
+                args.execute
+            );
+            if args.execute {
+                let output = execute_merge_lora(request, paths, json_output).await?;
+                emit(
+                    json_output,
+                    "images merge-lora",
+                    json!({"result": output}),
+                    human,
+                )
+            } else {
+                emit(
+                    json_output,
+                    "images merge-lora",
+                    json!({"request": request, "valid": true, "execute": false}),
+                    human,
+                )
+            }
+        }
         ImagesCommand::EnhancePrompt {
             prompt,
             target_lang,
@@ -374,6 +475,7 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
             suggest_negative,
             llm_model,
             offline_fallback,
+            nsfw,
         } => {
             let req = PromptEnhanceRequest {
                 prompt,
@@ -382,6 +484,7 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 suggest_negative,
                 model_id: llm_model,
                 offline_fallback,
+                nsfw_enabled: nsfw,
             };
             let result = enhance_prompt_with_sidecar(&req, paths)
                 .await
@@ -616,6 +719,38 @@ async fn execute_train_lora(
     paths: &MeaisPaths,
     json_output: bool,
 ) -> Result<serde_json::Value> {
+    execute_lora_worker(
+        request,
+        Some(model_id),
+        "images train-lora progress",
+        paths,
+        json_output,
+    )
+    .await
+}
+
+async fn execute_merge_lora(
+    request: WorkerRequest,
+    paths: &MeaisPaths,
+    json_output: bool,
+) -> Result<serde_json::Value> {
+    execute_lora_worker(
+        request,
+        None,
+        "images merge-lora progress",
+        paths,
+        json_output,
+    )
+    .await
+}
+
+async fn execute_lora_worker(
+    request: WorkerRequest,
+    model_id: Option<&str>,
+    progress_command: &'static str,
+    paths: &MeaisPaths,
+    json_output: bool,
+) -> Result<serde_json::Value> {
     let mut spec = super::python_worker_spec("images_worker.py");
     spec.env.insert(
         "MEAIS_MODELS_DIR".into(),
@@ -632,7 +767,7 @@ async fn execute_train_lora(
                     if json_output {
                         crate::output::emit(
                             true,
-                            "images train-lora progress",
+                            progress_command,
                             serde_json::json!({
                                 "operation": &operation,
                                 "progress": progress,
@@ -651,36 +786,34 @@ async fn execute_train_lora(
                         );
                     }
                 }
-                WorkerMessage::Log(log) => eprintln!("Training worker: {}", log.message),
+                WorkerMessage::Log(log) => eprintln!("LoRA worker: {}", log.message),
                 WorkerMessage::Result(result) => {
                     output = Some(json!({"output": result.output, "artifacts": result.artifacts}));
                 }
                 WorkerMessage::Error(error) => {
-                    anyhow::bail!("training worker {}: {}", error.code, error.message)
+                    anyhow::bail!("LoRA worker {}: {}", error.code, error.message)
                 }
                 WorkerMessage::Cancel(cancel) => {
                     anyhow::bail!(
-                        "training worker cancelled: {}",
+                        "LoRA worker cancelled: {}",
                         cancel.reason.unwrap_or_default()
                     )
                 }
                 WorkerMessage::Request(_) => {
-                    anyhow::bail!("training worker emitted an unexpected request")
+                    anyhow::bail!("LoRA worker emitted an unexpected request")
                 }
             },
             WorkerEvent::Exited(code) => match code {
-                WorkerExitCode::Ok => {
-                    return output.context("training worker exited without a result")
+                WorkerExitCode::Ok => return output.context("LoRA worker exited without a result"),
+                WorkerExitCode::Cancelled => anyhow::bail!("LoRA operation was cancelled"),
+                code => {
+                    let model = model_id.map(|id| format!(" for {id}")).unwrap_or_default();
+                    anyhow::bail!("LoRA worker exited with code {}{model}", code.code())
                 }
-                WorkerExitCode::Cancelled => anyhow::bail!("training was cancelled"),
-                code => anyhow::bail!(
-                    "training worker exited with code {} for {model_id}",
-                    code.code()
-                ),
             },
         }
     }
-    anyhow::bail!("training worker event stream ended unexpectedly")
+    anyhow::bail!("LoRA worker event stream ended unexpectedly")
 }
 
 #[cfg(test)]
@@ -829,6 +962,7 @@ mod tests {
             "100",
             "--base-lora",
             source.to_str().unwrap(),
+            "--nsfw",
         ])
         .unwrap();
         let crate::Command::Images(ImagesArgs {
@@ -846,6 +980,7 @@ mod tests {
         assert_eq!(config["checkpoint_every"], 100);
         assert_eq!(config["base_lora_path"], json!(source));
         assert_eq!(config["base_lora_scale"], 1.0);
+        assert!(config["nsfw_enabled"].as_bool() == Some(true));
         assert!(config.get("dataset_root").is_some());
     }
 
@@ -864,6 +999,7 @@ mod tests {
             "--llm-model",
             "custom-model",
             "--offline-fallback",
+            "--nsfw",
         ])
         .unwrap();
         let crate::Command::Images(ImagesArgs {
@@ -875,6 +1011,7 @@ mod tests {
                     suggest_negative,
                     llm_model,
                     offline_fallback,
+                    nsfw,
                 },
         }) = cli.command
         else {
@@ -886,6 +1023,7 @@ mod tests {
         assert!(suggest_negative);
         assert_eq!(llm_model, "custom-model");
         assert!(offline_fallback);
+        assert!(nsfw);
 
         let defaults =
             crate::Cli::try_parse_from(["meais", "images", "enhance-prompt", "a cat"]).unwrap();
@@ -896,6 +1034,7 @@ mod tests {
                     suggest_negative,
                     llm_model,
                     offline_fallback,
+                    nsfw,
                     ..
                 },
         }) = defaults.command
@@ -906,6 +1045,7 @@ mod tests {
         assert_eq!(llm_model, meais_chat_engine::DEFAULT_MODEL_ID);
         assert!(!suggest_negative);
         assert!(!offline_fallback);
+        assert!(!nsfw);
     }
 
     #[test]
@@ -922,6 +1062,7 @@ mod tests {
             "photorealistic",
             "--llm-model",
             "my-llm",
+            "--nsfw",
         ])
         .unwrap();
         let crate::Command::Images(ImagesArgs {
@@ -932,6 +1073,7 @@ mod tests {
                     enhance_style,
                     llm_model,
                     execute,
+                    nsfw,
                     ..
                 },
         }) = cli.command
@@ -943,6 +1085,7 @@ mod tests {
         assert_eq!(enhance_style.as_deref(), Some("photorealistic"));
         assert_eq!(llm_model, "my-llm");
         assert!(!execute);
+        assert!(nsfw);
 
         let defaults =
             crate::Cli::try_parse_from(["meais", "images", "canvas", "A lighthouse in fog"])
@@ -1024,6 +1167,7 @@ mod tests {
         assert_eq!(config["steps"], 1000);
         assert_eq!(config["dataset_root"], json!(directory.path()));
         assert_eq!(config["trigger_word"], "my-style");
+        assert!(config["nsfw_enabled"].as_bool() == Some(false));
         for key in ["rank", "learning_rate", "base_lora_path", "base_lora_scale"] {
             assert!(config.get(key).is_none(), "unexpected default {key}");
         }
@@ -1046,6 +1190,7 @@ mod tests {
             checkpoint_every: Some(100),
             execute: false,
             model_id: meais_images::canvas::DEFAULT_BASE_MODEL_ID.into(),
+            nsfw: true,
         }
         .request()
         .expect("valid request");
@@ -1055,6 +1200,7 @@ mod tests {
         assert_eq!(config["base_lora_path"], json!(base));
         assert_eq!(config["base_lora_scale"], 0.5);
         assert_eq!(config["checkpoint_every"], 100);
+        assert!(config["nsfw_enabled"].as_bool() == Some(true));
         assert!(TrainLoraArgs {
             dataset: directory.path().to_path_buf(),
             output: "adapter.safetensors".into(),
@@ -1067,8 +1213,176 @@ mod tests {
             checkpoint_every: None,
             execute: false,
             model_id: meais_images::canvas::DEFAULT_BASE_MODEL_ID.into(),
+            nsfw: false,
         }
         .request()
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn merge_lora_defaults_build_a_gpu_free_dry_run_request() {
+        let directory = tempfile::tempdir().expect("temporary merge files");
+        let first = directory.path().join("first.safetensors");
+        let second = directory.path().join("second.safetensors");
+        let output = directory.path().join("merged.safetensors");
+        std::fs::write(&first, b"first").expect("first LoRA fixture");
+        std::fs::write(&second, b"second").expect("second LoRA fixture");
+        let cli = crate::Cli::try_parse_from([
+            "meais".to_owned(),
+            "images".into(),
+            "merge-lora".into(),
+            "--lora".into(),
+            first.to_string_lossy().into_owned(),
+            "--lora".into(),
+            format!("{}=0.5", second.display()),
+            "--output".into(),
+            output.to_string_lossy().into_owned(),
+        ])
+        .expect("merge flags parse");
+        let crate::Command::Images(args) = cli.command else {
+            panic!("expected images command");
+        };
+        let ImagesCommand::MergeLora(merge) = &args.command else {
+            panic!("expected merge-lora command");
+        };
+        assert_eq!(merge.rank, 16);
+        assert_eq!(merge.alpha, None);
+        assert_eq!(merge.content_rating, "auto");
+        assert!(!merge.execute);
+        assert_eq!(merge.lora[0].weight, 1.0);
+        assert_eq!(merge.lora[1].weight, 0.5);
+        let request = merge.request().expect("valid merge dry run");
+        assert_eq!(request.operation, "forgecraft.forge.merge_lora");
+        assert_eq!(
+            request.input,
+            json!({
+                "config": {
+                    "loras": [
+                        {"path": first, "weight": 1.0},
+                        {"path": second, "weight": 0.5}
+                    ],
+                    "output_path": output,
+                    "rank": 16,
+                    "content_rating": "auto"
+                }
+            })
+        );
+        let paths = MeaisPaths::from_home(directory.path().join("unused-merge-home"));
+        run(args, &paths, true).await.expect("merge dry run");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn merge_lora_forwards_optional_fields_and_splits_on_last_equals() {
+        let directory = tempfile::tempdir().expect("temporary merge files");
+        let first = directory.path().join("first.safetensors");
+        let second = directory.path().join("second.safetensors");
+        let output = directory.path().join("merged.safetensors");
+        std::fs::write(&first, b"first").expect("first LoRA fixture");
+        std::fs::write(&second, b"second").expect("second LoRA fixture");
+        let cli = crate::Cli::try_parse_from([
+            "meais".to_owned(),
+            "images".into(),
+            "merge-lora".into(),
+            "--lora".into(),
+            first.to_string_lossy().into_owned(),
+            "--lora".into(),
+            second.to_string_lossy().into_owned(),
+            "--output".into(),
+            output.to_string_lossy().into_owned(),
+            "--rank".into(),
+            "32".into(),
+            "--alpha".into(),
+            "24".into(),
+            "--name".into(),
+            "combined".into(),
+            "--content-rating".into(),
+            "nsfw".into(),
+        ])
+        .expect("merge optional flags parse");
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::MergeLora(args),
+        }) = cli.command
+        else {
+            panic!("expected merge-lora command");
+        };
+        let config = &args.request().expect("valid merge request").input["config"];
+        assert_eq!(config["rank"], 32);
+        assert_eq!(config["alpha"], 24);
+        assert_eq!(config["name"], "combined");
+        assert_eq!(config["content_rating"], "nsfw");
+
+        let parsed = parse_lora_merge_input(r"C:\models\style=experimental.safetensors=0.25")
+            .expect("Windows-style path and weight");
+        assert_eq!(
+            parsed.path,
+            PathBuf::from(r"C:\models\style=experimental.safetensors")
+        );
+        assert_eq!(parsed.weight, 0.25);
+        assert!(parse_lora_merge_input("first.safetensors=NaN").is_err());
+        assert!(parse_lora_merge_input("=1.0").is_err());
+    }
+
+    #[test]
+    fn merge_lora_rejects_invalid_counts_weights_ratios_and_output_directories() {
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "merge-lora",
+            "--lora",
+            "only.safetensors",
+            "--output",
+            "merged.safetensors",
+        ])
+        .expect("one input parses, then semantic validation rejects it");
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::MergeLora(args),
+        }) = cli.command
+        else {
+            panic!("expected merge-lora command");
+        };
+        assert!(args.request().is_err());
+        assert!(crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "merge-lora",
+            "--lora",
+            "first.safetensors=inf",
+            "--lora",
+            "second.safetensors",
+            "--output",
+            "merged.safetensors",
+        ])
+        .is_err());
+
+        let directory = tempfile::tempdir().expect("temporary merge files");
+        let first = directory.path().join("first.safetensors");
+        let second = directory.path().join("second.safetensors");
+        std::fs::write(&first, b"first").expect("first LoRA fixture");
+        std::fs::write(&second, b"second").expect("second LoRA fixture");
+        let mut args = MergeLoraArgs {
+            lora: vec![
+                LoraMergeInput::new(&first, 1.0),
+                LoraMergeInput::new(&second, 1.0),
+            ],
+            output: directory.path().join("merged.safetensors"),
+            rank: 16,
+            alpha: None,
+            name: None,
+            content_rating: "auto".into(),
+            execute: false,
+        };
+
+        args.rank = 0;
+        assert!(args.request().is_err());
+        args.rank = 16;
+        args.alpha = Some(0);
+        assert!(args.request().is_err());
+        args.alpha = None;
+        args.lora[0].weight = f64::INFINITY;
+        assert!(args.request().is_err());
+        args.lora[0].weight = 1.0;
+        args.output = directory.path().join("missing/merged.safetensors");
+        assert!(args.request().is_err());
     }
 }

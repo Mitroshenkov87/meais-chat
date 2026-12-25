@@ -191,6 +191,8 @@ pub struct LoraTrainingConfig {
     pub training_seed: u64,
     pub adult_context: AdultContext,
     #[serde(default)]
+    pub nsfw_enabled: bool,
+    #[serde(default)]
     pub lora_name: String,
     #[serde(default)]
     pub lora_description: String,
@@ -220,6 +222,7 @@ impl Default for LoraTrainingConfig {
             adult_test_prompts: AdultTestPrompts::default(),
             training_seed: random_seed(),
             adult_context: AdultContext::General,
+            nsfw_enabled: false,
             lora_name: String::new(),
             lora_description: String::new(),
         }
@@ -1033,7 +1036,11 @@ mod tests {
         let config = LoraTrainingConfig::new("dataset", "output");
         assert!(config.face_training_enabled);
         assert!(config.full_figure_enabled);
+        assert!(!config.nsfw_enabled);
         assert_eq!(config.rank, 64);
+
+        let legacy: LoraTrainingConfig = serde_json::from_str("{}").expect("legacy defaults");
+        assert!(!legacy.nsfw_enabled);
         assert_eq!(config.steps, 1600);
         assert_eq!(config.grad_accum, 1);
         assert_eq!(config.preview_start_step, 600);

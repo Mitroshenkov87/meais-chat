@@ -9,6 +9,7 @@ pub use canvas::{
     enhance_prompt_with_sidecar, PromptEnhanceLlmClient, PromptEnhanceRequest, PromptEnhanceResult,
 };
 pub use error::{ImagesError, Result};
+pub use forge::{lora_visible, ContentRating};
 pub use quality::QualityPreset;
 
 use std::sync::atomic::{AtomicBool, Ordering};
