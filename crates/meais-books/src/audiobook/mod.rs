@@ -13,6 +13,7 @@ pub mod playback;
 pub mod recording;
 pub mod russian;
 pub mod tempo;
+pub mod text_prep;
 pub mod tts_worker;
 pub mod voice_training;
 pub mod voices;
