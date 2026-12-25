@@ -12,7 +12,6 @@ use meais_books::audiobook::voice_training::{
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_books::audiobook::voices::VoiceRegistry;
 use meais_core::automode::HardwareCapacity;
-use meais_core::gpu_lock::GpuLock;
 use meais_core::hardware::HardwareProfile;
 use meais_core::worker::WorkerProgress;
 use meais_core::MeaisPaths;
