@@ -395,6 +395,9 @@ class FakeOptimizer:
 
 
 class FakeImage:
+    width = 512
+    height = 512
+
     def convert(self, _mode):
         return self
 
@@ -630,7 +633,7 @@ class TrainingStagingTests(unittest.TestCase):
             ),
             "PIL": types.SimpleNamespace(
                 Image=types.SimpleNamespace(open=lambda _path: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1)),
-                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None: image.resize(_size, method)),
+                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None, centering=None: image.resize(_size, method)),
             ),
             "numpy": types.SimpleNamespace(asarray=lambda *_args, **_kwargs: FakeArray(), float32="float32"),
             "safetensors": types.SimpleNamespace(),
@@ -832,7 +835,7 @@ class TrainingMemoryControlTests(unittest.TestCase):
             ),
             "PIL": types.SimpleNamespace(
                 Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1)),
-                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None: image.resize(_size, method)),
+                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None, centering=None: image.resize(_size, method)),
             ),
             "numpy": types.SimpleNamespace(asarray=lambda *a, **k: FakeArray(), float32="float32"),
             "safetensors": types.SimpleNamespace(),
@@ -890,7 +893,7 @@ class TrainingMemoryControlTests(unittest.TestCase):
             ),
             "PIL": types.SimpleNamespace(
                 Image=types.SimpleNamespace(open=lambda p: FakeImage(), Resampling=types.SimpleNamespace(LANCZOS=1)),
-                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None: image.resize(_size, method)),
+                ImageOps=types.SimpleNamespace(fit=lambda image, _size, method=None, centering=None: image.resize(_size, method)),
             ),
             "numpy": types.SimpleNamespace(asarray=lambda *a, **k: FakeArray(), float32="float32"),
             "safetensors": types.SimpleNamespace(),

@@ -626,7 +626,7 @@ class ImagesWorkerMemoryControlUnitTests(unittest.TestCase):
                 optimizer, label = images_worker._create_training_optimizer({"optimizer": "adamw8bit"}, params, torch, "req")
         self.assertEqual(optimizer, "torch-adamw")
         self.assertEqual(label, "adamw")
-        torch_optim.assert_called_once_with(params, lr=1e-4)
+        torch_optim.assert_called_once_with(params, lr=1.5e-4)
         self.assertTrue(any("bitsandbytes" in call.args[3] for call in progress.call_args_list if len(call.args) > 3))
 
         bnb_optim = type("Module", (), {"AdamW8bit": mock.Mock(return_value="bnb-8bit")})
@@ -934,7 +934,7 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
                 set_peft_model_state_dict=lambda *_a, **_kw: None,
             ),
             "PIL": types.SimpleNamespace(
-                Image=types.SimpleNamespace(open=lambda _p: types.SimpleNamespace(convert=lambda _m: types.SimpleNamespace(resize=lambda *_a: object())), Resampling=types.SimpleNamespace(LANCZOS=1)),
+                Image=types.SimpleNamespace(open=lambda _p: types.SimpleNamespace(convert=lambda _m: types.SimpleNamespace(width=512, height=512, resize=lambda *_a: object())), Resampling=types.SimpleNamespace(LANCZOS=1)),
                 ImageOps=types.SimpleNamespace(fit=lambda image, *_a, **_kw: image),
             ),
             "numpy": types.SimpleNamespace(asarray=lambda *_a, **_kw: FakeArray(), float32="float32"),
@@ -1037,7 +1037,7 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
             weights_path.write_bytes(b"weights")
             pipe = FakePipe()
             entries = [{"path": str(weights_path), "strength": 0.7}]
-            with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {})}):
+            with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {"transformer.block.lora_A.weight": object()})}):
                 self.assertEqual(images_worker._apply_loras(pipe, entries), ["lora_0"])
                 pipe.events.clear()
                 self.assertEqual(images_worker._apply_loras(pipe, entries), ["lora_0"])
@@ -1056,7 +1056,7 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
                     unload_lora_weights=mock.Mock(),
                     set_adapters=mock.Mock(),
                 )
-                with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {})}):
+                with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {"transformer.block.lora_A.weight": object()})}):
                     self.assertEqual(images_worker._apply_loras(pipe, [{"path": str(weights_path)}]), ["lora_0"])
                     pipe.unload_lora_weights.reset_mock()
                     pipe.set_adapters.reset_mock()
@@ -1077,7 +1077,7 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
                 unload_lora_weights=raise_unload,
                 set_adapters=mock.Mock(),
             )
-            with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {})}):
+            with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {"transformer.block.lora_A.weight": object()})}):
                 self.assertEqual(images_worker._apply_loras(pipe, [{"path": str(weights_path), "strength": 0.5}]), ["lora_0"])
             pipe.load_lora_weights.assert_called_once()
             pipe.set_adapters.assert_called_once_with(["lora_0"], adapter_weights=[0.5])

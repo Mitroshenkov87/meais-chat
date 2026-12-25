@@ -36,6 +36,11 @@ _PRECISION_ALIASES = {
 FP8_WEIGHTS_FALLBACK_NOTE = "torch lacks float8_e4m3fn; using bfloat16 compute/weights dtype for fp8 preset"
 OFFLOAD_MODES = ("none", "model", "sequential", "staged")
 DEFAULT_LATENT_CACHE_BUDGET_MB = 2048
+DEFAULT_CHARACTER_LORA_STEPS = 1200
+DEFAULT_CHECKPOINT_EVERY = 300
+DEFAULT_ZIMAGE_LORA_TARGET_MODULES = (
+    "to_q", "to_k", "to_v", "to_out.0", "w1", "w2", "w3", "q_proj", "k_proj", "v_proj", "o_proj",
+)
 
 
 def _lookup_option(sources, *names, default=None):
@@ -230,7 +235,7 @@ def _apply_training_gradient_checkpointing(pipe, network, denoiser_module, enabl
 
 
 def _create_training_optimizer(config, parameters, torch, request_id):
-    learning_rate = float(config.get("learning_rate", 1e-4))
+    learning_rate = float(config.get("learning_rate", 1.5e-4))
     name = str(config.get("optimizer", "adamw8bit")).strip().lower().replace("-", "")
     if name in ("adamw8bit", "adamw8bit32bit", "8bit"):
         try:
@@ -371,11 +376,16 @@ def _lora_denoiser_prefix(pipe):
 
 
 def _denoiser_lora_state_dict(state_dict, denoiser_prefix):
-    legacy_prefix = "base_model.model."
-    return {
-        (denoiser_prefix + key[len(legacy_prefix):] if key.startswith(legacy_prefix) else key): value
-        for key, value in state_dict.items()
-    }
+    normalized = {}
+    for key, value in state_dict.items():
+        if key.startswith("base_model.model."):
+            key = denoiser_prefix + key[len("base_model.model."):]
+        elif key.startswith("diffusion_model."):
+            key = denoiser_prefix + key[len("diffusion_model."):]
+        elif not key.startswith(("transformer.", "unet.", "lora_unet_", "lora_transformer_")):
+            key = denoiser_prefix + key
+        normalized[key] = value
+    return normalized
 
 
 def _strip_denoiser_lora_prefix(key):
@@ -403,37 +413,53 @@ def _resolve_training_adapter_path(config, data):
     raise DomainError(f"training adapter `{value}` not found")
 
 
-def _apply_training_adapter(pipe, adapter_path, scale=1.0, load_file_fn=None):
-    adapter_path = Path(adapter_path)
-    if adapter_path.suffix.lower() == ".safetensors":
+def _resolve_base_lora_path(config, data):
+    value = config.get("base_lora_path") or data.get("base_lora_path") or config.get("base_lora") or data.get("base_lora")
+    if not value:
+        return None
+    candidate = Path(str(value)).expanduser()
+    if candidate.is_file():
+        return candidate
+    files = resolve_model_files(str(value), (".safetensors", ".bin"))
+    if files:
+        return Path(files[0])
+    raise DomainError(f"base LoRA `{value}` not found")
+
+
+def _apply_fused_lora(pipe, lora_path, scale=1.0, adapter_name="base_lora", load_file_fn=None):
+    lora_path = Path(lora_path)
+    if lora_path.suffix.lower() == ".safetensors":
         if load_file_fn is not None:
-            state_dict = load_file_fn(str(adapter_path))
+            state_dict = load_file_fn(str(lora_path))
         else:
             from safetensors.torch import load_file
 
-            state_dict = load_file(str(adapter_path), device="cpu")
+            state_dict = load_file(str(lora_path), device="cpu")
         try:
-            pipe.load_lora_weights(state_dict, adapter_name="training_adapter")
+            pipe.load_lora_weights(state_dict, adapter_name=adapter_name)
         except Exception:
-            prefix = _lora_denoiser_prefix(pipe)
-            remapped = {}
-            for key, value in _denoiser_lora_state_dict(state_dict, prefix).items():
-                if key.startswith("diffusion_model."):
-                    key = prefix + key[len("diffusion_model."):]
-                elif not key.startswith(("transformer.", "unet.")):
-                    key = prefix + key
-                remapped[key] = value
-            pipe.load_lora_weights(remapped, adapter_name="training_adapter")
+            remapped = _denoiser_lora_state_dict(state_dict, _lora_denoiser_prefix(pipe))
+            pipe.load_lora_weights(remapped, adapter_name=adapter_name)
     else:
         pipe.load_lora_weights(
-            str(adapter_path.parent),
-            weight_name=adapter_path.name,
-            adapter_name="training_adapter",
+            str(lora_path.parent),
+            weight_name=lora_path.name,
+            adapter_name=adapter_name,
             local_files_only=True,
         )
     pipe.fuse_lora(lora_scale=float(scale))
     pipe.unload_lora_weights()
-    return str(adapter_path)
+    return str(lora_path)
+
+
+def _apply_training_adapter(pipe, adapter_path, scale=1.0, load_file_fn=None):
+    return _apply_fused_lora(
+        pipe,
+        adapter_path,
+        scale=scale,
+        adapter_name="training_adapter",
+        load_file_fn=load_file_fn,
+    )
 
 
 def _apply_loras(pipe, entries):
@@ -460,6 +486,12 @@ def _apply_loras(pipe, entries):
             from safetensors.torch import load_file
 
             state_dict = _denoiser_lora_state_dict(load_file(str(direct_file), device="cpu"), denoiser_prefix)
+            if not state_dict:
+                raise DomainError(f"LoRA `{direct_file}` contains no tensors")
+            if not any(key.startswith((denoiser_prefix, "lora_unet_", "lora_transformer_")) for key in state_dict):
+                raise DomainError(
+                    f"LoRA `{direct_file}` has no tensors compatible with denoiser prefix `{denoiser_prefix}`"
+                )
             pipe.load_lora_weights(state_dict, adapter_name=adapter)
         else:
             pipe.load_lora_weights(str(direct_file.parent), weight_name=direct_file.name, adapter_name=adapter, local_files_only=True)
@@ -484,7 +516,11 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
         width, height = int(data.get("width", 1024)), int(data.get("height", 1024))
         source, mask, width, height = _prepare_canvas_images(data, width, height)
         pipe = _cached_diffusion_pipeline(model_id, mode, data, parameters)
-        adapters = _apply_loras(pipe, data.get("loras"))
+        lora_entries = list(data.get("loras") or [])
+        base_lora_path = _resolve_base_lora_path({}, data)
+        if base_lora_path is not None:
+            lora_entries.insert(0, {"path": str(base_lora_path), "strength": float(data.get("base_lora_scale", 1.0))})
+        adapters = _apply_loras(pipe, lora_entries)
         sampler = data.get("sampler") or {}
         generator = torch.Generator(device="cuda").manual_seed(int(data.get("seed", 0)))
         strength = float(sampler.get("denoise_strength", 1.0))
@@ -784,8 +820,8 @@ def _validate_training_request(config, data, model_id, checkpoint):
         info = _source_lora_info(source)
         if _base_model_family(info["base_model_id"]) != _base_model_family(model_id):
             raise InvalidRequest(f"source LoRA base model family `{info['base_model_id']}` does not match `{model_id}`")
-        if int(config.get("rank", 64)) != info["rank"]:
-            raise InvalidRequest(f"source LoRA rank {info['rank']} does not match configured rank {config.get('rank', 64)}")
+        if int(config.get("rank", 16)) != info["rank"]:
+            raise InvalidRequest(f"source LoRA rank {info['rank']} does not match configured rank {config.get('rank', 16)}")
     if checkpoint.exists():
         raise InvalidRequest(f"output checkpoint already exists: {checkpoint}; choose a new output path")
     paths = _dataset_images(config, data)
@@ -888,8 +924,15 @@ def _scale_encoded_latent(latent, vae_config):
 def _sample_timestep_index(rng, count, mode="logit_normal", mean=0.0, std=1.0):
     if count < 1:
         raise ValueError("timestep count must be >= 1")
-    if str(mode).strip().lower() == "uniform":
+    normalized_mode = str(mode).strip().lower()
+    if normalized_mode == "uniform":
         return rng.randrange(count)
+    if normalized_mode in ("turbo_shift", "z_image_turbo"):
+        schedule_index = rng.randrange(8)
+        sigma = 1.0 - schedule_index / 8.0
+        sigma += (rng.random() - 0.5) / 8.0
+        sigma = min(1.0, max(0.0, sigma))
+        return min(count - 1, max(0, int(round(sigma * count - 1))))
     z = rng.gauss(mean, std)
     u = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, z))))
     return min(count - 1, max(0, int(u * count)))
@@ -969,6 +1012,69 @@ def _write_lora_model_descriptor(checkpoint, metadata):
     descriptor_path.write_text(json.dumps(descriptor, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _resolve_lora_target_modules(config, network):
+    if config.get("target_modules") is not None:
+        return config["target_modules"]
+    named_modules = getattr(network, "named_modules", None)
+    if not callable(named_modules):
+        return list(DEFAULT_ZIMAGE_LORA_TARGET_MODULES)
+    try:
+        module_names = [name for name, _module in named_modules()]
+    except Exception:
+        return list(DEFAULT_ZIMAGE_LORA_TARGET_MODULES)
+    resolved = []
+    for target in DEFAULT_ZIMAGE_LORA_TARGET_MODULES:
+        if "." in target:
+            found = any(name == target or name.endswith("." + target) for name in module_names)
+        else:
+            found = any(name.rsplit(".", 1)[-1] == target for name in module_names)
+        if found:
+            resolved.append(target)
+    return resolved or list(DEFAULT_ZIMAGE_LORA_TARGET_MODULES)
+
+
+def _fit_training_image(image, side, crop_centering=None):
+    from PIL import Image, ImageOps
+
+    if isinstance(crop_centering, (tuple, list)) and len(crop_centering) == 2:
+        centering = tuple(crop_centering)
+    elif image.height > image.width:
+        centering = (0.5, 0.25)
+    else:
+        centering = (0.5, 0.5)
+    return ImageOps.fit(image, (side, side), method=Image.Resampling.LANCZOS, centering=centering)
+
+
+def _resolve_checkpoint_every(config, data, steps):
+    if "checkpoint_every" in config:
+        value = config["checkpoint_every"]
+    elif "checkpoint_every" in data:
+        value = data["checkpoint_every"]
+    else:
+        value = DEFAULT_CHECKPOINT_EVERY if steps > DEFAULT_CHECKPOINT_EVERY else 0
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise InvalidRequest("checkpoint_every must be a positive integer, or 0 or None to disable checkpoints")
+    return value
+
+
+def _save_lora_checkpoint(network, denoiser, pipe, checkpoint_path, metadata):
+    from peft import get_peft_model_state_dict
+    from safetensors.torch import save_file
+
+    checkpoint_path = Path(checkpoint_path)
+    prefix = f"{denoiser}." if denoiser in ("transformer", "unet") else _lora_denoiser_prefix(pipe)
+    state = {
+        key: value.detach().cpu()
+        for key, value in _denoiser_lora_state_dict(get_peft_model_state_dict(network), prefix).items()
+    }
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(state, str(checkpoint_path), metadata=metadata)
+    _write_lora_model_descriptor(checkpoint_path, metadata)
+    return checkpoint_path
+
+
 def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
         raise GpuUnavailable(
@@ -978,8 +1084,11 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
     paths = _dataset_images(config, data)
     if not paths:
         raise DomainError("LoRA training found no dataset images")
+    base_lora_path = _resolve_base_lora_path(config, data)
+    base_lora_scale = float(config.get("base_lora_scale", data.get("base_lora_scale", 1.0)))
     training_adapter_path = _resolve_training_adapter_path(config, data)
     training_adapter_scale = float(config.get("training_adapter_scale", data.get("training_adapter_scale", 1.0)))
+    checkpoint_every = _resolve_checkpoint_every(config, data, steps)
     torch = None
     try:
         import random
@@ -988,8 +1097,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         import torch.nn.functional as F
         from diffusers import DiffusionPipeline
         from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
-        from PIL import Image, ImageOps
-        from safetensors.torch import load_file, save_file
+        from PIL import Image
+        from safetensors.torch import load_file
 
         root = str(resolve_model_dir(model_id))
         pipe = DiffusionPipeline.from_pretrained(root, local_files_only=True, torch_dtype=torch.bfloat16)
@@ -998,6 +1107,11 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         if network is None or not hasattr(pipe, "vae"):
             raise RuntimeError("the diffusion pipeline has no trainable denoiser and VAE")
         denoiser_module = network
+        if base_lora_path is not None:
+            _apply_fused_lora(pipe, base_lora_path, scale=base_lora_scale, adapter_name="base_lora")
+            network = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+            denoiser_module = network
+            emit_progress(request_id, 0.02, "loading_base_lora", f"fused base LoRA {base_lora_path.name} at scale {base_lora_scale}")
         if training_adapter_path is not None:
             _apply_training_adapter(pipe, training_adapter_path, scale=training_adapter_scale)
             network = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
@@ -1008,8 +1122,10 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 component.eval()
                 for parameter in component.parameters():
                     parameter.requires_grad_(False)
-        rank = int(config.get("rank", 64))
-        network = get_peft_model(network, LoraConfig(r=rank, lora_alpha=rank, target_modules=["to_q", "to_k", "to_v", "to_out.0", "q_proj", "k_proj", "v_proj", "o_proj"], bias="none"))
+        rank = int(config.get("rank", 16))
+        lora_alpha = int(config.get("lora_alpha", rank))
+        target_modules = _resolve_lora_target_modules(config, network)
+        network = get_peft_model(network, LoraConfig(r=rank, lora_alpha=lora_alpha, target_modules=target_modules, bias="none"))
         for parameter in network.parameters():
             if parameter.requires_grad:
                 parameter.data = parameter.data.to(dtype=torch.float32)
@@ -1027,6 +1143,22 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             _validate_adapter_state(source_state, adapter_state)
             set_peft_model_state_dict(network, source_state, adapter_name="default")
             emit_progress(request_id, 0.05, "loading_source", f"loaded {len(source_state)} source LoRA tensors")
+        metadata = {
+            "meais.lora.base": model_id,
+            "meais.lora.rank": str(rank),
+            "meais.lora.alpha": str(lora_alpha),
+            "meais.lora.training_mode": mode,
+            "meais.lora.training_steps": str(steps),
+        }
+        metadata.update(_lora_identity_metadata(config, data))
+        if source_lora is not None:
+            metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
+        if base_lora_path is not None:
+            metadata["meais.lora.base_lora"] = base_lora_path.name
+            metadata["meais.lora.base_lora_scale"] = str(base_lora_scale)
+        if training_adapter_path is not None:
+            metadata["meais.lora.training_adapter"] = training_adapter_path.name
+        saved_checkpoints = []
         network.train()
         trainable_parameters = [p for p in network.parameters() if p.requires_grad]
         optimizer, optimizer_label = _create_training_optimizer(config, trainable_parameters, torch, request_id)
@@ -1052,7 +1184,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 check_cancelled()
                 image = Image.open(path).convert("RGB")
                 side = int(config.get("resolution", 512))
-                image = ImageOps.fit(image, (side, side), method=Image.Resampling.LANCZOS)
+                image = _fit_training_image(image, side, _lookup_option((config, data), "crop_centering"))
                 array = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
                 parking.stage("vae")
                 pixels = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to("cuda", dtype=vae_dtype, non_blocking=True)
@@ -1096,7 +1228,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             warmup_ratio = float(_lookup_option((config, data), "warmup_ratio", "lr_warmup_ratio", default=0.05))
             min_lr_ratio = float(_lookup_option((config, data), "min_lr_ratio", "lr_min_ratio", default=0.1))
             param_groups = getattr(optimizer, "param_groups", None) or []
-            base_lrs = [group.get("lr", float(config.get("learning_rate", 1e-4))) for group in param_groups]
+            base_lrs = [group.get("lr", float(config.get("learning_rate", 1.5e-4))) for group in param_groups]
             index_deck = []
             for step in range(steps):
                 check_cancelled()
@@ -1142,25 +1274,19 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                     optimizer.zero_grad(set_to_none=True)
                 final_loss = float(loss.detach()) * accumulation
                 emit_progress(request_id, _clamp_fraction(0.2 + 0.8 * (step + 1) / steps), "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
-            prefix = f"{denoiser}." if denoiser in ("transformer", "unet") else _lora_denoiser_prefix(pipe)
-            state = {
-                key: value.detach().cpu()
-                for key, value in _denoiser_lora_state_dict(get_peft_model_state_dict(network), prefix).items()
-            }
-            checkpoint.parent.mkdir(parents=True, exist_ok=True)
-            metadata = {
-                "meais.lora.base": model_id,
-                "meais.lora.rank": str(rank),
-                "meais.lora.training_mode": mode,
-                "meais.lora.training_steps": str(steps),
-            }
-            metadata.update(_lora_identity_metadata(config, data))
-            if source_lora is not None:
-                metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
-            if training_adapter_path is not None:
-                metadata["meais.lora.training_adapter"] = training_adapter_path.name
-            save_file(state, str(checkpoint), metadata=metadata)
-            _write_lora_model_descriptor(checkpoint, metadata)
+                if checkpoint_every > 0 and (step + 1) % checkpoint_every == 0 and (step + 1) < steps:
+                    intermediate_path = checkpoint.with_name(f"{checkpoint.stem}-step{step + 1:06d}{checkpoint.suffix}")
+                    intermediate_metadata = metadata | {"meais.lora.training_steps": str(step + 1)}
+                    _save_lora_checkpoint(network, denoiser, pipe, intermediate_path, intermediate_metadata)
+                    saved_checkpoints.append(str(intermediate_path))
+                    emit_progress(
+                        request_id,
+                        _clamp_fraction(0.2 + 0.8 * (step + 1) / steps),
+                        "checkpoint",
+                        f"saved intermediate checkpoint at step {step + 1}/{steps}: {intermediate_path.name}",
+                    )
+            _save_lora_checkpoint(network, denoiser, pipe, checkpoint, metadata)
+            saved_checkpoints.append(str(checkpoint))
             staging_info = parking.staging_info()
         staging_info.update({
             "optimizer": optimizer_label,
@@ -1168,6 +1294,9 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             "latent_cache_budget_bytes": cached.budget_bytes,
             "latent_cache_peak_bytes": cached.peak_bytes,
             "latent_cache_evictions": cached.evictions,
+            "checkpoints": saved_checkpoints,
+            "base_lora_used": str(base_lora_path) if base_lora_path is not None else None,
+            "base_lora_scale": base_lora_scale if base_lora_path is not None else None,
             "training_adapter_used": str(training_adapter_path) if training_adapter_path is not None else None,
             "training_adapter_scale": training_adapter_scale if training_adapter_path is not None else None,
         })
@@ -1197,9 +1326,12 @@ def train_lora(request_id, data, parameters=None):
         directory = config.get("output_directory") or data.get("output_directory") or "."
         seed = int(config.get("training_seed", 0)) & 0xFFFFFFFFFFFFFFFF
         checkpoint = _path(directory, "output_directory") / f"meais-lora-{_OUTPUT_SLUGS[mode]}-{seed:016x}.safetensors"
-    steps = config.get("steps", data.get("steps", 1))
+    steps = config.get("steps", data.get("steps", DEFAULT_CHARACTER_LORA_STEPS))
     if isinstance(steps, bool) or not isinstance(steps, int) or steps <= 0:
         raise InvalidRequest("steps must be a positive integer")
+    checkpoint_every = _resolve_checkpoint_every(config, data, steps)
+    config = dict(config)
+    config["checkpoint_every"] = checkpoint_every
     base = config.get("base_model")
     base_id = base.get("model_id") if isinstance(base, dict) else base
     model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-bf16-16gb")
@@ -1214,10 +1346,23 @@ def train_lora(request_id, data, parameters=None):
             "and the selected base model files; no output was written"
         )
     else:
-        output = {"checkpoints": [str(checkpoint)], "previews": [], "checkpoint_path": str(checkpoint), "output_path": str(checkpoint), "steps_completed": steps, "final_loss": real_loss, "training_mode": mode, "source_lora": str(source_lora) if source_lora else None, **runtime_info("diffusers_peft", "cuda", model_id)}
+        checkpoints = [str(checkpoint)]
+        if staging_info is not None and staging_info.get("checkpoints"):
+            checkpoints = list(staging_info["checkpoints"])
+        output = {
+            "checkpoints": checkpoints,
+            "previews": [],
+            "checkpoint_path": str(checkpoint),
+            "output_path": str(checkpoint),
+            "steps_completed": steps,
+            "final_loss": real_loss,
+            "training_mode": mode,
+            "source_lora": str(source_lora) if source_lora else None,
+            **runtime_info("diffusers_peft", "cuda", model_id),
+        }
         if staging_info is not None:
             output["staging"] = staging_info
-    return output, [str(checkpoint)]
+    return output, list(output["checkpoints"])
 
 
 def _age_model(data, parameters):
