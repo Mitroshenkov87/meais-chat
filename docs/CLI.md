@@ -167,6 +167,15 @@ meais images forge check --help
 
 The command scans a supplied dataset and prints pass, warning, pending, and failure rows with reasons and fix hints. It shares the GUI's training, likeness, dataset, and restricted-content checks. The existing record-verification form remains available:
 
+Canvas accepts `--lora <PATH>` and `--lora-scale <FLOAT>` (default `1.0`), plus `--base-lora <PATH>` and `--base-lora-scale <FLOAT>`. The optional paths and scales appear in the printed plan and JSON worker request only when the corresponding LoRA is selected.
+
+`train-lora` validates and prints a training plan by default, without starting the GPU worker. `--dataset`, `--output`, and `--trigger` are required. `--steps` defaults to `1000`; `--rank`, `--lr`, `--checkpoint-every`, `--model-id`, `--base-lora`, and `--base-lora-scale` are optional. Add `--execute` to run the `forgecraft.forge.train_lora` request through the same Python resolution as Canvas.
+
+```sh
+meais images train-lora --dataset ./dataset --output ./adapter.safetensors --trigger sks
+meais images train-lora --dataset ./dataset --output ./adapter.safetensors --trigger sks --execute
+```
+
 ```bash
 meais images forge ./record.json --lora ./adapter.safetensors
 ```

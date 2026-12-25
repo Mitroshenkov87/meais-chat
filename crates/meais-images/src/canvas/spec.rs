@@ -226,6 +226,15 @@ pub struct CanvasJobSpec {
     pub seed: u64,
     pub sampler: SamplerConfig,
     pub loras: Vec<LoraStackEntry>,
+    /// Optional single-LoRA protocol fields used by the CLI worker bridge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_scale: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_lora_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_lora_scale: Option<f32>,
     pub source_image: Option<PathBuf>,
     pub source_dimensions: Option<ImageSize>,
     pub mask_image: Option<PathBuf>,
@@ -251,6 +260,10 @@ impl Default for CanvasJobSpec {
             seed: random_seed(),
             sampler: SamplerConfig::default(),
             loras: Vec::new(),
+            lora_path: None,
+            lora_scale: None,
+            base_lora_path: None,
+            base_lora_scale: None,
             source_image: None,
             source_dimensions: None,
             mask_image: None,
@@ -330,6 +343,23 @@ impl CanvasJobSpec {
         self.sampler.validate()?;
         for lora in &self.loras {
             lora.validate()?;
+        }
+        for (scale, path) in [
+            (self.lora_scale, self.lora_path.as_ref()),
+            (self.base_lora_scale, self.base_lora_path.as_ref()),
+        ] {
+            if path.is_some_and(|path| !path.is_file()) {
+                return Err(ImagesError::invalid_input(
+                    "Canvas LoRA",
+                    "the selected LoRA file must exist",
+                ));
+            }
+            if path.is_some() && !scale.is_some_and(|scale| scale.is_finite() && scale > 0.0) {
+                return Err(ImagesError::invalid_input(
+                    "Canvas LoRA",
+                    "LoRA scale must be a finite positive number",
+                ));
+            }
         }
         if matches!(
             self.mode,
@@ -541,6 +571,35 @@ mod tests {
         assert!(job.validate().is_err());
         job.mask_image = Some(PathBuf::from("mask.webp"));
         job.validate().expect("valid inpaint job");
+    }
+
+    #[test]
+    fn lora_fields_validate_and_serialize_only_when_present() {
+        let job = CanvasJobSpec::new("a landscape");
+        job.validate().expect("plain Canvas remains valid");
+        let json = serde_json::to_value(&job).expect("serialized Canvas job");
+        for field in [
+            "lora_path",
+            "lora_scale",
+            "base_lora_path",
+            "base_lora_scale",
+        ] {
+            assert!(json.get(field).is_none(), "unexpected {field}");
+        }
+        assert_eq!(json["loras"], serde_json::json!([]));
+
+        let json = serde_json::to_value(CanvasJobSpec {
+            lora_path: Some("style.safetensors".into()),
+            lora_scale: Some(0.75),
+            base_lora_path: Some("base.safetensors".into()),
+            base_lora_scale: Some(0.5),
+            ..CanvasJobSpec::new("a landscape")
+        })
+        .expect("serialized LoRA Canvas job");
+        assert_eq!(json["lora_path"], "style.safetensors");
+        assert_eq!(json["lora_scale"], 0.75);
+        assert_eq!(json["base_lora_path"], "base.safetensors");
+        assert_eq!(json["base_lora_scale"], 0.5);
     }
 
     #[test]

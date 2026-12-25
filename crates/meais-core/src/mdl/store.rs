@@ -353,9 +353,65 @@ impl ModelStore {
 }
 
 fn read_descriptor(path: impl AsRef<Path>) -> Result<ModelDescriptor> {
-    let descriptor: ModelDescriptor = read_json(path)?;
+    let value: serde_json::Value = read_json(path)?;
+    let descriptor: ModelDescriptor =
+        serde_json::from_value(installed_descriptor_value(value)).map_err(MeaisError::from)?;
     descriptor.validate()?;
     Ok(descriptor)
+}
+
+/// Older installers copied the signed suite descriptor into the model folder.
+/// Treat that on-disk metadata as a runtime descriptor without relaxing any
+/// of the runtime validation, notably the model id and file path checks.
+fn installed_descriptor_value(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(object) = value.as_object_mut() else {
+        return value;
+    };
+    if !object.contains_key("display_name") || object.contains_key("name") {
+        return value;
+    }
+    if let Some(name) = object.remove("display_name") {
+        object.insert("name".into(), name);
+    }
+    object
+        .entry("version")
+        .or_insert_with(|| serde_json::Value::String("1".into()));
+    if !object.contains_key("kind") {
+        let task = object
+            .get("task")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let kind = match task.as_str() {
+            "text-to-image" | "image-to-image" => "diffusion",
+            "text-to-speech" => "tts",
+            "automatic-speech-recognition" => "asr",
+            "text-generation" => "llm",
+            task if task.contains("embedding") => "embedding",
+            task if task.contains("upscal") => "upscaler",
+            task if task.contains("video") => "video",
+            task if task.contains("lora") => "lora",
+            _ => "other",
+        };
+        object.insert("kind".into(), kind.into());
+    }
+    if let Some(files) = object
+        .get_mut("files")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for file in files {
+            let Some(file) = file.as_object_mut() else {
+                continue;
+            };
+            if !file.contains_key("size_bytes") {
+                if let Some(size) = file.remove("size") {
+                    file.insert("size_bytes".into(), size);
+                }
+            }
+        }
+    }
+    value
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: impl AsRef<Path>) -> Result<T> {
@@ -417,6 +473,53 @@ mod tests {
                 .expect("direct model"),
             direct
         );
+    }
+
+    #[test]
+    fn installed_descriptor_accepts_suite_layout_and_string_license() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let model = directory.path().join("z-image-turbo-bf16-16gb");
+        std::fs::create_dir_all(&model).expect("model folder");
+        std::fs::write(
+            model.join("meais-model.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "meais-model/1",
+                "id": "z-image-turbo-bf16-16gb",
+                "display_name": "Z-Image Turbo BF16 (16 GB)",
+                "task": "text-to-image",
+                "license": "apache-2.0",
+                "tier": {"min_vram_gib": 16, "recommended_vram_gib": 16, "gpu_min_cc": 80},
+                "files": [{
+                    "path": "transformer/weights.safetensors",
+                    "sha256": "ab".repeat(32),
+                    "size": 2507962544_u64
+                }]
+            }))
+            .expect("suite descriptor json"),
+        )
+        .expect("write suite descriptor");
+
+        let installed = ModelStore::new(directory.path())
+            .list_installed()
+            .expect("read suite-layout installed descriptor");
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].descriptor.name, "Z-Image Turbo BF16 (16 GB)");
+        assert_eq!(installed[0].descriptor.version, "1");
+        assert_eq!(
+            installed[0].descriptor.kind,
+            crate::mdl::types::ModelKind::Diffusion
+        );
+        assert_eq!(installed[0].descriptor.license.spdx, "apache-2.0");
+        assert_eq!(installed[0].descriptor.files[0].size_bytes, 2507962544);
+    }
+
+    #[test]
+    fn installed_descriptor_keeps_structured_license_fields() {
+        let descriptor: crate::mdl::types::LicenseInfo =
+            serde_json::from_value(json!({"spdx": "Apache-2.0", "name": "Apache License 2.0"}))
+                .expect("structured license");
+        assert_eq!(descriptor.spdx, "Apache-2.0");
+        assert_eq!(descriptor.name.as_deref(), Some("Apache License 2.0"));
     }
 
     #[test]

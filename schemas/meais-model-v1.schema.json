@@ -40,14 +40,19 @@
   },
   "$defs": {
     "license": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["spdx"],
-      "properties": {
-        "spdx": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "url": { "type": "string", "format": "uri" }
-      }
+      "oneOf": [
+        { "type": "string", "minLength": 1, "maxLength": 256 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["spdx"],
+          "properties": {
+            "spdx": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "url": { "type": "string", "format": "uri" }
+          }
+        }
+      ]
     },
     "modelFile": {
       "type": "object",

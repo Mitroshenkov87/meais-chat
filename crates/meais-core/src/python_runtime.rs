@@ -229,6 +229,13 @@ fn resolve_python_for_worker_uncached(worker: &str) -> Result<ResolvedPython, St
     let home = MeaisPaths::resolve()
         .ok()
         .map(|paths| paths.home().to_path_buf());
+    let data_dir = std::env::var_os("MEAIS_DATA_DIR")
+        .filter(|directory| !directory.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.clone());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let path = std::env::var_os("PATH");
     let tools = MeaisPaths::resolve().ok().map(|paths| paths.tools());
     let extensions = executable_extensions();
@@ -236,33 +243,80 @@ fn resolve_python_for_worker_uncached(worker: &str) -> Result<ResolvedPython, St
         worker,
         home.as_deref(),
         |name| std::env::var_os(name),
-        tools.as_deref(),
-        path.as_deref(),
+        WorkerSearchPaths {
+            tools: tools.as_deref(),
+            path: path.as_deref(),
+            data_dir: data_dir.as_deref(),
+            exe_dir: exe_dir.as_deref(),
+        },
         &extensions,
     );
     let probe = probe_candidates_with(candidates, probe_candidate_version);
     probe.interpreter.clone().ok_or_else(|| {
-        #[cfg(windows)]
-        {
-            probe.error_message()
-        }
-        #[cfg(not(windows))]
-        {
-            let env_var = worker_python_env_var(worker);
-            format!(
-                "Python 3.11+ (64-bit) was not found for worker '{worker}'. Create {} or set {env_var} / MEAIS_PYTHON to a compatible python executable.",
-                worker_venv_display_dir(home.as_deref(), worker)
-            )
-        }
+        worker_resolution_error(
+            worker,
+            data_dir.as_deref(),
+            home.as_deref(),
+            exe_dir.as_deref(),
+            &probe,
+        )
     })
 }
 
-#[cfg(not(windows))]
-fn worker_venv_display_dir(home: Option<&Path>, worker: &str) -> String {
-    let root = home
-        .map(|home| home.join("venvs").join(worker))
-        .unwrap_or_else(|| PathBuf::from(format!("venvs/{worker}")));
-    root.display().to_string()
+fn worker_resolution_error(
+    worker: &str,
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+    exe_dir: Option<&Path>,
+    probe: &PythonProbe,
+) -> String {
+    let stub_detail = if probe.stub_paths().is_empty() {
+        String::new()
+    } else {
+        format!(" Store-stub executables: {:?}.", probe.stub_paths())
+    };
+    let env_var = worker_python_env_var(worker);
+    let checked = probe
+        .checked
+        .iter()
+        .map(|candidate| candidate.program.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut locations = Vec::new();
+    if supports_worker_venv_discovery(worker) {
+        for root in [data_dir, home].into_iter().flatten() {
+            locations.extend([
+                root.join("venvs").join(worker),
+                root.join("venvs").join("tts"),
+            ]);
+        }
+        if home.is_none() {
+            locations.push(PathBuf::from("MEAIS_HOME/venvs"));
+        }
+        if let Some(exe_dir) = exe_dir {
+            locations.extend([
+                exe_dir.join("venvs").join(worker),
+                exe_dir.join("venvs").join("tts"),
+                exe_dir.join("venv-tts"),
+                exe_dir.join(".venv"),
+                exe_dir.join("venv"),
+            ]);
+        }
+    }
+    let locations = locations
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Python 3.11+ (64-bit) was not found for worker '{worker}'. Checked: {}.{stub_detail} Venv locations searched: {}. Set {env_var}=/path/to/venv/bin/python or create {}/venvs/{worker} (containing its bin/python). MEAIS_PYTHON and PATH are also checked as fallbacks.",
+        if checked.is_empty() { "no usable candidates" } else { &checked },
+        if locations.is_empty() { "no applicable worker venvs" } else { &locations },
+        data_dir
+            .or(home)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<data-dir>".into()),
+    )
 }
 
 pub fn normalize_python_worker_name(worker: &str) -> String {
@@ -556,12 +610,19 @@ fn python_candidates() -> Vec<PythonCandidate> {
     candidates
 }
 
+#[derive(Clone, Copy, Default)]
+struct WorkerSearchPaths<'a> {
+    tools: Option<&'a Path>,
+    path: Option<&'a OsStr>,
+    data_dir: Option<&'a Path>,
+    exe_dir: Option<&'a Path>,
+}
+
 fn worker_python_candidates_with<F>(
     worker: &str,
     home: Option<&Path>,
     get_env: F,
-    tools: Option<&Path>,
-    path: Option<&OsStr>,
+    search: WorkerSearchPaths<'_>,
     extensions: &[OsString],
 ) -> Vec<PythonCandidate>
 where
@@ -570,21 +631,66 @@ where
     let mut candidates = Vec::new();
     let worker_env = worker_python_env_var(worker);
     if let Some(value) = get_env(&worker_env).filter(|value| !value.is_empty()) {
-        candidates.push(override_candidate(value, tools, path, extensions));
+        candidates.push(override_candidate(
+            value,
+            search.tools,
+            search.path,
+            extensions,
+        ));
     }
-    if let Some(home) = home {
-        if let Some(venv_python) = worker_venv_python(home, worker) {
-            candidates.push(PythonCandidate::new(venv_python, &[]));
+    if supports_worker_venv_discovery(worker) {
+        for root in [search.data_dir, home].into_iter().flatten() {
+            for role in [worker, "tts"] {
+                if let Some(venv_python) = worker_venv_python(root, role) {
+                    candidates.push(PythonCandidate::new(venv_python, &[]));
+                }
+            }
+        }
+        if let Some(exe_dir) = search.exe_dir {
+            let names = [
+                worker,
+                "tts",
+                "venv-tts",
+                &format!("venv-{}", worker.replace('_', "-")),
+                ".venv",
+                "venv",
+            ];
+            let mut paths = Vec::new();
+            for name in names {
+                for relative in ["bin/python", "bin/python3", "Scripts/python.exe"] {
+                    let venv = if name == ".venv" || name == "venv" || name.starts_with("venv-") {
+                        exe_dir.join(name)
+                    } else {
+                        exe_dir.join("venvs").join(name)
+                    };
+                    let candidate = venv.join(relative);
+                    if candidate.is_file() && !paths.contains(&candidate) {
+                        paths.push(candidate);
+                    }
+                }
+            }
+            candidates.extend(
+                paths
+                    .into_iter()
+                    .map(|path| PythonCandidate::new(path, &[])),
+            );
         }
     }
     candidates.extend(system_python_candidates_with(
         get_env("MEAIS_PYTHON").filter(|value| !value.is_empty()),
-        tools,
-        path,
+        search.tools,
+        search.path,
         extensions,
     ));
     dedup_candidates(&mut candidates);
     candidates
+}
+
+fn supports_worker_venv_discovery(worker: &str) -> bool {
+    matches!(
+        normalize_python_worker_name(worker).as_str(),
+        "books" | "books_tts" | "tts" | "dubbing" | "dubbing_tts"
+    )
 }
 
 fn system_python_candidates_with(
@@ -1068,8 +1174,7 @@ mod tests {
                 "MEAIS_PYTHON" => Some(global_path.as_os_str().to_os_string()),
                 _ => None,
             },
-            None,
-            None,
+            WorkerSearchPaths::default(),
             &extensions,
         );
         assert_eq!(candidates[0].program, override_path);
@@ -1080,8 +1185,7 @@ mod tests {
             "tts",
             Some(home),
             |name| (name == "MEAIS_PYTHON").then(|| global_path.as_os_str().to_os_string()),
-            None,
-            None,
+            WorkerSearchPaths::default(),
             &extensions,
         );
         assert_eq!(without_override[0].program, *venv_file);
@@ -1089,6 +1193,110 @@ mod tests {
 
         assert_eq!(worker_python_env_var("image-gen"), "MEAIS_PYTHON_IMAGE_GEN");
         assert_eq!(normalize_python_worker_name(" Books / TTS "), "books_tts");
+    }
+
+    #[test]
+    fn worker_candidates_discover_data_dir_and_executable_venvs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let data_dir = directory.path().join("custom-data");
+        let home = directory.path().join("home");
+        let exe_dir = directory.path().join("bin");
+        let data_books = data_dir.join("venvs/books/bin/python");
+        let data_tts = data_dir.join("venvs/tts/bin/python");
+        let home_tts = home.join("venvs/tts/bin/python");
+        let sibling_tts = exe_dir.join("venvs/tts/bin/python");
+        let sibling_short = exe_dir.join("venv-tts/bin/python");
+        for path in [
+            &data_books,
+            &data_tts,
+            &home_tts,
+            &sibling_tts,
+            &sibling_short,
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"python").unwrap();
+        }
+        let global = PathBuf::from("python3");
+        let candidates = worker_python_candidates_with(
+            "books",
+            Some(&home),
+            |name| (name == "MEAIS_PYTHON").then(|| global.clone().into_os_string()),
+            WorkerSearchPaths {
+                data_dir: Some(&data_dir),
+                exe_dir: Some(&exe_dir),
+                ..WorkerSearchPaths::default()
+            },
+            &[OsString::new()],
+        );
+        assert_eq!(candidates[0].program, data_books);
+        assert_eq!(candidates[1].program, data_tts);
+        assert_eq!(candidates[2].program, home_tts);
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate.program == sibling_tts));
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate.program == sibling_short));
+    }
+
+    #[test]
+    fn worker_discovery_keeps_override_first_and_does_not_assume_sibling_venvs_for_images() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let data_dir = directory.path().join("data");
+        let override_path = directory.path().join("chosen-python");
+        let venv = data_dir.join("venvs/tts/bin/python");
+        fs::create_dir_all(venv.parent().unwrap()).unwrap();
+        fs::write(&venv, b"python").unwrap();
+        let candidates = worker_python_candidates_with(
+            "books",
+            None,
+            |name| (name == "MEAIS_PYTHON_BOOKS").then(|| override_path.clone().into_os_string()),
+            WorkerSearchPaths {
+                data_dir: Some(&data_dir),
+                ..WorkerSearchPaths::default()
+            },
+            &[OsString::new()],
+        );
+        assert_eq!(candidates[0].program, override_path);
+        assert_eq!(candidates[1].program, venv);
+
+        let images = worker_python_candidates_with(
+            "image-gen",
+            None,
+            |_| None,
+            WorkerSearchPaths {
+                data_dir: Some(&data_dir),
+                ..WorkerSearchPaths::default()
+            },
+            &[OsString::new()],
+        );
+        assert!(!images.iter().any(|candidate| candidate.program == venv));
+    }
+
+    #[test]
+    fn worker_error_lists_injected_locations_and_actionable_override() {
+        let probe = probe_candidates_with(Vec::new(), |_| {
+            panic!("there are no Python candidates to probe")
+        });
+        let error = worker_resolution_error(
+            "books",
+            Some(Path::new("/custom/data")),
+            Some(Path::new("/home/meais")),
+            Some(Path::new("/usr/bin")),
+            &probe,
+        );
+        for expected in [
+            "MEAIS_PYTHON_BOOKS=/path/to/venv/bin/python",
+            "/custom/data/venvs/books",
+            "/custom/data/venvs/tts",
+            "/home/meais/venvs/books",
+            "/usr/bin/venv-tts",
+            "/usr/bin/.venv",
+            "/usr/bin/venv",
+            "MEAIS_PYTHON and PATH",
+        ] {
+            assert!(error.contains(expected), "missing {expected}: {error}");
+        }
     }
 
     #[test]

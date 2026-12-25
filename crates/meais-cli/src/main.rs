@@ -91,6 +91,9 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<()> {
     let paths = resolve_paths(cli.data_dir.as_ref())?;
+    if let Some(data_dir) = cli.data_dir {
+        std::env::set_var("MEAIS_DATA_DIR", data_dir);
+    }
     match cli.command {
         Command::Chat(args) => commands::chat::run(args, &paths, cli.json).await,
         Command::Books(args) => commands::books::run(args, &paths, cli.json).await,
