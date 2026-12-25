@@ -307,8 +307,20 @@ impl DownloadQueue {
                 MeaisError::io(format!("checking {}", job.destination.display()), error)
             })?
         {
-            let actual = verify_file_sha256(&job.destination, &job.sha256).await?;
-            job.downloaded_bytes = file_len(&job.destination).await?;
+            let actual = if let Some(expected_size) = job.expected_size {
+                let actual_size = tokio::fs::metadata(&job.destination).await?.len();
+                if actual_size != expected_size {
+                    return Err(MeaisError::Download(format!(
+                        "existing file size mismatch for {}: {actual_size} bytes, expected {expected_size}",
+                        job.destination.display()
+                    )));
+                }
+                job.downloaded_bytes = actual_size;
+                verify_file_sha256(&job.destination, &job.sha256).await?
+            } else {
+                job.downloaded_bytes = file_len(&job.destination).await?;
+                verify_file_sha256(&job.destination, &job.sha256).await?
+            };
             send_progress(progress.as_ref(), job, None).await;
             return if actual {
                 Ok(())
@@ -687,6 +699,36 @@ mod tests {
         queue.run(id, None).await.expect("restarted download");
         assert_eq!(tokio::fs::read(destination).await.expect("model"), payload);
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn existing_wrong_size_is_rejected_without_opening_the_url() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let destination = directory.path().join("model.bin");
+        let wrong = b"full precision replacement";
+        tokio::fs::write(&destination, wrong)
+            .await
+            .expect("wrong destination");
+        let job = DownloadJob::new(
+            "model",
+            "https://127.0.0.1:9/must-not-connect.bin",
+            &destination,
+            hex::encode(Sha256::digest(b"declared bytes")),
+            Some(14),
+        );
+        let partial = job.partial_path();
+        tokio::fs::write(&partial, b"partial")
+            .await
+            .expect("partial fixture");
+        let queue = DownloadQueue::allow_insecure_local_for_tests();
+        let id = queue.enqueue(job).await;
+        let error = queue.run(id, None).await.expect_err("size mismatch");
+        assert!(error.to_string().contains("existing file size"));
+        assert_eq!(
+            tokio::fs::read(destination).await.expect("unchanged"),
+            wrong
+        );
+        assert!(tokio::fs::try_exists(partial).await.expect("partial"));
     }
 
     #[test]

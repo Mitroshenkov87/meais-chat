@@ -6,6 +6,9 @@ use clap::{Args, Subcommand};
 use ed25519_dalek::VerifyingKey;
 use meais_core::gpu_lock::GpuLock;
 use meais_core::license_gate::LicenseGate;
+use meais_core::worker::{
+    WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerMessage, WorkerRequest, WorkerSupervisor,
+};
 use meais_core::MeaisPaths;
 use meais_images::canvas::{
     enhance_prompt_with_sidecar, CanvasJobSpec, CanvasWorkerBridge, OutputFormat,
@@ -48,6 +51,14 @@ enum ImagesCommand {
         sampler: String,
         #[arg(long, default_value = meais_images::canvas::DEFAULT_BASE_MODEL_ID)]
         model_id: String,
+        #[arg(long, requires = "lora", default_value_t = 1.0)]
+        lora_scale: f32,
+        #[arg(long)]
+        lora: Option<PathBuf>,
+        #[arg(long, requires = "base_lora", default_value_t = 1.0)]
+        base_lora_scale: f32,
+        #[arg(long)]
+        base_lora: Option<PathBuf>,
         #[arg(long)]
         signed_provenance: bool,
         /// Execute images_worker.py; by default only validate and print the plan.
@@ -66,6 +77,7 @@ enum ImagesCommand {
         #[arg(long, default_value = meais_chat_engine::DEFAULT_MODEL_ID)]
         llm_model: String,
     },
+    TrainLora(TrainLoraArgs),
     EnhancePrompt {
         prompt: String,
         #[arg(long, default_value = "en")]
@@ -80,6 +92,99 @@ enum ImagesCommand {
         offline_fallback: bool,
     },
     Forge(ForgeArgs),
+}
+
+#[derive(Debug, Args)]
+struct TrainLoraArgs {
+    #[arg(long)]
+    dataset: PathBuf,
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long)]
+    trigger: String,
+    #[arg(long, default_value_t = 1000)]
+    steps: u32,
+    #[arg(long)]
+    rank: Option<u32>,
+    #[arg(long)]
+    lr: Option<f64>,
+    #[arg(long)]
+    base_lora: Option<PathBuf>,
+    #[arg(long, requires = "base_lora", default_value_t = 1.0)]
+    base_lora_scale: f32,
+    #[arg(long)]
+    checkpoint_every: Option<u32>,
+    #[arg(long, default_value = meais_images::canvas::DEFAULT_BASE_MODEL_ID)]
+    model_id: String,
+    #[arg(long)]
+    execute: bool,
+}
+
+impl TrainLoraArgs {
+    fn request(&self) -> Result<WorkerRequest> {
+        if !self.dataset.is_dir() {
+            anyhow::bail!(
+                "training dataset must exist and be a directory: {}",
+                self.dataset.display()
+            );
+        }
+        if self.trigger.trim().is_empty() {
+            anyhow::bail!("--trigger must not be empty");
+        }
+        if self.steps == 0 || self.rank == Some(0) || self.checkpoint_every == Some(0) {
+            anyhow::bail!("--steps, --rank, and --checkpoint-every must be greater than zero");
+        }
+        if self
+            .lr
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
+        {
+            anyhow::bail!("--lr must be a finite positive number");
+        }
+        if !self.base_lora_scale.is_finite() || self.base_lora_scale <= 0.0 {
+            anyhow::bail!("--base-lora-scale must be a finite positive number");
+        }
+        if self.base_lora.as_ref().is_some_and(|path| !path.is_file()) {
+            anyhow::bail!("--base-lora must name an existing file");
+        }
+        if let Some(parent) = self
+            .output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            if !parent.is_dir() {
+                anyhow::bail!(
+                    "training output directory must already exist: {}",
+                    parent.display()
+                );
+            }
+        }
+        BaseModelKind::custom(&self.model_id).context("validating model id")?;
+        let mut config = serde_json::Map::from_iter([
+            ("dataset_root".into(), json!(self.dataset)),
+            ("output_path".into(), json!(self.output)),
+            ("trigger_word".into(), json!(self.trigger)),
+            ("steps".into(), json!(self.steps)),
+        ]);
+        if let Some(rank) = self.rank {
+            config.insert("rank".into(), json!(rank));
+        }
+        if let Some(lr) = self.lr {
+            config.insert("learning_rate".into(), json!(lr));
+        }
+        if self.base_lora.is_some() {
+            config.insert("base_lora_path".into(), json!(self.base_lora));
+            config.insert("base_lora_scale".into(), json!(self.base_lora_scale));
+        }
+        if let Some(checkpoint_every) = self.checkpoint_every {
+            config.insert("checkpoint_every".into(), json!(checkpoint_every));
+        }
+        Ok(WorkerRequest {
+            operation: "forgecraft.forge.train_lora".into(),
+            model_id: Some(self.model_id.clone()),
+            input: json!({"config": config}),
+            parameters: Default::default(),
+        })
+    }
 }
 
 #[derive(Debug, Args)]
@@ -133,6 +238,10 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
             cfg,
             sampler,
             model_id,
+            lora,
+            lora_scale,
+            base_lora,
+            base_lora_scale,
             signed_provenance,
             execute,
             output,
@@ -168,6 +277,14 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
             job.sampler.guidance_scale = cfg;
             job.sampler.sampler_name = sampler;
             job.base_model_id = model_id;
+            job.lora_path = lora;
+            if job.lora_path.is_some() {
+                job.lora_scale = Some(lora_scale);
+            }
+            job.base_lora_path = base_lora;
+            if job.base_lora_path.is_some() {
+                job.base_lora_scale = Some(base_lora_scale);
+            }
             job.metadata = signed_provenance;
             job.output_format = OutputFormat::Webp;
             if let Some(path) = &output {
@@ -220,6 +337,35 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 json!({"job": job, "output_path": output_path, "valid": true}),
                 human,
             )
+        }
+        ImagesCommand::TrainLora(args) => {
+            let request = args.request()?;
+            let human = format!(
+                "Training LoRA with {} steps\nDataset: {}\nOutput: {}\nTrigger: {}\nModel: {}\nExecute: {}",
+                args.steps,
+                args.dataset.display(),
+                args.output.display(),
+                args.trigger,
+                args.model_id,
+                args.execute
+            );
+            if args.execute {
+                let output =
+                    execute_train_lora(request, &args.model_id, paths, json_output).await?;
+                emit(
+                    json_output,
+                    "images train-lora",
+                    json!({"result": output}),
+                    human,
+                )
+            } else {
+                emit(
+                    json_output,
+                    "images train-lora",
+                    json!({"request": request, "valid": true, "execute": false}),
+                    human,
+                )
+            }
         }
         ImagesCommand::EnhancePrompt {
             prompt,
@@ -464,6 +610,79 @@ async fn execute_canvas(
         .context("executing Canvas generation through images_worker.py")
 }
 
+async fn execute_train_lora(
+    request: WorkerRequest,
+    model_id: &str,
+    paths: &MeaisPaths,
+    json_output: bool,
+) -> Result<serde_json::Value> {
+    let mut spec = super::python_worker_spec("images_worker.py");
+    spec.env.insert(
+        "MEAIS_MODELS_DIR".into(),
+        paths.models().to_string_lossy().into_owned(),
+    );
+    let operation = request.operation.clone();
+    let supervisor = WorkerSupervisor::new(spec).with_gpu_lock(GpuLock::from_paths(paths));
+    let mut handle = supervisor.spawn(WorkerEnvelope::request(request)).await?;
+    let mut output = None;
+    while let Some(event) = handle.recv().await {
+        match event {
+            WorkerEvent::Message(envelope) => match envelope.message {
+                WorkerMessage::Progress(progress) => {
+                    if json_output {
+                        crate::output::emit(
+                            true,
+                            "images train-lora progress",
+                            serde_json::json!({
+                                "operation": &operation,
+                                "progress": progress,
+                            }),
+                            "",
+                        )?;
+                    } else {
+                        println!(
+                            "{:.1}% {}",
+                            progress.fraction * 100.0,
+                            progress
+                                .message
+                                .as_deref()
+                                .or(progress.stage.as_deref())
+                                .unwrap_or("")
+                        );
+                    }
+                }
+                WorkerMessage::Log(log) => eprintln!("Training worker: {}", log.message),
+                WorkerMessage::Result(result) => {
+                    output = Some(json!({"output": result.output, "artifacts": result.artifacts}));
+                }
+                WorkerMessage::Error(error) => {
+                    anyhow::bail!("training worker {}: {}", error.code, error.message)
+                }
+                WorkerMessage::Cancel(cancel) => {
+                    anyhow::bail!(
+                        "training worker cancelled: {}",
+                        cancel.reason.unwrap_or_default()
+                    )
+                }
+                WorkerMessage::Request(_) => {
+                    anyhow::bail!("training worker emitted an unexpected request")
+                }
+            },
+            WorkerEvent::Exited(code) => match code {
+                WorkerExitCode::Ok => {
+                    return output.context("training worker exited without a result")
+                }
+                WorkerExitCode::Cancelled => anyhow::bail!("training was cancelled"),
+                code => anyhow::bail!(
+                    "training worker exited with code {} for {model_id}",
+                    code.code()
+                ),
+            },
+        }
+    }
+    anyhow::bail!("training worker event stream ended unexpectedly")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +736,117 @@ mod tests {
             "canvas.png",
         ])
         .unwrap_err();
+    }
+
+    #[test]
+    fn canvas_lora_flags_have_defaults_and_preserve_absent_optional_fields() {
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "canvas",
+            "A lighthouse",
+            "--lora",
+            "style.safetensors",
+        ])
+        .expect("Canvas LoRA flags parse");
+        let crate::Command::Images(ImagesArgs {
+            command:
+                ImagesCommand::Canvas {
+                    lora,
+                    lora_scale,
+                    base_lora,
+                    base_lora_scale,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("expected canvas command")
+        };
+        assert_eq!(lora, Some(PathBuf::from("style.safetensors")));
+        assert_eq!(lora_scale, 1.0);
+        assert_eq!(base_lora, None);
+        assert_eq!(base_lora_scale, 1.0);
+        assert!(crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "canvas",
+            "A lighthouse",
+            "--lora-scale",
+            "0.5",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn train_lora_builds_requested_protocol_payload_and_defaults() {
+        let temp = tempfile::tempdir().expect("temporary dataset");
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "train-lora",
+            "--dataset",
+            temp.path().to_str().unwrap(),
+            "--output",
+            "adapter.safetensors",
+            "--trigger",
+            "sks",
+            "--base-lora",
+            "base.safetensors",
+        ])
+        .expect("train-lora flags parse");
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::TrainLora(args),
+        }) = cli.command
+        else {
+            panic!("expected train-lora command")
+        };
+        assert_eq!(args.steps, 1000);
+        assert_eq!(args.base_lora_scale, 1.0);
+        assert!(!args.execute);
+        let error = args
+            .request()
+            .expect_err("missing base LoRA must fail validation");
+        assert!(error.to_string().contains("base-lora"));
+        let source = temp.path().join("base.safetensors");
+        std::fs::write(&source, b"adapter").expect("adapter fixture");
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "train-lora",
+            "--dataset",
+            temp.path().to_str().unwrap(),
+            "--output",
+            "adapter.safetensors",
+            "--trigger",
+            "sks",
+            "--steps",
+            "1200",
+            "--rank",
+            "16",
+            "--lr",
+            "0.0002",
+            "--checkpoint-every",
+            "100",
+            "--base-lora",
+            source.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::TrainLora(args),
+        }) = cli.command
+        else {
+            panic!("expected train-lora command")
+        };
+        let request = args.request().expect("valid training plan");
+        assert_eq!(request.operation, "forgecraft.forge.train_lora");
+        let config = &request.input["config"];
+        assert_eq!(config["trigger_word"], "sks");
+        assert_eq!(config["steps"], 1200);
+        assert_eq!(config["rank"], 16);
+        assert_eq!(config["checkpoint_every"], 100);
+        assert_eq!(config["base_lora_path"], json!(source));
+        assert_eq!(config["base_lora_scale"], 1.0);
+        assert!(config.get("dataset_root").is_some());
     }
 
     #[test]
@@ -634,5 +964,111 @@ mod tests {
         assert_eq!(enhance_target_lang, "en");
         assert!(enhance_style.is_none());
         assert_eq!(llm_model, meais_chat_engine::DEFAULT_MODEL_ID);
+    }
+
+    #[test]
+    fn lora_flags_parse_with_defaults_and_build_snake_case_training_request() {
+        let directory = tempfile::tempdir().expect("temporary dataset");
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "canvas",
+            "test prompt",
+            "--lora",
+            "style.safetensors",
+        ])
+        .expect("Canvas LoRA flags");
+        let crate::Command::Images(ImagesArgs {
+            command:
+                ImagesCommand::Canvas {
+                    lora,
+                    lora_scale,
+                    base_lora,
+                    base_lora_scale,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(lora, Some(PathBuf::from("style.safetensors")));
+        assert_eq!(lora_scale, 1.0);
+        assert!(base_lora.is_none());
+        assert_eq!(base_lora_scale, 1.0);
+
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "train-lora",
+            "--dataset",
+            directory.path().to_str().unwrap(),
+            "--output",
+            "adapter.safetensors",
+            "--trigger",
+            "my-style",
+        ])
+        .expect("training defaults");
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::TrainLora(args),
+        }) = cli.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(args.steps, 1000);
+        assert_eq!(args.base_lora_scale, 1.0);
+        assert!(!args.execute);
+        assert_eq!(args.rank, None);
+        let request = args.request().expect("valid training request");
+        assert_eq!(request.operation, "forgecraft.forge.train_lora");
+        let config = &request.input["config"];
+        assert_eq!(config["steps"], 1000);
+        assert_eq!(config["dataset_root"], json!(directory.path()));
+        assert_eq!(config["trigger_word"], "my-style");
+        for key in ["rank", "learning_rate", "base_lora_path", "base_lora_scale"] {
+            assert!(config.get(key).is_none(), "unexpected default {key}");
+        }
+    }
+
+    #[test]
+    fn training_request_forwards_explicit_optional_fields() {
+        let directory = tempfile::tempdir().expect("temporary files");
+        let base = directory.path().join("base.safetensors");
+        std::fs::write(&base, b"adapter").expect("base adapter fixture");
+        let request = TrainLoraArgs {
+            dataset: directory.path().to_path_buf(),
+            output: "adapter.safetensors".into(),
+            trigger: "style".into(),
+            steps: 1000,
+            rank: Some(16),
+            lr: Some(0.0001),
+            base_lora: Some(base.clone()),
+            base_lora_scale: 0.5,
+            checkpoint_every: Some(100),
+            execute: false,
+            model_id: meais_images::canvas::DEFAULT_BASE_MODEL_ID.into(),
+        }
+        .request()
+        .expect("valid request");
+        let config = &request.input["config"];
+        assert_eq!(config["rank"], 16);
+        assert_eq!(config["learning_rate"], 0.0001);
+        assert_eq!(config["base_lora_path"], json!(base));
+        assert_eq!(config["base_lora_scale"], 0.5);
+        assert_eq!(config["checkpoint_every"], 100);
+        assert!(TrainLoraArgs {
+            dataset: directory.path().to_path_buf(),
+            output: "adapter.safetensors".into(),
+            trigger: "style".into(),
+            steps: 0,
+            rank: None,
+            lr: None,
+            base_lora: None,
+            base_lora_scale: 1.0,
+            checkpoint_every: None,
+            execute: false,
+            model_id: meais_images::canvas::DEFAULT_BASE_MODEL_ID.into(),
+        }
+        .request()
+        .is_err());
     }
 }

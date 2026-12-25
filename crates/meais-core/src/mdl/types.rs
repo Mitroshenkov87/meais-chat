@@ -94,12 +94,46 @@ pub enum ModelKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LicenseInfoWire")]
 pub struct LicenseInfo {
     pub spdx: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LicenseInfoObject {
+    spdx: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LicenseInfoWire {
+    Spdx(String),
+    Structured(LicenseInfoObject),
+}
+
+impl From<LicenseInfoWire> for LicenseInfo {
+    fn from(license: LicenseInfoWire) -> Self {
+        match license {
+            LicenseInfoWire::Spdx(spdx) => Self {
+                spdx,
+                name: None,
+                url: None,
+            },
+            LicenseInfoWire::Structured(license) => Self {
+                spdx: license.spdx,
+                name: license.name,
+                url: license.url,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

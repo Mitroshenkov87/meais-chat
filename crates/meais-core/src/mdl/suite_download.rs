@@ -159,9 +159,11 @@ where
         }
         let remote_path = source.path.as_deref().unwrap_or(&file.path);
         let url = if source.kind == SuiteMirrorKind::Hf {
-            match tree(source)
-                .and_then(|entries| resolve_hf_remote_path(file, source.path.as_deref(), &entries))
-            {
+            match tree(source).and_then(|entries| {
+                let path = resolve_hf_remote_path(file, source.path.as_deref(), &entries)?;
+                validate_z_image_remote_path(file, &path, &source.reference)?;
+                Ok(path)
+            }) {
                 Ok(path) => source.download_url(&path),
                 Err(error) => {
                     errors.push(format!("{}: {error}", source.reference));
@@ -169,7 +171,13 @@ where
                 }
             }
         } else {
-            source.download_url(remote_path)
+            match validate_z_image_remote_path(file, remote_path, &source.reference) {
+                Ok(()) => source.download_url(remote_path),
+                Err(error) => {
+                    errors.push(format!("{}: {error}", source.reference));
+                    None
+                }
+            }
         };
         if let Some(url) = url {
             return Ok(url);
@@ -301,6 +309,20 @@ pub fn suite_file_sources(
     descriptor: &crate::mdl::SuiteModelDescriptor,
     relative_file: &str,
 ) -> crate::Result<Vec<SuiteFileSource>> {
+    let mut resolver = SuiteSourceResolver::new();
+    suite_file_sources_with(descriptor, relative_file, |source| resolver.hf_tree(source))
+}
+
+/// Build every source with the same remote verification used by the setup
+/// planner. In particular, never use a nominal root path for an FP8 shard.
+pub fn suite_file_sources_with<F>(
+    descriptor: &crate::mdl::SuiteModelDescriptor,
+    relative_file: &str,
+    mut tree: F,
+) -> crate::Result<Vec<SuiteFileSource>>
+where
+    F: FnMut(&SuiteMirror) -> Result<Vec<SuiteRemoteFile>, String>,
+{
     let file = descriptor
         .files
         .iter()
@@ -316,31 +338,67 @@ pub fn suite_file_sources(
     } else {
         &file.sources
     };
+    let mut errors = Vec::new();
     for mirror in mirrors {
-        if mirror.kind == SuiteMirrorKind::P2p {
-            continue;
-        }
-        // Never use the upstream full-precision Z-Image-Turbo files as a fallback.
-        if mirror
-            .reference
-            .eq_ignore_ascii_case("Tongyi-MAI/Z-Image-Turbo")
+        if mirror.kind == SuiteMirrorKind::P2p
+            || mirror
+                .reference
+                .eq_ignore_ascii_case("Tongyi-MAI/Z-Image-Turbo")
         {
             continue;
         }
-        let url = mirror
-            .download_url(mirror.path.as_deref().unwrap_or(relative_file))
-            .ok_or_else(|| {
-                MeaisError::InvalidModelSelection(format!(
-                    "unsupported HTTP suite mirror kind `{}`",
-                    mirror.kind.label()
-                ))
-            })?;
-        sources.push(SuiteFileSource::Http(url));
+        let path = if mirror.kind == SuiteMirrorKind::Hf {
+            tree(mirror)
+                .and_then(|entries| resolve_hf_remote_path(file, mirror.path.as_deref(), &entries))
+        } else {
+            Ok(mirror
+                .path
+                .clone()
+                .unwrap_or_else(|| relative_file.to_owned()))
+        }
+        .and_then(|path| {
+            validate_z_image_remote_path(file, &path, &mirror.reference)?;
+            Ok(path)
+        });
+        match path {
+            Ok(path) => {
+                if let Some(url) = mirror.download_url(&path) {
+                    sources.push(SuiteFileSource::Http(url));
+                }
+            }
+            Err(error) => errors.push(format!("{}: {error}", mirror.reference)),
+        }
+    }
+    if sources.is_empty() && !errors.is_empty() {
+        return Err(MeaisError::InvalidModelSelection(format!(
+            "file `{relative_file}` has no verified sources: {}",
+            errors.join("; ")
+        )));
     }
     if let Some(spec) = crate::mdl::P2pFallbackSpec::from_signed_file(descriptor, relative_file)? {
         sources.push(SuiteFileSource::P2p(spec));
     }
     Ok(sources)
+}
+
+fn validate_z_image_remote_path(
+    file: &SuiteModelFile,
+    path: &str,
+    source: &str,
+) -> Result<(), String> {
+    // The shared quantized mirror stores FP32 weights at the transformer and
+    // text-encoder roots. Its fp8 tree is the only permissible weight source.
+    // Dedicated BF16 mirrors still use root weights, verified by size and SHA.
+    if source.eq_ignore_ascii_case("Mitroshenkov87/meais-mirror-z-image-turbo")
+        && (file.path.starts_with("transformer/") || file.path.starts_with("text_encoder/"))
+        && file.path.ends_with(".safetensors")
+        && path == file.path
+    {
+        return Err(format!(
+            "refusing full-precision root candidate `{path}` from source `{source}`"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -437,6 +495,67 @@ mod tests {
     }
 
     #[test]
+    fn turbo_16gb_suite_files_only_resolve_verified_fp8_paths() {
+        let catalog = crate::mdl::SuiteCatalog::bundled().expect("bundled catalog");
+        let descriptor = catalog
+            .model("z-image-turbo-bf16-16gb")
+            .expect("16 GB descriptor");
+        let transformer = descriptor
+            .files
+            .iter()
+            .find(|file| {
+                file.path == "transformer/diffusion_pytorch_model-00001-of-00003.safetensors"
+            })
+            .expect("transformer file");
+        let text_encoder = descriptor
+            .files
+            .iter()
+            .find(|file| file.path == "text_encoder/model-00001-of-00003.safetensors")
+            .expect("text encoder file");
+        for file in [transformer.clone(), text_encoder.clone()] {
+            let entries = vec![
+                SuiteRemoteFile {
+                    path: file.path.clone(),
+                    size: file.size.saturating_add(1),
+                    lfs_oid: Some("cd".repeat(32)),
+                },
+                SuiteRemoteFile {
+                    path: format!("fp8/{}", file.path),
+                    size: file.size,
+                    lfs_oid: Some(file.sha256.clone()),
+                },
+            ];
+            let url = resolve_suite_file_with(descriptor, &file, |_| Ok(entries.clone()))
+                .expect("verified quantized source");
+            assert!(url.contains("/fp8/"), "must use fp8 path: {url}");
+            let sources = suite_file_sources_with(descriptor, &file.path, |_| Ok(entries.clone()))
+                .expect("download queue source");
+            assert!(sources.iter().any(|source| matches!(source,
+                SuiteFileSource::Http(url) if url.contains("/fp8/"))));
+        }
+    }
+
+    #[test]
+    fn quantized_z_image_rejects_even_a_same_hash_root_candidate() {
+        let descriptor: SuiteModelDescriptor = serde_json::from_value(serde_json::json!({
+            "schema": "meais-model/1", "id": "z-image-turbo-bf16",
+            "display_name": "Z Image", "task": "text-to-image", "license": "apache-2.0",
+            "mirrors": [{"kind": "hf", "ref": "Mitroshenkov87/meais-mirror-z-image-turbo"}],
+            "tier": {"min_vram_gib": 16, "recommended_vram_gib": 16, "gpu_min_cc": 80},
+            "files": [file()]
+        }))
+        .expect("quantized descriptor");
+        let root = vec![SuiteRemoteFile {
+            path: file().path,
+            size: file().size,
+            lfs_oid: Some("ab".repeat(32)),
+        }];
+        let error = resolve_suite_file_with(&descriptor, &file(), |_| Ok(root.clone()))
+            .expect_err("the root transformer weights must not be used");
+        assert!(error.contains("full-precision root"));
+    }
+
+    #[test]
     fn suite_file_sources_keep_http_before_a_signed_p2p_fallback() {
         let mut descriptor: SuiteModelDescriptor = serde_json::from_value(serde_json::json!({
             "schema": "meais-model/1",
@@ -452,13 +571,27 @@ mod tests {
             "files": [{"path": "weights.gguf", "size": 6, "sha256": "ab".repeat(32), "sources": []}]
         }))
         .unwrap();
-        let sources = suite_file_sources(&descriptor, "weights.gguf").unwrap();
+        let sources = suite_file_sources_with(&descriptor, "weights.gguf", |_| {
+            Ok(vec![SuiteRemoteFile {
+                path: "weights.gguf".into(),
+                size: 6,
+                lfs_oid: Some("ab".repeat(32)),
+            }])
+        })
+        .unwrap();
         assert_eq!(sources.len(), 2);
         assert!(matches!(sources[0], SuiteFileSource::Http(_)));
         assert!(matches!(sources[1], SuiteFileSource::P2p(_)));
 
         descriptor.mirrors.remove(0);
-        let sources = suite_file_sources(&descriptor, "weights.gguf").unwrap();
+        let sources = suite_file_sources_with(&descriptor, "weights.gguf", |_| {
+            Ok(vec![SuiteRemoteFile {
+                path: "weights.gguf".into(),
+                size: 6,
+                lfs_oid: Some("ab".repeat(32)),
+            }])
+        })
+        .unwrap();
         assert!(matches!(sources.as_slice(), [SuiteFileSource::P2p(_)]));
     }
 }

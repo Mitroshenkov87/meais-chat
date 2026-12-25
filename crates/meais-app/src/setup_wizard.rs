@@ -6,13 +6,13 @@ use meais_core::automode::{FULL_PRECISION_TURBO_MODEL, TURBO_16GB_MODEL};
 use meais_core::mdl::{DownloadJob, SuiteCatalog};
 #[cfg(not(test))]
 use meais_core::setup::model_download_plan;
-#[cfg(test)]
-use meais_core::setup::model_download_plan_with;
 use meais_core::setup::{
     catalog_model_download_plan, recommendation_for_profile, SetupMarker, SetupMarkerStore,
     SetupModelPlan, SetupOutcome, SetupRecommendation,
 };
 use meais_core::MeaisPaths;
+#[cfg(test)]
+use meais_core::{mdl::resolve_suite_file_with, setup::model_download_plan_with};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -134,15 +134,21 @@ fn wizard_model_download_plan(
     recommendation: &SetupRecommendation,
 ) -> Vec<SetupModelPlan> {
     model_download_plan_with(paths, recommendation, |descriptor, file| {
-        let sources = if file.sources.is_empty() {
-            &descriptor.mirrors
-        } else {
-            &file.sources
-        };
-        sources
-            .iter()
-            .find_map(|source| source.download_url(&file.path))
-            .ok_or_else(|| format!("no test source for {}", file.path))
+        resolve_suite_file_with(descriptor, file, |source| {
+            let remote_path = source.path.as_deref().unwrap_or(&file.path);
+            Ok(vec![
+                meais_core::mdl::SuiteRemoteFile {
+                    path: remote_path.into(),
+                    size: file.size + 1,
+                    lfs_oid: Some("cd".repeat(32)),
+                },
+                meais_core::mdl::SuiteRemoteFile {
+                    path: format!("fp8/{remote_path}"),
+                    size: file.size,
+                    lfs_oid: Some(file.sha256.clone()),
+                },
+            ])
+        })
     })
 }
 
