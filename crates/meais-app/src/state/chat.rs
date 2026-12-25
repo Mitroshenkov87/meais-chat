@@ -1,6 +1,7 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use meais_chat_engine::max_tokens_for_reasoning;
 use meais_chat_engine::model_supports_thinking;
 use meais_chat_engine::CancellationToken;
 use meais_chat_engine::ChatRequestMessage;
@@ -300,7 +301,9 @@ impl ChatViewState {
             .iter()
             .map(|message| ChatRequestMessage::new(message.role, message.content.clone()))
             .collect::<Vec<_>>();
-        let sampling = SamplingParams::for_preset(self.sampling_preset);
+        let mut sampling = SamplingParams::for_preset(self.sampling_preset);
+        let reasoning_effort = self.thinking_capable().then_some(self.reasoning_effort);
+        sampling.max_tokens = max_tokens_for_reasoning(sampling.max_tokens, reasoning_effort);
         let system_prompt = self
             .session
             .as_ref()
@@ -321,7 +324,7 @@ impl ChatViewState {
                     model_id: session.metadata.model_id,
                     messages: prompt.messages,
                     sampling,
-                    reasoning_effort: self.thinking_capable().then_some(self.reasoning_effort),
+                    reasoning_effort,
                     preset: self.sampling_preset,
                     cancellation,
                 });

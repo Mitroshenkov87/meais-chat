@@ -21,8 +21,58 @@ use crate::{
     config::{model_supports_thinking, MoeOffloadMode, SidecarConfig},
     error::{ChatEngineError, Result},
     gguf_meta::{architecture_from_fields, block_and_experts_from_fields, read_planner_fields},
-    vram_plan::{plan_server, preflight_memory, vram_budget_gb, ServerPlan},
+    vram_plan::{plan_server, preflight_memory_with_cache_type, vram_budget_gb, ServerPlan},
 };
+
+fn glibc_requirement(stderr: &str) -> Option<String> {
+    let start = stderr.find("GLIBC_")?;
+    let version = stderr[start..]
+        .split(|character: char| character.is_whitespace() || character == '`' || character == '\'')
+        .next()
+        .unwrap_or("GLIBC_");
+    Some(version.to_string())
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_llama_server_compatibility(binary_path: &Path) -> Result<()> {
+    let mut command = Command::new(binary_path);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let result = tokio::time::timeout(Duration::from_secs(3), command.output()).await;
+    match result {
+        Ok(Ok(output)) if !output.status.success() => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(requirement) = glibc_requirement(&stderr) {
+                return Err(ChatEngineError::SidecarLifecycle(format!(
+                    "llama-server at {} cannot run on this system: it requires a newer GLIBC ({requirement} not found). Install a build compatible with this distribution or build llama.cpp from source.",
+                    binary_path.display()
+                )));
+            }
+            tracing::warn!(
+                status = ?output.status.code(),
+                stderr = %stderr.trim(),
+                "llama-server --version failed; continuing with startup"
+            );
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not run llama-server --version; continuing with startup")
+        }
+        Err(_) => {
+            tracing::warn!("llama-server --version timed out; continuing with startup")
+        }
+        Ok(Ok(_)) => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn probe_llama_server_compatibility(_binary_path: &Path) -> Result<()> {
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VramCapacity {
@@ -372,6 +422,7 @@ impl LlamaSidecar {
     }
 
     async fn start_inner(&mut self, model_id: &str) -> Result<()> {
+        probe_llama_server_compatibility(&self.config.binary_path).await?;
         let model_root = self.model_store.resolve_model_path(model_id)?;
         let descriptor = self.model_store.read_model(model_id)?;
         let model_file = descriptor
@@ -412,11 +463,17 @@ impl LlamaSidecar {
                 .or_else(|| plan.as_ref().map(|plan| plan.context))
                 .unwrap_or(self.config.ctx_size);
             let model_mib = (weight_gb * 1024.0).round() as u64;
-            if let Some(decision) = preflight_memory(
+            if let Some(decision) = preflight_memory_with_cache_type(
                 model_mib,
                 planned_context,
                 vram.map(|vram| (vram.free_gb * 1024.0).round() as u64),
                 available_ram_mb,
+                self.config
+                    .cache_type_override
+                    .as_deref()
+                    .filter(|cache_type| !cache_type.trim().is_empty())
+                    .or_else(|| plan.as_ref().map(|plan| plan.cache_type.as_str()))
+                    .unwrap_or("q8_0"),
             )? {
                 if decision.context < planned_context && self.config.ctx_size_override.is_none() {
                     if let Some(plan) = &mut plan {
@@ -743,6 +800,16 @@ mod tests {
     }
 
     #[test]
+    fn glibc_version_probe_classifies_incompatible_and_normal_output() {
+        assert_eq!(
+            glibc_requirement("/lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found")
+                .as_deref(),
+            Some("GLIBC_2.38")
+        );
+        assert_eq!(glibc_requirement("version: 1.0.0\nllama.cpp b11476"), None);
+    }
+
+    #[test]
     fn preflight_can_be_explicitly_disabled() {
         let config = SidecarConfig {
             memory_preflight: false,
@@ -853,8 +920,8 @@ mod tests {
         let args = llama_server_args(&config, Path::new("/models/model.gguf"), Some(&plan));
         assert_eq!(flag_value(&args, "--n-gpu-layers"), Some("999"));
         assert_eq!(flag_value(&args, "--ctx-size"), Some("16384"));
-        assert_eq!(flag_value(&args, "--cache-type-k"), Some("q8_0"));
-        assert_eq!(flag_value(&args, "--cache-type-v"), Some("q8_0"));
+        assert_eq!(flag_value(&args, "--cache-type-k"), Some("f16"));
+        assert_eq!(flag_value(&args, "--cache-type-v"), Some("f16"));
         assert_eq!(flag_value(&args, "--batch-size"), Some("2048"));
         assert_eq!(flag_value(&args, "--ubatch-size"), Some("512"));
         assert_eq!(flag_value(&args, "--flash-attn"), Some("on"));

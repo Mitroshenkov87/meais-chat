@@ -59,6 +59,15 @@ pub struct ChatUsage {
     pub total_tokens: u32,
 }
 
+pub fn max_tokens_for_reasoning(max_tokens: u32, effort: Option<ReasoningEffort>) -> u32 {
+    let minimum = match effort {
+        Some(ReasoningEffort::Low) => 1_024,
+        Some(ReasoningEffort::High) => 2_048,
+        Some(ReasoningEffort::Off) | None => return max_tokens,
+    };
+    max_tokens.max(minimum)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -319,7 +328,7 @@ impl LocalChatClient {
             top_k: sampling.top_k,
             min_p: sampling.min_p,
             repeat_penalty: sampling.repeat_penalty,
-            max_tokens: sampling.max_tokens,
+            max_tokens: max_tokens_for_reasoning(sampling.max_tokens, reasoning),
             stop: &sampling.stop_tokens,
             seed: sampling.seed,
             stream,
@@ -501,6 +510,20 @@ struct WireStreamDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_completion_budget_reserves_thinking_tokens() {
+        for (effort, initial, expected) in [
+            (None, 256, 256),
+            (Some(ReasoningEffort::Off), 256, 256),
+            (Some(ReasoningEffort::Low), 256, 1_024),
+            (Some(ReasoningEffort::High), 256, 2_048),
+            (Some(ReasoningEffort::Low), 4_096, 4_096),
+            (Some(ReasoningEffort::High), 4_096, 4_096),
+        ] {
+            assert_eq!(max_tokens_for_reasoning(initial, effort), expected);
+        }
+    }
 
     #[test]
     fn reasoning_effort_uses_native_b11476_request_fields() {

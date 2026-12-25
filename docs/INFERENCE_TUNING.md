@@ -7,11 +7,11 @@ MEAIS Chat plans `llama-server` arguments from the GGUF weight size, detected NV
 | Detected total VRAM | Tier | Defaults |
 | --- | --- | --- |
 | 12 GB or less (for example RTX 2070 or 3060 Ti 8 GB) | `OlderSmall` | Flash Attention on, q8_0 K/V cache, reduced context/layers when a dense model spills, and q8_0 also during spills |
-| More than 12 GB through 16 GB (for example RTX 4090 Laptop or 4080 SUPER) | `Primary16` | Flash Attention on, q8_0 K/V cache, full GPU residency when affordable, proportional expert offload for an oversized MoE |
-| More than 16 GB (20/24 GB and larger cards such as RTX 3090/4090) | `Large24` | Flash Attention on, q8_0 K/V cache, larger residency budget, proportional expert offload only when needed |
+| More than 12 GB through 16 GB (for example RTX 4090 Laptop or 4080 SUPER) | `Primary16` | Flash Attention on, q8_0 K/V cache; large models (10 GiB or heavier) use q4_0 when the planned context is over 16,384 tokens; full GPU residency when affordable, proportional expert offload for an oversized MoE |
+| More than 16 GB (20/24 GB and larger cards such as RTX 3090/4090) | `Large24` | Flash Attention on, f16 K/V cache when it fits the VRAM budget with headroom, otherwise q8_0; larger residency budget, proportional expert offload only when needed |
 | No detected NVIDIA VRAM | No `ServerPlan` | No `--fit`, no automatic expert offload, configured `--n-gpu-layers` (99 by default; llama-server uses available devices, so this is harmless on CPU), and the mmap preference when RAM permits |
 
-`flash_attn` defaults to `true` because GPU detection currently uses `nvidia-smi`. Setting it to `false` preserves the previous behavior: `--flash-attn on` and automatic quantized-cache flags are omitted. `cache_type_override` always takes precedence, including on 24 GB cards and when Flash Attention is off. The planner no longer selects q4_0 automatically.
+`flash_attn` defaults to `true` because GPU detection currently uses `nvidia-smi`. Setting it to `false` omits `--flash-attn on` and automatic cache flags. The matching K/V cache type always takes the `cache_type_override` value when set, including on 24 GB cards and when Flash Attention is off.
 
 For dense models that exceed the usable VRAM budget, the planner reduces GPU layers, context, and batch sizes. For an oversized MoE (`expert_count > 0`), it keeps `n_gpu_layers = 999` for attention/hot layers and offloads a proportional number of cold blocks' experts, rather than always offloading every block.
 
@@ -64,7 +64,7 @@ The target comes from the plan's reserved VRAM headroom. If fit is not enabled, 
 
 ## Memory preflight and hybrid MoE accounting
 
-Before spawning a GGUF, the sidecar estimates model weights, runtime overhead, and planned KV memory, and compares their combined requirement with free VRAM plus usable available RAM. It fails with required and available MiB when even a 2,048-token context cannot fit, or reduces a larger planned context when possible. Missing VRAM or RAM statistics skip the hard check and context scaling entirely. Set `memory_preflight = false` or `MEAIS_SKIP_MEMORY_PREFLIGHT=1` to bypass this check.
+Before spawning a GGUF, the sidecar estimates model weights, runtime overhead, and planned KV memory (approximately 145 KiB/token for f16, 80 KiB/token for q8_0, and 45 KiB/token for q4_0, measured on t-lite with an RTX 4080). Unknown cache types use the q8_0 estimate. The preflight uses the selected cache type, including any override, and compares the combined requirement with free VRAM plus usable available RAM. It fails with required and available MiB when even a 2,048-token context cannot fit, or reduces a larger planned context when possible. Missing VRAM or RAM statistics skip the hard check and context scaling entirely. Set `memory_preflight = false` or `MEAIS_SKIP_MEMORY_PREFLIGHT=1` to bypass this check.
 
 On 16/24 GB GPU tiers, actual MoE expert offload also records estimated VRAM, offloaded-expert RAM, and RAM pressure in `ServerPlan::moe_ram`. Dense models have no MoE RAM plan.
 

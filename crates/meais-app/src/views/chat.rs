@@ -1,7 +1,7 @@
 use egui::{ComboBox, RichText, ScrollArea, TextEdit};
 use meais_chat_engine::{
-    ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter, CrossTabCommand, ReasoningEffort,
-    SamplingParams, SamplingPreset, SidecarStatus,
+    max_tokens_for_reasoning, ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter,
+    CrossTabCommand, ReasoningEffort, SamplingParams, SamplingPreset, SidecarStatus,
 };
 
 use crate::i18n::{message, t, Language};
@@ -295,7 +295,10 @@ pub fn show(
                 if let Ok(prompt) = ContextBudgeter::new(state.sidecar_config.ctx_size).prepare(
                     system_prompt,
                     &request_messages,
-                    sampling.max_tokens,
+                    max_tokens_for_reasoning(
+                        sampling.max_tokens,
+                        state.thinking_capable().then_some(state.reasoning_effort),
+                    ),
                 ) {
                     let fraction = prompt.estimated_total_tokens as f32
                         / state.sidecar_config.ctx_size.max(1) as f32;

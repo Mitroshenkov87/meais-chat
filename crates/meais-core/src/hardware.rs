@@ -118,7 +118,11 @@ fn parse_inference_gpu_line(line: &str) -> Option<InferenceGpuStats> {
     Some(InferenceGpuStats {
         used_vram_mb: fields[0].parse().ok()?,
         total_vram_mb: fields[1].parse().ok()?,
-        temperature_c: fields[2].parse().ok(),
+        temperature_c: fields[2]
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| value.round() as u32),
     })
 }
 
@@ -309,6 +313,14 @@ mod tests {
                 temperature_c: Some(67),
             })
         );
+        for (temperature, expected) in [("54.34", 54), ("36.84", 37), ("55", 55)] {
+            assert_eq!(
+                parse_inference_gpu_line(&format!("12345, 24576, {temperature}"))
+                    .expect("valid memory row")
+                    .temperature_c,
+                Some(expected)
+            );
+        }
         assert_eq!(
             parse_inference_gpu_line("12345, 24576, [N/A]")
                 .expect("valid memory row")
