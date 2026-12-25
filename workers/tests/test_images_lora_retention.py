@@ -447,6 +447,76 @@ class TrainingIntegrationTests(unittest.TestCase):
             self.assertEqual(output["output_path"], str(final))
 
 
+class CanvasLoraEntriesTests(unittest.TestCase):
+    def test_lora_path_appended_with_scale_and_default_scale(self):
+        self.assertEqual(
+            images_worker._collect_canvas_lora_entries({"lora_path": "canvas.safetensors", "lora_scale": 0.7}),
+            [{"path": "canvas.safetensors", "strength": 0.7}],
+        )
+        self.assertEqual(
+            images_worker._collect_canvas_lora_entries({"lora_path": "canvas.safetensors"}),
+            [{"path": "canvas.safetensors", "strength": 1.0}],
+        )
+        for value in ("", None, 123):
+            with self.subTest(value=value):
+                self.assertEqual(images_worker._collect_canvas_lora_entries({"lora_path": value}), [])
+
+    def test_base_lora_prepended_and_combined_with_loras_and_lora_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.safetensors"
+            base.write_bytes(b"base")
+            loras = [{"path": "existing.safetensors", "strength": 0.8}]
+            data = {
+                "base_lora_path": str(base),
+                "base_lora_scale": 0.5,
+                "loras": loras,
+                "lora_path": "canvas.safetensors",
+                "lora_scale": 1.2,
+            }
+            self.assertEqual(
+                images_worker._collect_canvas_lora_entries(data),
+                [
+                    {"path": str(base), "strength": 0.5},
+                    {"path": "existing.safetensors", "strength": 0.8},
+                    {"path": "canvas.safetensors", "strength": 1.2},
+                ],
+            )
+            self.assertEqual(loras, [{"path": "existing.safetensors", "strength": 0.8}])
+
+    def test_base_lora_default_scale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.safetensors"
+            base.write_bytes(b"base")
+            self.assertEqual(
+                images_worker._collect_canvas_lora_entries({"base_lora_path": str(base)}),
+                [{"path": str(base), "strength": 1.0}],
+            )
+
+
+class TrainingCaptionTests(unittest.TestCase):
+    def test_existing_txt_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "sample.png"
+            image.write_bytes(b"png")
+            image.with_suffix(".txt").write_text("  a caption  \n", encoding="utf-8")
+            self.assertEqual(images_worker._resolve_training_caption(image, "tok"), "a caption")
+
+    def test_empty_or_missing_txt_falls_back_to_trigger_word(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "sample.png"
+            image.write_bytes(b"png")
+            self.assertEqual(images_worker._resolve_training_caption(image, "tok"), "tok")
+            image.with_suffix(".txt").write_text("   \n", encoding="utf-8")
+            self.assertEqual(images_worker._resolve_training_caption(image, "tok"), "tok")
+
+    def test_missing_txt_without_trigger_word_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "sample.png"
+            image.write_bytes(b"png")
+            self.assertEqual(images_worker._resolve_training_caption(image), "")
+            self.assertEqual(images_worker._resolve_training_caption(image, ""), "")
+
+
 class CanvasBaseLoraTests(unittest.TestCase):
     def test_base_lora_is_prepended_without_mutating_entries(self):
         class Pipe:

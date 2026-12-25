@@ -503,6 +503,17 @@ def _apply_loras(pipe, entries):
     return names
 
 
+def _collect_canvas_lora_entries(data):
+    lora_entries = list(data.get("loras") or [])
+    base_lora_path = _resolve_base_lora_path({}, data)
+    if base_lora_path is not None:
+        lora_entries.insert(0, {"path": str(base_lora_path), "strength": float(data.get("base_lora_scale", 1.0))})
+    lora_path = data.get("lora_path")
+    if isinstance(lora_path, str) and lora_path:
+        lora_entries.append({"path": lora_path, "strength": float(data.get("lora_scale", 1.0))})
+    return lora_entries
+
+
 def _canvas_model_generate(request_id, data, parameters, model_id):
     if force_cpu() or not has_torch() or not has_cuda() or not has_package("diffusers") or not resolve_model_files(model_id):
         return None
@@ -516,10 +527,7 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
         width, height = int(data.get("width", 1024)), int(data.get("height", 1024))
         source, mask, width, height = _prepare_canvas_images(data, width, height)
         pipe = _cached_diffusion_pipeline(model_id, mode, data, parameters)
-        lora_entries = list(data.get("loras") or [])
-        base_lora_path = _resolve_base_lora_path({}, data)
-        if base_lora_path is not None:
-            lora_entries.insert(0, {"path": str(base_lora_path), "strength": float(data.get("base_lora_scale", 1.0))})
+        lora_entries = _collect_canvas_lora_entries(data)
         adapters = _apply_loras(pipe, lora_entries)
         sampler = data.get("sampler") or {}
         generator = torch.Generator(device="cuda").manual_seed(int(data.get("seed", 0)))
@@ -1075,6 +1083,14 @@ def _save_lora_checkpoint(network, denoiser, pipe, checkpoint_path, metadata):
     return checkpoint_path
 
 
+def _resolve_training_caption(image_path, trigger_word=""):
+    caption_path = Path(image_path).with_suffix(".txt")
+    caption = caption_path.read_text(encoding="utf-8").strip() if caption_path.is_file() else ""
+    if not caption and trigger_word:
+        return trigger_word
+    return caption
+
+
 def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora):
     if force_cpu() or not has_cuda() or not has_package("diffusers") or not has_package("peft") or not resolve_model_files(model_id):
         raise GpuUnavailable(
@@ -1084,6 +1100,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
     paths = _dataset_images(config, data)
     if not paths:
         raise DomainError("LoRA training found no dataset images")
+    raw_trigger_word = config.get("trigger_word") or data.get("trigger_word")
+    trigger_word = raw_trigger_word.strip() if isinstance(raw_trigger_word, str) else ""
     base_lora_path = _resolve_base_lora_path(config, data)
     base_lora_scale = float(config.get("base_lora_scale", data.get("base_lora_scale", 1.0)))
     training_adapter_path = _resolve_training_adapter_path(config, data)
@@ -1151,6 +1169,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             "meais.lora.training_steps": str(steps),
         }
         metadata.update(_lora_identity_metadata(config, data))
+        if trigger_word:
+            metadata["meais.lora.trigger_word"] = trigger_word
         if source_lora is not None:
             metadata["meais.lora.source_sha256"] = _file_sha256(source_lora)
         if base_lora_path is not None:
@@ -1195,7 +1215,7 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                     latent = _scale_encoded_latent(raw_latent, pipe.vae.config)
                 latent = _cache_training_tensors(parking, latent, f"latent {index + 1}")
                 parking.offload("vae")
-                caption = Path(path).with_suffix(".txt").read_text(encoding="utf-8").strip() if Path(path).with_suffix(".txt").is_file() else ""
+                caption = _resolve_training_caption(path, trigger_word)
                 parking.stage(*encoders)
                 with torch.no_grad():
                     prompt_kwargs = {"prompt": caption, "device": "cuda"}
