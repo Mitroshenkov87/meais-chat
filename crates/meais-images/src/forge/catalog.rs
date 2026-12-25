@@ -77,16 +77,160 @@ pub fn content_rating_from_value(descriptor: &Value) -> ContentRating {
 
 pub fn lora_content_rating(path: impl AsRef<Path>) -> ContentRating {
     let path = path.as_ref();
-    let Some(descriptor_path) = model_descriptor_path(path) else {
-        return ContentRating::default();
+    if path.is_dir()
+        || path
+            .file_name()
+            .is_some_and(|name| name == "meais-model.json")
+    {
+        return read_descriptor_rating(path).unwrap_or_default();
+    }
+
+    // Match workers/images_worker.py `_lora_is_nsfw`: safetensors metadata,
+    // then per-file sidecars, then a directory descriptor only when it belongs
+    // to this file, then an `nsfw` filename token.
+    if path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        && safetensors_metadata_rating(path) == Some(ContentRating::Nsfw)
+    {
+        return ContentRating::Nsfw;
+    }
+
+    for sidecar in per_file_sidecars(path) {
+        if let Some(rating) = read_descriptor_rating(&sidecar) {
+            if rating == ContentRating::Nsfw {
+                return ContentRating::Nsfw;
+            }
+            // An explicit sfw sidecar still belongs to this file; keep looking
+            // only for an nsfw mark, same as the Python detector.
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        let directory_descriptor = parent.join("meais-model.json");
+        if let Some(record) = read_descriptor_value(&directory_descriptor) {
+            if directory_descriptor_applies(path, &record)
+                && content_rating_from_value(&record) == ContentRating::Nsfw
+            {
+                return ContentRating::Nsfw;
+            }
+            if directory_descriptor_applies(path, &record) {
+                return content_rating_from_value(&record);
+            }
+        }
+    }
+
+    if filename_marks_nsfw(path) {
+        ContentRating::Nsfw
+    } else {
+        ContentRating::Sfw
+    }
+}
+
+fn read_descriptor_value(path: &Path) -> Option<Value> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn read_descriptor_rating(path: &Path) -> Option<ContentRating> {
+    if path.is_file() {
+        let descriptor = read_descriptor_value(path)?;
+        return Some(content_rating_from_value(&descriptor));
+    }
+    let descriptor_path = model_descriptor_path(path)?;
+    let descriptor = read_descriptor_value(&descriptor_path)?;
+    Some(content_rating_from_value(&descriptor))
+}
+
+fn per_file_sidecars(path: &Path) -> Vec<PathBuf> {
+    let mut sidecars = Vec::new();
+    let full = PathBuf::from(format!("{}.meais-model.json", path.display()));
+    sidecars.push(full);
+    sidecars.push(PathBuf::from(format!("{}.lora.json", path.display())));
+    if let Some(stem) = path.file_stem() {
+        if let Some(parent) = path.parent() {
+            sidecars.push(parent.join(format!("{}.meais-model.json", stem.to_string_lossy())));
+            sidecars.push(parent.join(format!("{}.lora.json", stem.to_string_lossy())));
+        }
+    }
+    sidecars.retain(|sidecar| sidecar.is_file());
+    sidecars
+}
+
+fn directory_descriptor_applies(candidate: &Path, record: &Value) -> bool {
+    let listed: Vec<String> = record
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("path").and_then(Value::as_str))
+        .map(|name| {
+            Path::new(name)
+                .file_name()
+                .map(|file| file.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.to_owned())
+        })
+        .collect();
+    if let Some(name) = candidate.file_name().and_then(|name| name.to_str()) {
+        if listed.iter().any(|listed_name| listed_name == name) {
+            return true;
+        }
+    }
+    let Some(parent) = candidate.parent() else {
+        return false;
     };
-    let Ok(bytes) = fs::read(descriptor_path) else {
-        return ContentRating::default();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
     };
-    let Ok(descriptor) = serde_json::from_slice::<Value>(&bytes) else {
-        return ContentRating::default();
+    let has_other = entries.filter_map(std::result::Result::ok).any(|entry| {
+        let sibling = entry.path();
+        sibling != candidate
+            && sibling
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+    });
+    !has_other
+}
+
+fn safetensors_metadata_rating(path: &Path) -> Option<ContentRating> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let header_length = u64::from_le_bytes(bytes[0..8].try_into().ok()?) as usize;
+    if header_length == 0 || header_length > 128 * 1024 * 1024 || bytes.len() < 8 + header_length {
+        return None;
+    }
+    let header: Value = serde_json::from_slice(&bytes[8..8 + header_length]).ok()?;
+    let rating = header
+        .get("__metadata__")
+        .and_then(|metadata| metadata.get("meais.lora.content_rating"))
+        .and_then(Value::as_str)?;
+    ContentRating::parse(rating)
+}
+
+fn filename_marks_nsfw(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
     };
-    content_rating_from_value(&descriptor)
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"nsfw";
+    let mut start = 0;
+    while let Some(offset) = lower[start..].find("nsfw") {
+        let index = start + offset;
+        let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let after = index + needle.len();
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + 1;
+    }
+    false
 }
 
 fn content_rating_from_tags<'a>(tags: impl Iterator<Item = &'a str>) -> ContentRating {
@@ -233,6 +377,30 @@ mod tests {
             lora_content_rating(missing_directory.path()),
             ContentRating::Sfw
         );
+    }
+
+    #[test]
+    fn shared_folder_descriptor_does_not_relabel_sibling_loras() {
+        let directory = tempfile::tempdir().expect("temporary lora directory");
+        let merged = directory.path().join("merged.safetensors");
+        let sibling = directory.path().join("alice.safetensors");
+        fs::write(&merged, b"weights").expect("merged");
+        fs::write(&sibling, b"weights").expect("sibling");
+        fs::write(
+            directory.path().join("meais-model.json"),
+            serde_json::to_vec(&json!({
+                "files": [{"path": "merged.safetensors"}],
+                "tags": ["nsfw"],
+                "metadata": {"content_rating": "nsfw"}
+            }))
+            .expect("descriptor JSON"),
+        )
+        .expect("descriptor");
+        assert_eq!(lora_content_rating(&merged), ContentRating::Nsfw);
+        assert_eq!(lora_content_rating(&sibling), ContentRating::Sfw);
+        let named = directory.path().join("bob-nsfw.safetensors");
+        fs::write(&named, b"weights").expect("named");
+        assert_eq!(lora_content_rating(&named), ContentRating::Nsfw);
     }
 
     #[test]
