@@ -9,7 +9,7 @@ import re
 import threading
 from pathlib import Path
 
-from _meais_stage import ModelStaging, denoiser_name, staged_pipeline, tensor_nbytes, text_encoder_names
+from _meais_stage import ModelStaging, denoiser_name, staged_pipeline, tensor_nbytes, text_encoder_names, total_vram_bytes
 from _meais_models import (
     force_cpu,
     has_cuda,
@@ -37,6 +37,9 @@ _PRECISION_ALIASES = {
 }
 FP8_WEIGHTS_FALLBACK_NOTE = "torch lacks float8_e4m3fn; using bfloat16 compute/weights dtype for fp8 preset"
 OFFLOAD_MODES = ("none", "model", "sequential", "staged")
+LOW_VRAM_MAX_MB = 8192
+MID_VRAM_MAX_MB = 16384
+HIGH_RES_VAE_MIN_PX = 1024
 DEFAULT_LATENT_CACHE_BUDGET_MB = 2048
 DEFAULT_CHARACTER_LORA_STEPS = 1200
 DEFAULT_CHECKPOINT_EVERY = 300
@@ -76,7 +79,34 @@ def precision_torch_dtype(precision_name, torch_module):
     return torch_module.bfloat16
 
 
-def resolve_offload_mode(data=None, parameters=None):
+def detect_vram_mb():
+    override = os.environ.get("MEAIS_IMAGE_VRAM_MB")
+    if override is not None and override.strip():
+        try:
+            value = float(override.strip())
+        except ValueError:
+            return None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return int(value)
+    try:
+        import torch
+
+        if not bool(torch.cuda.is_available()):
+            return None
+        total = total_vram_bytes(torch)
+        if total is None or total <= 0:
+            return None
+        return int(total) // (1024 * 1024)
+    except Exception:
+        return None
+
+
+def _has_explicit_offload(data=None, parameters=None):
+    return _lookup_option((data, parameters), "offload", "offload_mode", "cpu_offload", default=None) is not None
+
+
+def _base_offload_mode(data=None, parameters=None):
     raw = _lookup_option((data, parameters), "offload", "offload_mode", default=None)
     if raw is None:
         cpu_offload = _lookup_option((data, parameters), "cpu_offload", default=None)
@@ -95,30 +125,107 @@ def resolve_offload_mode(data=None, parameters=None):
     return "staged"
 
 
+def resolve_offload_mode(data=None, parameters=None):
+    mode = _base_offload_mode(data, parameters)
+    if mode == "staged" and not _has_explicit_offload(data, parameters):
+        vram_mb = detect_vram_mb()
+        if vram_mb is not None and vram_mb <= LOW_VRAM_MAX_MB:
+            return "sequential"
+    return mode
+
+
+def plan_low_vram(vram_mb, data=None, parameters=None, width=None, height=None):
+    sources = (data, parameters)
+    tiling = _as_bool(_lookup_option(sources, "vae_tiling", "enable_vae_tiling", default=True), True)
+    slicing = _as_bool(_lookup_option(sources, "vae_slicing", "enable_vae_slicing", default=True), True)
+    explicit_offload = _has_explicit_offload(data, parameters)
+    try:
+        size = max(int(width or 0), int(height or 0))
+    except (TypeError, ValueError):
+        size = 0
+    if vram_mb is not None and vram_mb <= LOW_VRAM_MAX_MB:
+        tier = "low"
+    elif vram_mb is not None and vram_mb <= MID_VRAM_MAX_MB:
+        tier = "medium"
+    elif vram_mb is not None:
+        tier = "high"
+    else:
+        tier = "unknown"
+    auto_offload = tier == "low" and not explicit_offload
+    offload_mode = "sequential" if auto_offload else _base_offload_mode(data, parameters)
+    return {
+        "tier": tier,
+        "vram_mb": vram_mb,
+        "offload_mode": offload_mode,
+        "auto_offload": auto_offload,
+        "explicit_offload": explicit_offload,
+        "vae_tiling": tiling,
+        "vae_slicing": slicing,
+        "vae_high_res": tier == "medium" and size >= HIGH_RES_VAE_MIN_PX,
+        "cleanup_cache": tier == "medium",
+    }
+
+
+def _call_hook(target, name):
+    if target is None:
+        return False
+    try:
+        method = getattr(target, name, None)
+    except Exception:
+        return False
+    if not callable(method):
+        return False
+    try:
+        method()
+        return True
+    except Exception:
+        return False
+
+
+def _apply_vae_hook(pipe, pipe_name, vae_name):
+    if _call_hook(pipe, pipe_name):
+        return True
+    try:
+        vae = getattr(pipe, "vae", None)
+    except Exception:
+        vae = None
+    return _call_hook(vae, vae_name)
+
+
 def _apply_vae_memory_options(pipe, data=None, parameters=None):
     sources = (data, parameters)
     if _as_bool(_lookup_option(sources, "vae_tiling", "enable_vae_tiling", default=True)):
-        tiling = getattr(pipe, "enable_vae_tiling", None)
-        if callable(tiling):
-            tiling()
+        _apply_vae_hook(pipe, "enable_vae_tiling", "enable_tiling")
     if _as_bool(_lookup_option(sources, "vae_slicing", "enable_vae_slicing", default=True)):
-        slicing = getattr(pipe, "enable_vae_slicing", None)
-        if callable(slicing):
-            slicing()
+        _apply_vae_hook(pipe, "enable_vae_slicing", "enable_slicing")
 
 
 def _apply_pipeline_options(pipe, data=None, parameters=None, offload_mode=None):
     offload_mode = offload_mode or resolve_offload_mode(data, parameters)
     if offload_mode == "model":
-        method = getattr(pipe, "enable_model_cpu_offload", None)
-        if callable(method):
-            method()
+        _call_hook(pipe, "enable_model_cpu_offload")
     elif offload_mode == "sequential":
-        method = getattr(pipe, "enable_sequential_cpu_offload", None)
-        if callable(method):
-            method()
+        if not _call_hook(pipe, "enable_sequential_cpu_offload"):
+            _call_hook(pipe, "enable_model_cpu_offload")
     _apply_vae_memory_options(pipe, data, parameters)
     return offload_mode
+
+
+def _cleanup_generation_cache(torch_module=None):
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        module = torch_module
+        if module is None:
+            import torch as module
+        cuda = getattr(module, "cuda", None)
+        empty_cache = getattr(cuda, "empty_cache", None)
+        if callable(empty_cache):
+            empty_cache()
+    except Exception:
+        pass
 
 
 def _is_cuda_oom(error, torch_module=None):
@@ -554,11 +661,14 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
         import torch
 
         mode = data.get("mode", "text_to_image")
-        offload_mode = resolve_offload_mode(data, parameters)
         precision_name = resolve_precision_name(data, parameters)
         width, height = int(data.get("width", 1024)), int(data.get("height", 1024))
         source, mask, width, height = _prepare_canvas_images(data, width, height)
+        vram_plan = plan_low_vram(detect_vram_mb(), data, parameters, width, height)
+        offload_mode = vram_plan["offload_mode"]
         pipe = _cached_diffusion_pipeline(model_id, mode, data, parameters)
+        if vram_plan["tier"] == "low" or vram_plan["vae_high_res"]:
+            _apply_vae_memory_options(pipe, data, parameters)
         lora_entries = _collect_canvas_lora_entries(data)
         adapters = _apply_loras(pipe, lora_entries)
         sampler = data.get("sampler") or {}
@@ -601,6 +711,8 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
                 staging_info = parking.staging_info()
                 if staging_info["memory"] == "pageable":
                     emit_progress(request_id, 0.15, "staging", json.dumps(staging_info, sort_keys=True))
+        if vram_plan["cleanup_cache"]:
+            _cleanup_generation_cache(torch)
         image = result.images[0]
         check_cancelled()
         return image, width, height, runtime_info("diffusers", "cuda", model_id) | {"loras": adapters, "staging": staging_info, "precision": precision_name, "offload": offload_mode}
