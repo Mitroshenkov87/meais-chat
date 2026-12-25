@@ -3,6 +3,7 @@ pub mod error;
 pub mod forge;
 pub mod policy;
 pub mod quality;
+pub mod sd_cpp;
 
 pub use canvas::{
     build_prompt_enhance_messages, enhance_prompt, enhance_prompt_with_client,
@@ -11,6 +12,10 @@ pub use canvas::{
 pub use error::{ImagesError, Result};
 pub use forge::{lora_visible, ContentRating};
 pub use quality::QualityPreset;
+pub use sd_cpp::{
+    build_sd_cpp_args, detect_sd_cli, detect_sd_cli_with, run_sd_cpp, sd_cpp_command, SdCppPlan,
+    SD_CLI_PATH_ENV,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
