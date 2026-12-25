@@ -7,7 +7,10 @@ use ed25519_dalek::VerifyingKey;
 use meais_core::gpu_lock::GpuLock;
 use meais_core::license_gate::LicenseGate;
 use meais_core::MeaisPaths;
-use meais_images::canvas::{CanvasJobSpec, CanvasWorkerBridge, OutputFormat};
+use meais_images::canvas::{
+    enhance_prompt_with_sidecar, CanvasJobSpec, CanvasWorkerBridge, OutputFormat,
+    PromptEnhanceRequest,
+};
 use meais_images::forge::lora_record::{verify_lora_file_hash, LoraRecord};
 use meais_images::forge::{
     forge_validation_rows, scan_dataset, BaseModelKind, DatasetMode, LoraTrainingConfig,
@@ -53,6 +56,28 @@ enum ImagesCommand {
         /// Write the generated image here. Requires --execute and starts no GPU work in plan mode.
         #[arg(long, requires = "execute")]
         output: Option<PathBuf>,
+        /// Polish the prompt with the local LLM (unloaded from VRAM before image generation).
+        #[arg(long)]
+        enhance_prompt: bool,
+        #[arg(long, default_value = "en")]
+        enhance_target_lang: String,
+        #[arg(long)]
+        enhance_style: Option<String>,
+        #[arg(long, default_value = meais_chat_engine::DEFAULT_MODEL_ID)]
+        llm_model: String,
+    },
+    EnhancePrompt {
+        prompt: String,
+        #[arg(long, default_value = "en")]
+        target_lang: String,
+        #[arg(long)]
+        style: Option<String>,
+        #[arg(long)]
+        suggest_negative: bool,
+        #[arg(long, default_value = meais_chat_engine::DEFAULT_MODEL_ID)]
+        llm_model: String,
+        #[arg(long)]
+        offline_fallback: bool,
     },
     Forge(ForgeArgs),
 }
@@ -111,7 +136,27 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
             signed_provenance,
             execute,
             output,
+            enhance_prompt,
+            enhance_target_lang,
+            enhance_style,
+            llm_model,
         } => {
+            let prompt = if enhance_prompt {
+                let req = PromptEnhanceRequest {
+                    prompt,
+                    target_lang: enhance_target_lang,
+                    style: enhance_style,
+                    suggest_negative: false,
+                    model_id: llm_model,
+                    offline_fallback: false,
+                };
+                enhance_prompt_with_sidecar(&req, paths)
+                    .await
+                    .context("enhancing Canvas prompt with local LLM before GPU generation")?
+                    .enhanced_prompt
+            } else {
+                prompt
+            };
             let mut job = CanvasJobSpec::new(prompt);
             job.negative_prompt = negative_prompt;
             job.width = width;
@@ -173,6 +218,40 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 json_output,
                 "images canvas",
                 json!({"job": job, "output_path": output_path, "valid": true}),
+                human,
+            )
+        }
+        ImagesCommand::EnhancePrompt {
+            prompt,
+            target_lang,
+            style,
+            suggest_negative,
+            llm_model,
+            offline_fallback,
+        } => {
+            let req = PromptEnhanceRequest {
+                prompt,
+                target_lang,
+                style,
+                suggest_negative,
+                model_id: llm_model,
+                offline_fallback,
+            };
+            let result = enhance_prompt_with_sidecar(&req, paths)
+                .await
+                .context("enhancing prompt with local LLM sidecar")?;
+            let mut human = format!("Prompt: {}", result.enhanced_prompt);
+            if let Some(negative) = &result.negative_prompt {
+                human.push_str(&format!("\nNegative prompt: {negative}"));
+            }
+            if let Some(warning) = &result.warning {
+                human.push_str(&format!("\nWarning: {warning}"));
+            }
+            human.push_str(&format!("\nUsed LLM: {}", result.used_llm));
+            emit(
+                json_output,
+                "images enhance-prompt",
+                serde_json::to_value(&result).context("serializing enhanced prompt result")?,
                 human,
             )
         }
@@ -438,5 +517,122 @@ mod tests {
             "canvas.png",
         ])
         .unwrap_err();
+    }
+
+    #[test]
+    fn enhance_prompt_subcommand_parses_all_flags() {
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "enhance-prompt",
+            "Кот на подоконнике",
+            "--target-lang",
+            "ru",
+            "--style",
+            "cinematic",
+            "--suggest-negative",
+            "--llm-model",
+            "custom-model",
+            "--offline-fallback",
+        ])
+        .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command:
+                ImagesCommand::EnhancePrompt {
+                    prompt,
+                    target_lang,
+                    style,
+                    suggest_negative,
+                    llm_model,
+                    offline_fallback,
+                },
+        }) = cli.command
+        else {
+            panic!("expected an enhance-prompt command");
+        };
+        assert_eq!(prompt, "Кот на подоконнике");
+        assert_eq!(target_lang, "ru");
+        assert_eq!(style.as_deref(), Some("cinematic"));
+        assert!(suggest_negative);
+        assert_eq!(llm_model, "custom-model");
+        assert!(offline_fallback);
+
+        let defaults =
+            crate::Cli::try_parse_from(["meais", "images", "enhance-prompt", "a cat"]).unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command:
+                ImagesCommand::EnhancePrompt {
+                    target_lang,
+                    suggest_negative,
+                    llm_model,
+                    offline_fallback,
+                    ..
+                },
+        }) = defaults.command
+        else {
+            panic!("expected an enhance-prompt command");
+        };
+        assert_eq!(target_lang, "en");
+        assert_eq!(llm_model, meais_chat_engine::DEFAULT_MODEL_ID);
+        assert!(!suggest_negative);
+        assert!(!offline_fallback);
+    }
+
+    #[test]
+    fn canvas_enhance_flags_parse() {
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "canvas",
+            "A lighthouse in fog",
+            "--enhance-prompt",
+            "--enhance-target-lang",
+            "ru",
+            "--enhance-style",
+            "photorealistic",
+            "--llm-model",
+            "my-llm",
+        ])
+        .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command:
+                ImagesCommand::Canvas {
+                    enhance_prompt,
+                    enhance_target_lang,
+                    enhance_style,
+                    llm_model,
+                    execute,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("expected a canvas command");
+        };
+        assert!(enhance_prompt);
+        assert_eq!(enhance_target_lang, "ru");
+        assert_eq!(enhance_style.as_deref(), Some("photorealistic"));
+        assert_eq!(llm_model, "my-llm");
+        assert!(!execute);
+
+        let defaults =
+            crate::Cli::try_parse_from(["meais", "images", "canvas", "A lighthouse in fog"])
+                .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command:
+                ImagesCommand::Canvas {
+                    enhance_prompt,
+                    enhance_target_lang,
+                    enhance_style,
+                    llm_model,
+                    ..
+                },
+        }) = defaults.command
+        else {
+            panic!("expected a canvas command");
+        };
+        assert!(!enhance_prompt);
+        assert_eq!(enhance_target_lang, "en");
+        assert!(enhance_style.is_none());
+        assert_eq!(llm_model, meais_chat_engine::DEFAULT_MODEL_ID);
     }
 }

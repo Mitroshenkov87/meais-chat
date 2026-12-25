@@ -3705,6 +3705,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "image",
+ "meais-chat-engine",
  "meais-core",
  "serde",
  "serde_json",

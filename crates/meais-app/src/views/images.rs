@@ -223,7 +223,32 @@ fn canvas(
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(tr("Prompt")).strong().color(TEXT_PRIMARY));
                 if icon_text_button(ui, OrbIcon::Rename, tr("Improve prompt")).clicked() {
-                    state.improve_canvas_prompt(language == Language::Russian);
+                    let russian = if state.enhance_with_llm {
+                        state.enhance_target_lang.trim().eq_ignore_ascii_case("ru")
+                    } else {
+                        language == Language::Russian
+                    };
+                    state.improve_canvas_prompt(russian);
+                    if state.enhance_with_llm && state.prompt_improved {
+                        state.notice = Some(
+                            "Applied instant local polish; run `meais images enhance-prompt` for full LLM expansion"
+                                .into(),
+                        );
+                    }
+                }
+                ui.checkbox(&mut state.enhance_with_llm, "LLM");
+                if state.enhance_with_llm {
+                    ComboBox::from_id_salt("canvas-enhance-target-lang")
+                        .selected_text(state.enhance_target_lang.as_str())
+                        .show_ui(ui, |ui| {
+                            for lang in ["en", "ru", "ja", "de", "es", "fr", "zh"] {
+                                ui.selectable_value(
+                                    &mut state.enhance_target_lang,
+                                    lang.to_owned(),
+                                    lang,
+                                );
+                            }
+                        });
                 }
                 if state.prompt_improved && !state.job.prompt.trim().is_empty() {
                     ui.colored_label(SUCCESS, tr("Improved"));

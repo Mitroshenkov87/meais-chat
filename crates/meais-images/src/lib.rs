@@ -4,6 +4,10 @@ pub mod forge;
 pub mod policy;
 pub mod quality;
 
+pub use canvas::{
+    build_prompt_enhance_messages, enhance_prompt, enhance_prompt_with_client,
+    enhance_prompt_with_sidecar, PromptEnhanceLlmClient, PromptEnhanceRequest, PromptEnhanceResult,
+};
 pub use error::{ImagesError, Result};
 pub use quality::QualityPreset;
 
