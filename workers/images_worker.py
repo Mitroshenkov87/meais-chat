@@ -1528,6 +1528,34 @@ def _safetensors_metadata_only(path):
         return {}
 
 
+def _matching_directory_descriptor(candidate):
+    descriptor_path = candidate.parent / "meais-model.json"
+    if not descriptor_path.is_file():
+        return None
+    try:
+        record = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    files = record.get("files")
+    listed = (
+        {item.get("path") for item in files if isinstance(item, dict) and isinstance(item.get("path"), str)}
+        if isinstance(files, list)
+        else set()
+    )
+    if candidate.name in listed or candidate.name in {Path(name).name for name in listed}:
+        return record
+    try:
+        has_other_loras = any(
+            path.suffix.lower() == ".safetensors" and path.name != candidate.name
+            for path in candidate.parent.iterdir()
+        )
+    except OSError:
+        return None
+    return None if has_other_loras else record
+
+
 def _lora_is_nsfw(path):
     if not isinstance(path, (str, os.PathLike)) or not str(path):
         return False
@@ -1540,7 +1568,6 @@ def _lora_is_nsfw(path):
         if isinstance(meta_rating, str) and meta_rating.strip().lower() == "nsfw":
             return True
     sidecars = (
-        candidate.parent / "meais-model.json",
         Path(str(candidate) + ".meais-model.json"),
         Path(str(candidate) + ".lora.json"),
         candidate.with_suffix(".meais-model.json"),
@@ -1555,6 +1582,9 @@ def _lora_is_nsfw(path):
             continue
         if _sidecar_marks_nsfw(record):
             return True
+    directory_record = _matching_directory_descriptor(candidate)
+    if directory_record is not None and _sidecar_marks_nsfw(directory_record):
+        return True
     return re.search(r"(?<![a-z0-9])nsfw(?![a-z0-9])", candidate.name.lower()) is not None
 
 
@@ -1589,30 +1619,83 @@ def _resolve_training_content_rating(config, data, base_lora_path=None):
     return rating
 
 
+def _model_descriptor_marks_nsfw(model_dir):
+    descriptor_path = Path(model_dir) / "meais-model.json"
+    if not descriptor_path.is_file():
+        return False
+    try:
+        record = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return _sidecar_marks_nsfw(record)
+
+
+def _resolved_store_lora_is_nsfw(files):
+    for item in files or []:
+        if _lora_is_nsfw(item) or _model_descriptor_marks_nsfw(Path(item).parent):
+            return True
+    return False
+
+
+def _lora_reference_is_nsfw(value):
+    candidate = Path(value).expanduser()
+    if candidate.is_file():
+        return _lora_is_nsfw(candidate)
+    try:
+        resolved = resolve_model_files(value, (".safetensors", ".bin"))
+    except Exception:
+        resolved = []
+    if resolved:
+        return _resolved_store_lora_is_nsfw(resolved)
+    return _lora_is_nsfw(candidate)
+
+
+def _model_id_lora_is_nsfw(model_id):
+    try:
+        resolved = resolve_model_files(str(model_id), (".safetensors", ".bin"))
+    except Exception:
+        resolved = []
+    if _resolved_store_lora_is_nsfw(resolved):
+        return True
+    if resolved:
+        return False
+    return re.search(r"(?<![a-z0-9])nsfw(?![a-z0-9])", str(model_id).lower()) is not None
+
+
 def _enforce_nsfw_lora_policy(data, parameters):
     data = data if isinstance(data, dict) else {}
     parameters = parameters if isinstance(parameters, dict) else {}
     if _as_bool(_lookup_option((data, parameters), "nsfw_enabled", default=False), False):
         return
-    candidates = []
+    path_candidates = []
+    id_candidates = []
     for source in (data, parameters):
         for key in ("base_lora_path", "lora_path"):
             value = source.get(key)
             if isinstance(value, str) and value:
-                candidates.append(value)
+                path_candidates.append(value)
         entries = source.get("loras")
         if isinstance(entries, list):
             for entry in entries:
                 if isinstance(entry, str) and entry:
-                    candidates.append(entry)
+                    path_candidates.append(entry)
                 elif isinstance(entry, dict):
                     path_value = entry.get("path")
                     if isinstance(path_value, str) and path_value:
-                        candidates.append(path_value)
-    for candidate in candidates:
-        if _lora_is_nsfw(candidate):
+                        path_candidates.append(path_value)
+                    model_id = entry.get("model_id")
+                    if isinstance(model_id, str) and model_id:
+                        id_candidates.append(model_id)
+    for candidate in path_candidates:
+        if _lora_reference_is_nsfw(candidate):
             raise DomainError(
                 f"LoRA `{candidate}` is tagged nsfw and NSFW mode is off; "
+                "set nsfw_enabled=true to use NSFW-tagged LoRAs"
+            )
+    for model_id in id_candidates:
+        if _model_id_lora_is_nsfw(model_id):
+            raise DomainError(
+                f"LoRA model `{model_id}` is tagged nsfw and NSFW mode is off; "
                 "set nsfw_enabled=true to use NSFW-tagged LoRAs"
             )
 
@@ -1777,7 +1860,7 @@ def _read_merge_lora_input(path, weight, torch):
         scale = weight
         if module in alphas:
             scale *= alphas[module] / float(r)
-        if global_alpha is not None:
+        elif global_alpha is not None:
             scale *= global_alpha / (global_rank if global_rank is not None else float(r))
         prepared[module] = (factor_b @ factor_a * scale, conv_shape)
     input_rating = "nsfw" if _lora_is_nsfw(path) else "sfw"

@@ -511,5 +511,206 @@ class CheckpointRatingPersistenceTests(unittest.TestCase):
                     images_worker.train_lora("req", {"config": dict(config, nsfw_enabled=False)})
 
 
+class SidecarAndModelIdPolicyRegressionTests(unittest.TestCase):
+    def test_shared_folder_descriptor_only_applies_to_listed_or_single_lora(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / "library"
+            lib.mkdir()
+            sfw_lora = lib / "sfw_style.safetensors"
+            nsfw_lora = lib / "listed_other.safetensors"
+            sfw_lora.write_bytes(b"placeholder")
+            nsfw_lora.write_bytes(b"placeholder")
+            (lib / "meais-model.json").write_text(
+                json.dumps({
+                    "files": [{"path": "listed_other.safetensors"}],
+                    "metadata": {"content_rating": "nsfw"},
+                    "tags": ["nsfw"],
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(images_worker._lora_is_nsfw(sfw_lora))
+            self.assertTrue(images_worker._lora_is_nsfw(nsfw_lora))
+
+            # A tag on the unlisted meais-model.json alone also must not leak to sfw_style.
+            (lib / "meais-model.json").write_text(
+                json.dumps({"files": [{"path": "listed_other.safetensors"}], "tags": ["nsfw"]}),
+                encoding="utf-8",
+            )
+            self.assertFalse(images_worker._lora_is_nsfw(sfw_lora))
+
+            # Per-file sidecars remain trusted even in a multi-LoRA folder.
+            Path(str(sfw_lora) + ".meais-model.json").write_text(
+                json.dumps({"metadata": {"content_rating": "nsfw"}}), encoding="utf-8"
+            )
+            self.assertTrue(images_worker._lora_is_nsfw(sfw_lora))
+            Path(str(sfw_lora) + ".meais-model.json").unlink()
+            sfw_lora.with_suffix(".lora.json").write_text(
+                json.dumps({"content_rating": "nsfw"}), encoding="utf-8"
+            )
+            self.assertTrue(images_worker._lora_is_nsfw(sfw_lora))
+            sfw_lora.with_suffix(".lora.json").unlink()
+
+            # Single-model directory without a matching files list still trusts meais-model.json.
+            single_dir = Path(tmp) / "single"
+            single_dir.mkdir()
+            single_lora = single_dir / "solo.safetensors"
+            single_lora.write_bytes(b"placeholder")
+            (single_dir / "meais-model.json").write_text(json.dumps({"tags": ["nsfw"]}), encoding="utf-8")
+            self.assertTrue(images_worker._lora_is_nsfw(single_lora))
+
+    def test_model_id_lora_policy_checks_store_files_descriptors_and_parameters_loras(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            store_dir = tmp / "store-adapter"
+            store_dir.mkdir()
+            store_weights = store_dir / "adapter.safetensors"
+            store_weights.write_bytes(b"placeholder")
+            # Tag comes from the model directory descriptor, not the filename.
+            (store_dir / "meais-model.json").write_text(
+                json.dumps({"files": [{"path": "adapter.safetensors"}], "tags": ["nsfw"]}),
+                encoding="utf-8",
+            )
+            other_dir = tmp / "sfw-adapter"
+            other_dir.mkdir()
+            other_weights = other_dir / "adapter.safetensors"
+            other_weights.write_bytes(b"placeholder")
+
+            def fake_resolve_files(model_id, _exts):
+                if model_id == "store-adapter":
+                    return [store_weights]
+                if model_id == "sfw-adapter":
+                    return [other_weights]
+                return []
+
+            with mock.patch.object(images_worker, "resolve_model_files", side_effect=fake_resolve_files):
+                # Entry by model_id in data["loras"].
+                with self.assertRaisesRegex(DomainError, "tagged nsfw"):
+                    images_worker._canvas_model_generate(
+                        "req", {"loras": [{"model_id": "store-adapter"}]}, {}, "model"
+                    )
+                self.assertIsNone(
+                    images_worker._canvas_model_generate(
+                        "req", {"loras": [{"model_id": "store-adapter"}], "nsfw_enabled": True}, {}, "model"
+                    )
+                )
+                # Entry by model_id in parameters["loras"].
+                with self.assertRaisesRegex(DomainError, "tagged nsfw"):
+                    images_worker._canvas_model_generate(
+                        "req", {}, {"loras": [{"model_id": "store-adapter"}]}, "model"
+                    )
+                with self.assertRaisesRegex(DomainError, "tagged nsfw"):
+                    images_worker._canvas_model_generate(
+                        "req", {"loras": [{"path": str(other_weights)}]}, {"loras": [{"model_id": "store-adapter"}]}, "model"
+                    )
+                # base_lora_path / lora_path given as model ids rather than existing file paths.
+                for key in ("base_lora_path", "lora_path"):
+                    with self.subTest(key=key):
+                        with self.assertRaisesRegex(DomainError, "tagged nsfw"):
+                            images_worker._canvas_model_generate("req", {key: "store-adapter"}, {}, "model")
+                        self.assertIsNone(
+                            images_worker._canvas_model_generate(
+                                "req", {key: "store-adapter"}, {"nsfw_enabled": True}, "model"
+                            )
+                        )
+                # SFW model_id entries pass when nsfw_enabled is False.
+                self.assertIsNone(
+                    images_worker._canvas_model_generate(
+                        "req", {"loras": [{"model_id": "sfw-adapter"}], "nsfw_enabled": False}, {}, "model"
+                    )
+                )
+
+            # NSFW tag on a per-file sidecar of the resolved weights also blocks by model_id.
+            Path(str(other_weights) + ".lora.json").write_text(
+                json.dumps({"content_rating": "nsfw"}), encoding="utf-8"
+            )
+            with mock.patch.object(images_worker, "resolve_model_files", side_effect=fake_resolve_files):
+                with self.assertRaisesRegex(DomainError, "tagged nsfw"):
+                    images_worker._canvas_model_generate(
+                        "req", {"loras": [{"model_id": "sfw-adapter"}]}, {}, "model"
+                    )
+
+
+@unittest.skipUnless(HAS_TORCH_ST, "torch and safetensors are required")
+class MergeAlphaPrecedenceRegressionTests(unittest.TestCase):
+    def test_per_layer_alpha_wins_over_global_metadata_alpha_without_compounding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            r = 2
+            a1 = torch.randn(r, 6)
+            b1 = torch.randn(6, r)
+            am2 = torch.randn(r, 6)
+            bm2 = torch.randn(6, r)
+            combined = tmp / "combined.safetensors"
+            write_synthetic_lora(
+                combined,
+                {
+                    "transformer.m1.lora_A.weight": a1,
+                    "transformer.m1.lora_B.weight": b1,
+                    "transformer.m1.alpha": torch.tensor(8.0),
+                    "transformer.m2.lora_A.weight": am2,
+                    "transformer.m2.lora_B.weight": bm2,
+                },
+                {"meais.lora.alpha": "6", "meais.lora.rank": "2"},
+            )
+            # Weights 1 + 1: m1 scale must be per-layer 8/r=4 (not 4 * global 6/r=12),
+            # and m2 (no per-layer alpha) falls back to global 6/2=3.
+            plain_a = torch.randn(r, 6)
+            plain_b = torch.randn(6, r)
+            plain = tmp / "plain.safetensors"
+            write_synthetic_lora(
+                plain,
+                {"transformer.m3.lora_A.weight": plain_a, "transformer.m3.lora_B.weight": plain_b},
+            )
+            out = tmp / "merged.safetensors"
+            result = images_worker.merge_lora(
+                "req",
+                {
+                    "loras": [{"path": str(combined), "weight": 1.0}, {"path": str(plain), "weight": 1.0}],
+                    "output_path": str(out),
+                    "rank": 8,
+                    "alpha": 8,
+                },
+            )
+            state = load_file(str(out), device="cpu")
+            scale = result["alpha"] / result["rank"]
+
+            def recon(module):
+                b = state[f"transformer.{module}.lora_B.weight"].float()
+                a = state[f"transformer.{module}.lora_A.weight"].float()
+                return scale * (b @ a)
+
+            self.assertTrue(torch.allclose(recon("m1"), 4.0 * (b1 @ a1), atol=3e-2, rtol=2e-2))
+            self.assertTrue(torch.allclose(recon("m2"), 3.0 * (bm2 @ am2), atol=3e-2, rtol=2e-2))
+            self.assertTrue(torch.allclose(recon("m3"), plain_b @ plain_a, atol=3e-2, rtol=2e-2))
+
+            # Direct check of the measured 3x vs 5x scenario: layer alpha 6 on r=2 gives scale 3,
+            # global alpha 4 on r=2 would give 2 if both applied (3 * 2 = 6) or with global 2 gives 5.
+            direct_a = torch.randn(2, 4)
+            direct_b = torch.randn(4, 2)
+            direct_in = tmp / "direct.safetensors"
+            write_synthetic_lora(
+                direct_in,
+                {
+                    "transformer.md.lora_A.weight": direct_a,
+                    "transformer.md.lora_B.weight": direct_b,
+                    "transformer.md.alpha": torch.tensor(6.0),
+                },
+                {"meais.lora.alpha": "4", "meais.lora.rank": "2"},
+            )
+            out2 = tmp / "merged2.safetensors"
+            images_worker.merge_lora(
+                "req",
+                {
+                    "loras": [{"path": str(direct_in), "weight": 1.0}, {"path": str(plain), "weight": 1.0}],
+                    "output_path": str(out2),
+                    "rank": 8,
+                    "alpha": 8,
+                },
+            )
+            st2 = load_file(str(out2), device="cpu")
+            got_md = (st2["transformer.md.lora_B.weight"].float() @ st2["transformer.md.lora_A.weight"].float())
+            self.assertTrue(torch.allclose(got_md, 3.0 * (direct_b @ direct_a), atol=3e-2, rtol=2e-2))
+
+
 if __name__ == "__main__":
     unittest.main()
