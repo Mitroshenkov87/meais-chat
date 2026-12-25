@@ -20,6 +20,7 @@ use meais_books::audiobook::narration::{
 use meais_books::audiobook::russian::{
     from_plus, normalize_explicit_stress, preserve_user_stress, StressDictionary,
 };
+use meais_books::audiobook::text_prep::{prepare_chapters_with_sidecar, TextPrepOptions};
 use meais_books::audiobook::tts_worker::{TtsSynthesisRequest, TtsSynthesisResult};
 use meais_books::audiobook::voice_training::{
     is_russian_language, select_voice_tts_model, DEFAULT_ACCENTOR_MODEL, DEFAULT_RUSSIAN_TTS_MODEL,
@@ -90,8 +91,33 @@ enum BooksCommand {
         tts_model: Option<String>,
         #[arg(long, default_value = "ru")]
         language: String,
+        #[arg(long, help = "Prepare and optionally translate text before narration")]
+        prepare_llm: bool,
+        #[arg(long, help = "Source language code; defaults to automatic detection")]
+        source_lang: Option<String>,
+        #[arg(long, default_value = "ru")]
+        target_lang: String,
+        #[arg(long, default_value = meais_chat_engine::DEFAULT_MODEL_ID)]
+        llm_model: String,
         #[arg(long)]
         keep_intermediates: bool,
+    },
+    PrepareText {
+        input: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        source_lang: Option<String>,
+        #[arg(long, default_value = "ru")]
+        target_lang: String,
+        #[arg(long, default_value = meais_chat_engine::DEFAULT_MODEL_ID)]
+        llm_model: String,
+        #[arg(long)]
+        no_clean: bool,
+        #[arg(long)]
+        no_markup: bool,
+        #[arg(long, default_value_t = 2_400)]
+        max_chunk_chars: usize,
     },
     Narrate {
         #[arg(long, help = "Saved BookProject JSON path")]
@@ -151,6 +177,10 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
             reference_text,
             tts_model,
             language,
+            prepare_llm,
+            source_lang,
+            target_lang,
+            llm_model,
             keep_intermediates,
         } => {
             audiobook(
@@ -171,7 +201,38 @@ pub async fn run(args: BooksArgs, paths: &MeaisPaths, json_output: bool) -> Resu
                     reference_text,
                     tts_model,
                     language,
+                    prepare_llm,
+                    source_lang,
+                    target_lang,
+                    llm_model,
                     keep_intermediates,
+                },
+                json_output,
+            )
+            .await
+        }
+        BooksCommand::PrepareText {
+            input,
+            output,
+            source_lang,
+            target_lang,
+            llm_model,
+            no_clean,
+            no_markup,
+            max_chunk_chars,
+        } => {
+            prepare_text(
+                paths,
+                &input,
+                output.as_deref(),
+                TextPrepOptions {
+                    source_lang,
+                    target_lang,
+                    model_id: llm_model,
+                    clean_formatting: !no_clean,
+                    prepare_narration_markup: !no_markup,
+                    max_chunk_chars,
+                    ..Default::default()
                 },
                 json_output,
             )
@@ -243,6 +304,10 @@ struct AudiobookOptions {
     reference_text: Option<String>,
     tts_model: Option<String>,
     language: String,
+    prepare_llm: bool,
+    source_lang: Option<String>,
+    target_lang: String,
+    llm_model: String,
     keep_intermediates: bool,
 }
 
@@ -261,6 +326,12 @@ async fn audiobook(paths: &MeaisPaths, options: AudiobookOptions, json_output: b
     let format = parse_export_format(&options.format)?;
     let project = load_book_project(options.project.as_ref(), options.path.as_ref())?;
     project.validate().context("validating book project")?;
+    let (project, text_prep) = prepare_project_if_requested(paths, project, &options).await?;
+    let narration_language = if options.prepare_llm {
+        &options.target_lang
+    } else {
+        &options.language
+    };
     let work_root = paths
         .state()
         .join("audiobooks")
@@ -271,9 +342,9 @@ async fn audiobook(paths: &MeaisPaths, options: AudiobookOptions, json_output: b
         &voice,
         options.reference_text.clone(),
         options.tts_model.as_deref(),
-        &options.language,
+        narration_language,
         russian_stress_enabled(
-            &options.language,
+            narration_language,
             options.russian_stress,
             options.no_russian_stress,
         ),
@@ -319,9 +390,108 @@ async fn audiobook(paths: &MeaisPaths, options: AudiobookOptions, json_output: b
         "work_dir": work_root,
         "voice": voice,
         "tts_model": summary.tts_model,
-        "language": options.language,
+        "language": narration_language,
+        "text_preparation": text_prep,
     });
     emit(json_output, "books audiobook", value, human)
+}
+
+async fn prepare_project_if_requested(
+    paths: &MeaisPaths,
+    mut project: BookProject,
+    options: &AudiobookOptions,
+) -> Result<(
+    BookProject,
+    Option<meais_books::audiobook::text_prep::TextPrepReport>,
+)> {
+    if !options.prepare_llm {
+        return Ok((project, None));
+    }
+    let prep_options = TextPrepOptions {
+        source_lang: options.source_lang.clone(),
+        target_lang: options.target_lang.clone(),
+        model_id: options.llm_model.clone(),
+        ..Default::default()
+    };
+    // This awaited call stops its sidecar before run_book_narration constructs a pool.
+    let (chapters, report) = prepare_chapters_with_sidecar(&project.chapters, &prep_options, paths)
+        .await
+        .context("preparing audiobook text with the local model")?;
+    project.chapters = chapters;
+    project.metadata.language = options.target_lang.clone();
+    project.reindex();
+    project
+        .validate()
+        .context("validating locally prepared text")?;
+    Ok((project, Some(report)))
+}
+
+async fn prepare_text(
+    paths: &MeaisPaths,
+    input: &Path,
+    output: Option<&Path>,
+    options: TextPrepOptions,
+    json_output: bool,
+) -> Result<()> {
+    let project = ingest_book(input).context("ingesting text-preparation source")?;
+    project.validate().context("validating book project")?;
+    let mut project = project;
+    let (chapters, report) = prepare_chapters_with_sidecar(&project.chapters, &options, paths)
+        .await
+        .context("preparing text with the local model")?;
+    project.chapters = chapters;
+    project.metadata.language = options.target_lang.clone();
+    project.reindex();
+    let output = output.map_or_else(
+        || {
+            let mut path = input.as_os_str().to_owned();
+            path.push(".prepared.txt");
+            PathBuf::from(path)
+        },
+        Path::to_path_buf,
+    );
+    let as_json = output
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+    let bytes = if as_json {
+        serde_json::to_vec_pretty(&project).context("serializing prepared project")?
+    } else {
+        project
+            .chapters
+            .iter()
+            .map(|chapter| {
+                format!(
+                    "{}\n\n{}",
+                    chapter.title,
+                    chapter
+                        .paragraphs
+                        .iter()
+                        .map(|paragraph| paragraph.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .into_bytes()
+    };
+    tokio::fs::write(&output, bytes)
+        .await
+        .with_context(|| format!("writing prepared text to {}", output.display()))?;
+    let human = format!(
+        "Prepared: {}\nChapters: {}\nChunks: {}\nFallback chunks: {}\nWarnings: {}",
+        output.display(),
+        report.chapters_processed,
+        report.chunks_processed,
+        report.fallback_chunks,
+        report.warnings.len(),
+    );
+    emit(
+        json_output,
+        "books prepare-text",
+        json!({"output": output, "report": report}),
+        human,
+    )
 }
 
 fn audiobook_existing(options: AudiobookOptions, json_output: bool) -> Result<()> {
@@ -984,6 +1154,89 @@ fn safe_file_stem(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    #[command(name = "books")]
+    struct TestBooksCli {
+        #[command(flatten)]
+        books: BooksArgs,
+    }
+
+    #[test]
+    fn prepare_text_flags_and_audiobook_preparation_parse() {
+        let args = TestBooksCli::try_parse_from([
+            "books",
+            "prepare-text",
+            "book.epub",
+            "--output",
+            "prepared.json",
+            "--source-lang",
+            "en",
+            "--target-lang",
+            "ru",
+            "--llm-model",
+            "local-model",
+            "--no-clean",
+            "--no-markup",
+            "--max-chunk-chars",
+            "1800",
+        ])
+        .expect("text preparation command");
+        let BooksCommand::PrepareText {
+            input,
+            output,
+            source_lang,
+            target_lang,
+            llm_model,
+            no_clean,
+            no_markup,
+            max_chunk_chars,
+        } = args.books.command
+        else {
+            panic!("expected text preparation command");
+        };
+        assert_eq!(input, PathBuf::from("book.epub"));
+        assert_eq!(output, Some(PathBuf::from("prepared.json")));
+        assert_eq!(source_lang.as_deref(), Some("en"));
+        assert_eq!(target_lang, "ru");
+        assert_eq!(llm_model, "local-model");
+        assert!(no_clean && no_markup);
+        assert_eq!(max_chunk_chars, 1800);
+
+        let args = TestBooksCli::try_parse_from([
+            "books",
+            "audiobook",
+            "book.txt",
+            "--execute",
+            "--narrate",
+            "--voice",
+            "voice",
+            "--prepare-llm",
+            "--source-lang",
+            "en",
+            "--target-lang",
+            "ru",
+            "--llm-model",
+            "local-model",
+        ])
+        .expect("audiobook preparation flags");
+        let BooksCommand::Audiobook {
+            prepare_llm,
+            source_lang,
+            target_lang,
+            llm_model,
+            ..
+        } = args.books.command
+        else {
+            panic!("expected audiobook command");
+        };
+        assert!(prepare_llm);
+        assert_eq!(source_lang.as_deref(), Some("en"));
+        assert_eq!(target_lang, "ru");
+        assert_eq!(llm_model, "local-model");
+        assert_eq!(TextPrepOptions::default().max_chunk_chars, 2_400);
+    }
 
     #[test]
     fn russian_stress_defaults_on_with_opt_out_and_legacy_flag() {

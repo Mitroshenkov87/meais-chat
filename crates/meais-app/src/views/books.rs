@@ -226,6 +226,19 @@ fn audiobook(
                     }
                 });
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut state.prepare_with_llm, "Prepare text with local LLM");
+            if state.prepare_with_llm {
+                ui.label("Source");
+                ui.add(
+                    TextEdit::singleline(&mut state.prep_source_lang)
+                        .hint_text("auto")
+                        .desired_width(60.0),
+                );
+                ui.label("Target");
+                ui.add(TextEdit::singleline(&mut state.prep_target_lang).desired_width(60.0));
+            }
+        });
         if state.voices.is_empty() {
             ui.label(RichText::new(tr("Train voices in Model Forge")).color(HONEY));
         }

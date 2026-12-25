@@ -4,6 +4,7 @@ use meais_books::audiobook::assembly::AssemblySpec;
 use meais_books::audiobook::cleanup::cleanup_intermediate_files;
 use meais_books::audiobook::export_run::execute_export;
 use meais_books::audiobook::playback::PlaybackStatus;
+use meais_books::audiobook::text_prep::{prepare_chapters_with_sidecar, TextPrepOptions};
 use meais_books::audiobook::tts_worker::{
     NarrationBatchResult, NarrationProgress, NarrationQueue, Qwen3TtsAdapter,
 };
@@ -63,15 +64,76 @@ impl JobRuntime {
                 let progress_sender = sender.clone();
                 let lock = GpuLock::from_paths(&state.paths);
                 let voices = state.books.voices.clone();
+                let paths = state.paths.clone();
                 runtime.spawn(async move {
+                    let mut queue = queue;
+                    let mut chapter = chapter;
+                    let mut mapping = map_segments(&queue);
+                    match narration_text_prep(queue.jobs()) {
+                        Ok(Some(options)) => {
+                            let _ = progress_sender.send(BooksEvent::Progress(NarrationProgress {
+                                queue_id: queue.id,
+                                request_id: None,
+                                chapter_id: Some(chapter.id),
+                                paragraph_id: None,
+                                completed_requests: 0,
+                                total_requests: queue.len(),
+                                fraction: 0.0,
+                                stage: "llm-text-prep".into(),
+                                message: Some(
+                                    "Preparing text; TTS will start after the LLM stops".into(),
+                                ),
+                            }));
+                            match prepare_narration_text(&queue, chapter.clone(), &options, &paths)
+                                .await
+                            {
+                                Ok((
+                                    prepared_queue,
+                                    prepared_chapter,
+                                    prepared_mapping,
+                                    report,
+                                )) => {
+                                    queue = prepared_queue;
+                                    chapter = prepared_chapter;
+                                    mapping = prepared_mapping;
+                                    let _ = progress_sender.send(BooksEvent::Progress(
+                                        NarrationProgress {
+                                            queue_id: queue.id,
+                                            request_id: None,
+                                            chapter_id: Some(chapter.id),
+                                            paragraph_id: None,
+                                            completed_requests: 0,
+                                            total_requests: queue.len(),
+                                            fraction: 0.0,
+                                            stage: "text-prep-complete".into(),
+                                            message: Some(format!(
+                                                "Prepared {} chunks in {} · {} fallbacks retained",
+                                                report.chunks_processed,
+                                                report.chapters_processed,
+                                                report.fallback_chunks
+                                            )),
+                                        },
+                                    ));
+                                }
+                                Err(error) => {
+                                    let _ = sender.send(BooksEvent::Finished(Box::new(Err(error))));
+                                    return Ok::<(), String>(());
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = sender.send(BooksEvent::Finished(Box::new(Err(error))));
+                            return Ok::<(), String>(());
+                        }
+                    }
+                    // Text preparation has returned and stopped its sidecar. Only TTS remains.
                     let bridge = Qwen3TtsAdapter::new(
                         python_worker_spec("books_worker.py"),
                         &model_id,
                         lock,
                         0,
                     );
-                    let mut queue = queue;
-                    let mapping = map_segments(&queue);
                     for job in &mut queue.jobs_mut() {
                         if let Some(voice) =
                             voices.iter().find(|voice| voice.id == job.request.voice_id)
@@ -589,6 +651,72 @@ fn merge_chapter_audio(
     reference.channels = channels.unwrap_or(1);
     reference.sha256 = None;
     Ok(reference)
+}
+
+fn narration_text_prep<'a>(
+    jobs: impl Iterator<Item = &'a meais_books::audiobook::tts_worker::NarrationJob>,
+) -> Result<Option<TextPrepOptions>, String> {
+    let mut options = None;
+    for job in jobs {
+        let Some(encoded) = job.request.parameters.get("text_prep") else {
+            continue;
+        };
+        let decoded: TextPrepOptions =
+            serde_json::from_value(encoded.clone()).map_err(|error| error.to_string())?;
+        if options.as_ref().is_some_and(|current| current != &decoded) {
+            return Err("Narration jobs contain inconsistent text preparation settings".into());
+        }
+        options = Some(decoded);
+    }
+    Ok(options)
+}
+
+async fn prepare_narration_text(
+    queue: &NarrationQueue,
+    chapter: meais_books::audiobook::model::Chapter,
+    options: &TextPrepOptions,
+    paths: &meais_core::MeaisPaths,
+) -> Result<
+    (
+        NarrationQueue,
+        meais_books::audiobook::model::Chapter,
+        Vec<(Uuid, Uuid)>,
+        meais_books::audiobook::text_prep::TextPrepReport,
+    ),
+    String,
+> {
+    let (chapters, report) =
+        prepare_chapters_with_sidecar(std::slice::from_ref(&chapter), options, paths)
+            .await
+            .map_err(|error| format!("Local text preparation failed: {error}"))?;
+    let chapter = chapters
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Text preparation did not return a chapter".to_owned())?;
+    let mut prepared_queue = NarrationQueue::new();
+    let mut mapping = Vec::new();
+    for job in queue.jobs() {
+        let paragraph = chapter
+            .paragraphs
+            .iter()
+            .find(|paragraph| paragraph.id == job.request.paragraph_id)
+            .ok_or_else(|| "Prepared narration is missing a paragraph".to_owned())?;
+        let mut request = job.request.clone();
+        request.id = Uuid::new_v4();
+        request.text = paragraph.text.clone();
+        request.parameters.remove("text_prep");
+        mapping.push((request.id, paragraph.id));
+        prepared_queue
+            .enqueue(request)
+            .map_err(|error| error.to_string())?;
+    }
+    if report.fallback_chunks > 0 {
+        tracing::warn!(
+            fallback = report.fallback_chunks,
+            "Text preparation retained original chunks"
+        );
+    }
+    Ok((prepared_queue, chapter, mapping, report))
 }
 
 fn stop_audio_child(child: &mut Child) {

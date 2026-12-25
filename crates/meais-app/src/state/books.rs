@@ -65,6 +65,9 @@ pub struct BooksViewState {
     pub selected_voice: Option<Uuid>,
     pub apply_russian_stress: bool,
     pub normalize_text: bool,
+    pub prepare_with_llm: bool,
+    pub prep_source_lang: String,
+    pub prep_target_lang: String,
     pub narration_queue: NarrationQueue,
     pub playback: Option<PlaybackState>,
     pub playback_pending: Option<crate::jobs::PlaybackCommand>,
@@ -104,6 +107,9 @@ impl BooksViewState {
             selected_voice,
             apply_russian_stress: true,
             normalize_text: true,
+            prepare_with_llm: false,
+            prep_source_lang: String::new(),
+            prep_target_lang: "ru".into(),
             narration_queue: NarrationQueue::new(),
             playback: None,
             playback_pending: None,
@@ -259,6 +265,28 @@ impl BooksViewState {
         if count == 0 {
             self.notice = Some("No unfinished text to narrate".into());
             return;
+        }
+        if self.prepare_with_llm {
+            let source_lang = Some(self.prep_source_lang.trim())
+                .filter(|lang| !lang.is_empty())
+                .map(str::to_owned);
+            let prep = meais_books::audiobook::text_prep::TextPrepOptions {
+                source_lang,
+                target_lang: self.prep_target_lang.trim().into(),
+                ..Default::default()
+            };
+            let encoded = match serde_json::to_value(prep) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.notice = Some(error.to_string());
+                    return;
+                }
+            };
+            for job in queue.jobs_mut() {
+                job.request
+                    .parameters
+                    .insert("text_prep".into(), encoded.clone());
+            }
         }
         let chapter_id = chapter.id;
         match jobs.start_books(crate::jobs::BooksJobRequest::Narration {
