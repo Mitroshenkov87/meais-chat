@@ -8,7 +8,7 @@ use crate::icons::{icon_button_with_shortcut, OrbIcon};
 use crate::jobs::JobsState;
 use crate::shortcuts::ShortcutId;
 use crate::state::{
-    HardwareSnapshot, ImagesViewState, ModelForgeTab, RightPanelViewState, StudioTab,
+    HardwareSnapshot, ImagesViewState, LoraStudioTab, RightPanelViewState, StudioTab,
     VoiceTrainingState,
 };
 use crate::theme::{
@@ -24,7 +24,7 @@ pub fn show(
     state: &mut RightPanelViewState,
     hardware: &HardwareSnapshot,
     active_tab: StudioTab,
-    forge_tab: ModelForgeTab,
+    lora_studio_tab: LoraStudioTab,
     images: &ImagesViewState,
     voices: &VoiceTrainingState,
     installed: &[InstalledModel],
@@ -33,7 +33,7 @@ pub fn show(
     reduced_motion: bool,
     runtime: &Runtime,
 ) {
-    state.poll_hf(runtime, hf_pipeline_tag(active_tab, forge_tab));
+    state.poll_hf(runtime, hf_pipeline_tag(active_tab, lora_studio_tab));
     ui.horizontal(|ui| {
         section_header(ui, t(language, "Setup guide"), None);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -57,9 +57,17 @@ pub fn show(
             mode_controls(ui, language, state, nsfw_enabled);
             ui.add_space(SPACE_3);
             hardware_summary(ui, language, hardware);
-            if matches!(active_tab, StudioTab::CanvasStudio | StudioTab::ModelForge) {
+            if matches!(active_tab, StudioTab::CanvasStudio | StudioTab::LoraStudio) {
                 ui.add_space(SPACE_3);
-                automatic_summary(ui, language, state, active_tab, forge_tab, images, voices);
+                automatic_summary(
+                    ui,
+                    language,
+                    state,
+                    active_tab,
+                    lora_studio_tab,
+                    images,
+                    voices,
+                );
             }
             ui.add_space(SPACE_3);
             model_sources(
@@ -71,7 +79,7 @@ pub fn show(
                 jobs,
                 reduced_motion,
                 active_tab,
-                forge_tab,
+                lora_studio_tab,
             );
         });
 }
@@ -154,7 +162,7 @@ fn automatic_summary(
     language: Language,
     state: &RightPanelViewState,
     active_tab: StudioTab,
-    forge_tab: ModelForgeTab,
+    lora_studio_tab: LoraStudioTab,
     images: &ImagesViewState,
     voices: &VoiceTrainingState,
 ) {
@@ -168,7 +176,7 @@ fn automatic_summary(
             },
             Some(match active_tab {
                 StudioTab::CanvasStudio => t(language, "Canvas Studio image generation"),
-                StudioTab::ModelForge if forge_tab == ModelForgeTab::Voice => {
+                StudioTab::LoraStudio if lora_studio_tab == LoraStudioTab::Voice => {
                     t(language, "Voice training")
                 }
                 _ => t(language, "Image LoRA training"),
@@ -199,7 +207,7 @@ fn automatic_summary(
                     images.job.sampler.guidance_scale
                 ));
             }
-            StudioTab::ModelForge if forge_tab == ModelForgeTab::Image => {
+            StudioTab::LoraStudio if lora_studio_tab == LoraStudioTab::Image => {
                 ui.add(
                     Label::new(
                         RichText::new(images.training.base_model.model_id())
@@ -286,7 +294,7 @@ fn model_sources(
     jobs: &mut JobsState,
     reduced_motion: bool,
     active_tab: StudioTab,
-    forge_tab: ModelForgeTab,
+    lora_studio_tab: LoraStudioTab,
 ) {
     section_header(
         ui,
@@ -416,7 +424,7 @@ fn model_sources(
         if response.changed() {
             state.hf_query_changed();
         }
-        if let Some(tag) = hf_pipeline_tag(active_tab, forge_tab) {
+        if let Some(tag) = hf_pipeline_tag(active_tab, lora_studio_tab) {
             ui.label(
                 RichText::new(format!("{}: {tag}", t(language, "Task filter")))
                     .small()
@@ -468,11 +476,11 @@ fn model_sources(
     });
 }
 
-fn hf_pipeline_tag(active_tab: StudioTab, forge_tab: ModelForgeTab) -> Option<&'static str> {
+fn hf_pipeline_tag(active_tab: StudioTab, lora_studio_tab: LoraStudioTab) -> Option<&'static str> {
     match active_tab {
         StudioTab::CanvasStudio => Some("text-to-image"),
-        StudioTab::ModelForge if forge_tab == ModelForgeTab::Voice => Some("text-to-speech"),
-        StudioTab::ModelForge => Some("text-to-image"),
+        StudioTab::LoraStudio if lora_studio_tab == LoraStudioTab::Voice => Some("text-to-speech"),
+        StudioTab::LoraStudio => Some("text-to-image"),
         StudioTab::Chat | StudioTab::Books => Some("text-generation"),
         _ => None,
     }

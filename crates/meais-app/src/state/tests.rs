@@ -73,7 +73,7 @@ fn viewer_scan_and_inspection_decode_off_the_calling_thread() {
 }
 
 #[test]
-fn forge_dataset_scan_updates_state_after_background_completion() {
+fn lora_studio_dataset_scan_updates_state_after_background_completion() {
     let directory = tempfile::tempdir().expect("temp dir");
     for index in 0..5u8 {
         let image = image::RgbaImage::from_pixel(96, 96, image::Rgba([index * 40, 120, 200, 255]));
@@ -84,8 +84,8 @@ fn forge_dataset_scan_updates_state_after_background_completion() {
 
     let mut images = ImagesViewState::default();
     images.training.dataset_mode = meais_images::forge::DatasetMode::Expert;
-    images.set_forge_dataset_root(directory.path().to_path_buf());
-    images.scan_forge_dataset();
+    images.set_lora_studio_dataset_root(directory.path().to_path_buf());
+    images.scan_lora_studio_dataset();
     assert!(images.dataset_scanning);
     assert!(images.dataset.is_none());
 
@@ -222,7 +222,7 @@ fn viewer_actions_queue_live_jobs() {
     state.start_enlarge(&mut jobs);
     assert_eq!(
         state.notice.as_deref(),
-        Some("A ViewCraft job is already running")
+        Some("A Viewer job is already running")
     );
     if let Some(crate::jobs::ViewerJobRequest::Enlarge(request)) = jobs.viewer.pending.take() {
         assert_eq!(request.output_path, enlarge_out);
@@ -324,14 +324,14 @@ fn canvas_plan_preview_states_no_image_was_generated() {
 }
 
 #[test]
-fn forge_output_folder_defaults_to_standard_library_and_resets_from_custom() {
+fn lora_studio_output_folder_defaults_to_standard_library_and_resets_from_custom() {
     use meais_core::MeaisPaths;
 
     let directory = tempfile::tempdir().expect("temp dir");
     let paths = MeaisPaths::from_home(directory.path().join("home"));
     let mut state = super::ImagesViewState::default();
     state.training.output_directory.clear();
-    state.ensure_forge_storage(&paths);
+    state.ensure_lora_studio_storage(&paths);
     assert_eq!(
         state.training.output_directory,
         paths.models().join("loras")

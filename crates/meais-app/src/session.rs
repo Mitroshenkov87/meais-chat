@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::i18n::Language;
 use crate::jobs::DownloadFormState;
-use crate::state::{AppState, BooksMode, ModelForgeTab, QualityPreset, StudioTab};
+use crate::state::{AppState, BooksMode, LoraStudioTab, QualityPreset, StudioTab};
 
 const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 const SNAPSHOT_POLL: Duration = Duration::from_secs(1);
@@ -104,7 +104,7 @@ pub struct BooksSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagesSnapshot {
-    pub forge_tab: ModelForgeTab,
+    pub lora_studio_tab: LoraStudioTab,
     #[serde(default)]
     pub merge: crate::state::LoraMergeState,
     pub job: CanvasJobSpec,
@@ -237,7 +237,7 @@ impl SessionSnapshot {
                 manuscript_output: state.books.manuscript_output.clone(),
             },
             images: ImagesSnapshot {
-                forge_tab: state.images.forge_tab,
+                lora_studio_tab: state.images.lora_studio_tab,
                 merge: state.images.merge.clone(),
                 job: state.images.job.clone(),
                 seed_input: state.images.seed_input.clone(),
@@ -372,7 +372,7 @@ impl SessionSnapshot {
         state.books.manuscript_format = self.books.manuscript_format;
         state.books.manuscript_output = self.books.manuscript_output;
 
-        state.images.forge_tab = self.images.forge_tab;
+        state.images.lora_studio_tab = self.images.lora_studio_tab;
         state.images.merge = self.images.merge;
         state.images.job = self.images.job;
         state.images.seed_input = self.images.seed_input;
@@ -693,7 +693,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let paths = meais_core::MeaisPaths::from_home(directory.path());
         let mut state = AppState::new(paths);
-        state.active_tab = StudioTab::ModelForge;
+        state.active_tab = StudioTab::LoraStudio;
         state.chat.composer = "Draft text".into();
         state.settings.language = Language::Russian;
         state.images.training.model_age = Some(18);
@@ -707,7 +707,7 @@ mod tests {
             .expect("decode session");
         restored.apply(&mut state).expect("apply session");
 
-        assert_eq!(state.active_tab, StudioTab::ModelForge);
+        assert_eq!(state.active_tab, StudioTab::LoraStudio);
         assert_eq!(state.chat.composer, "Draft text");
         assert_eq!(state.settings.language, Language::Russian);
         assert_eq!(state.images.training.model_age, Some(18));
@@ -763,14 +763,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_studio_tab_aliases_and_new_names_round_trip() {
+    fn canonical_studio_tab_names_round_trip() {
         for (token, expected) in [
-            ("image-lora", ModelForgeTab::Image),
-            ("image_lora", ModelForgeTab::Image),
-            ("voices", ModelForgeTab::Voice),
-            ("voice_lora", ModelForgeTab::Voice),
+            ("image", LoraStudioTab::Image),
+            ("voice", LoraStudioTab::Voice),
         ] {
-            let parsed: ModelForgeTab =
+            let parsed: LoraStudioTab =
                 serde_json::from_value(serde_json::Value::String(token.into())).unwrap();
             assert_eq!(parsed, expected);
         }
@@ -778,11 +776,20 @@ mod tests {
             meais_core::MeaisPaths::from_home("/tmp/meais-alias-test"),
         )))
         .unwrap();
-        snapshot["active_tab"] = serde_json::json!("model-forge");
-        snapshot["images"]["forge_tab"] = serde_json::json!("voices");
+        snapshot["active_tab"] = serde_json::json!("lora_studio");
+        snapshot["images"]["lora_studio_tab"] = serde_json::json!("voice");
         let snapshot: SessionSnapshot = serde_json::from_value(snapshot).unwrap();
-        assert_eq!(snapshot.active_tab, StudioTab::ModelForge);
-        assert_eq!(snapshot.images.forge_tab, ModelForgeTab::Voice);
+        assert_eq!(snapshot.active_tab, StudioTab::LoraStudio);
+        assert_eq!(snapshot.images.lora_studio_tab, LoraStudioTab::Voice);
+
+        for retired_name in ["model-forge", "model_forge"] {
+            let mut snapshot = serde_json::to_value(SessionSnapshot::capture(&AppState::new(
+                meais_core::MeaisPaths::from_home("/tmp/meais-retired-name-test"),
+            )))
+            .unwrap();
+            snapshot["active_tab"] = serde_json::json!(retired_name);
+            assert!(serde_json::from_value::<SessionSnapshot>(snapshot).is_err());
+        }
     }
 
     #[test]

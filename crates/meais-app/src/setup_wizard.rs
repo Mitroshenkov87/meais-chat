@@ -20,7 +20,7 @@ use crate::i18n::{t, Language};
 use crate::jobs::JobsState;
 use crate::python_setup::PythonWizardState;
 use crate::state::{
-    AppState, BackgroundTask, HardwareSnapshot, ModelForgeTab, Overlay, StudioTab, TaskPoll,
+    AppState, BackgroundTask, HardwareSnapshot, LoraStudioTab, Overlay, StudioTab, TaskPoll,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,8 +68,8 @@ pub enum WizardExample {
     Chat,
     Books,
     Canvas,
-    ModelForge,
-    Dubbing,
+    LoraStudio,
+    DubStudio,
     Viewer,
 }
 
@@ -78,8 +78,8 @@ impl WizardExample {
         Self::Chat,
         Self::Books,
         Self::Canvas,
-        Self::ModelForge,
-        Self::Dubbing,
+        Self::LoraStudio,
+        Self::DubStudio,
         Self::Viewer,
     ];
 
@@ -88,11 +88,11 @@ impl WizardExample {
             "chat" => Ok(Self::Chat),
             "books" => Ok(Self::Books),
             "canvas" => Ok(Self::Canvas),
-            "forge" | "model-forge" => Ok(Self::ModelForge),
-            "dubbing" => Ok(Self::Dubbing),
+            "lora-studio" => Ok(Self::LoraStudio),
+            "dub-studio" => Ok(Self::DubStudio),
             "viewer" => Ok(Self::Viewer),
             _ => Err(format!(
-                "Unknown example `{value}`; expected chat, books, canvas, forge, dubbing, or viewer"
+                "Unknown example `{value}`; expected chat, books, canvas, lora-studio, dub-studio, or viewer"
             )),
         }
     }
@@ -102,8 +102,8 @@ impl WizardExample {
             Self::Chat => "chat",
             Self::Books => "books",
             Self::Canvas => "canvas",
-            Self::ModelForge => "forge",
-            Self::Dubbing => "dubbing",
+            Self::LoraStudio => "lora-studio",
+            Self::DubStudio => "dub-studio",
             Self::Viewer => "viewer",
         }
     }
@@ -113,8 +113,8 @@ impl WizardExample {
             Self::Chat => StudioTab::Chat,
             Self::Books => StudioTab::Books,
             Self::Canvas => StudioTab::CanvasStudio,
-            Self::ModelForge => StudioTab::ModelForge,
-            Self::Dubbing => StudioTab::Dubbing,
+            Self::LoraStudio => StudioTab::LoraStudio,
+            Self::DubStudio => StudioTab::DubStudio,
             Self::Viewer => StudioTab::Viewer,
         }
     }
@@ -444,8 +444,8 @@ impl AppState {
                     .into(),
                 );
             }
-            WizardExample::ModelForge => {
-                self.images.forge_tab = ModelForgeTab::Image;
+            WizardExample::LoraStudio => {
+                self.images.lora_studio_tab = LoraStudioTab::Image;
                 self.images.training.mode = meais_images::forge::LoraTrainingMode::New;
                 self.images.training.adult_context = meais_images::policy::AdultContext::General;
                 self.images.model_age_input = "18".into();
@@ -454,7 +454,7 @@ impl AppState {
                     t(language, "Choose and scan a dataset, review Model age, then validate. Training was not started; NSFW modes still require Model age 18 or more.").into(),
                 );
             }
-            WizardExample::Dubbing => {
+            WizardExample::DubStudio => {
                 self.dubbing.notice = Some(
                     t(language, "Choose an existing video, create a job plan, and inspect the stages. No pipeline was started.").into(),
                 );
@@ -703,9 +703,9 @@ mod tests {
         let (_directory, paths) = paths();
         let mut state = AppState::new(paths);
         state
-            .open_wizard_example(WizardExample::ModelForge)
+            .open_wizard_example(WizardExample::LoraStudio)
             .expect("open example");
-        assert_eq!(state.active_tab, StudioTab::ModelForge);
+        assert_eq!(state.active_tab, StudioTab::LoraStudio);
         assert_eq!(state.images.training.model_age, Some(18));
         assert_eq!(
             state.images.training.adult_context,

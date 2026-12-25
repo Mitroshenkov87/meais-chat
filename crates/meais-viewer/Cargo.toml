@@ -1,6 +1,6 @@
 [package]
 name = "meais-viewer"
-description = "ViewCraft fast image viewing, batch conversion, and restoration worker bridges for MEAIS Chat"
+description = "Viewer fast image viewing, batch conversion, and restoration worker bridges for MEAIS Chat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

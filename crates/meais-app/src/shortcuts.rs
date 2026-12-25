@@ -9,8 +9,8 @@ pub enum ShortcutId {
     StudioChat,
     StudioBooks,
     StudioCanvas,
-    StudioForge,
-    StudioDubbing,
+    StudioLoraStudio,
+    StudioDubStudio,
     StudioViewer,
     Models,
     Settings,
@@ -72,14 +72,14 @@ pub const SHORTCUTS: &[Shortcut] = &[
         Modifiers::CTRL,
     ),
     Shortcut::new(
-        ShortcutId::StudioForge,
+        ShortcutId::StudioLoraStudio,
         "Ctrl+4",
         "Open LoRA Studio",
         Some(Key::Num4),
         Modifiers::CTRL,
     ),
     Shortcut::new(
-        ShortcutId::StudioDubbing,
+        ShortcutId::StudioDubStudio,
         "Ctrl+5",
         "Open Dub Studio",
         Some(Key::Num5),
@@ -162,8 +162,8 @@ pub fn studio_shortcut(tab: StudioTab) -> ShortcutId {
         StudioTab::Chat => ShortcutId::StudioChat,
         StudioTab::Books => ShortcutId::StudioBooks,
         StudioTab::CanvasStudio => ShortcutId::StudioCanvas,
-        StudioTab::ModelForge => ShortcutId::StudioForge,
-        StudioTab::Dubbing => ShortcutId::StudioDubbing,
+        StudioTab::LoraStudio => ShortcutId::StudioLoraStudio,
+        StudioTab::DubStudio => ShortcutId::StudioDubStudio,
         StudioTab::Viewer => ShortcutId::StudioViewer,
     }
 }

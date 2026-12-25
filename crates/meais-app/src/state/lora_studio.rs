@@ -50,11 +50,10 @@ use super::{BackgroundTask, TaskPoll};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ModelForgeTab {
+pub enum LoraStudioTab {
     #[serde(alias = "canvas")]
     #[serde(alias = "image-lora", alias = "image_lora")]
     Image,
-    #[serde(alias = "voices")]
     #[serde(alias = "voice_lora")]
     Voice,
 }
@@ -185,7 +184,7 @@ impl Default for AutoDatasetState {
 }
 
 pub struct ImagesViewState {
-    pub forge_tab: ModelForgeTab,
+    pub lora_studio_tab: LoraStudioTab,
     pub auto_dataset: AutoDatasetState,
     pub merge: LoraMergeState,
     pub job: CanvasJobSpec,
@@ -210,9 +209,9 @@ pub struct ImagesViewState {
     pub dataset_scanning: bool,
     pub lora_name: String,
     pub lora_description: String,
-    pub forge_output_picker_open: bool,
-    pub forge_dataset_picker_open: bool,
-    pub forge_quality: QualityPreset,
+    pub lora_studio_output_picker_open: bool,
+    pub lora_studio_dataset_picker_open: bool,
+    pub lora_studio_quality: QualityPreset,
     pub canvas_quality: QualityPreset,
     pub lora_library: Vec<LoraLibraryEntry>,
     pub prompt_improved: bool,
@@ -239,7 +238,7 @@ impl Default for ImagesViewState {
             .unwrap_or_default();
         let model_age_input_value = training.model_age;
         Self {
-            forge_tab: ModelForgeTab::Image,
+            lora_studio_tab: LoraStudioTab::Image,
             auto_dataset: AutoDatasetState::default(),
             merge: LoraMergeState::default(),
             job,
@@ -264,9 +263,9 @@ impl Default for ImagesViewState {
             dataset_scanning: false,
             lora_name: String::new(),
             lora_description: String::new(),
-            forge_output_picker_open: false,
-            forge_dataset_picker_open: false,
-            forge_quality: QualityPreset::default(),
+            lora_studio_output_picker_open: false,
+            lora_studio_dataset_picker_open: false,
+            lora_studio_quality: QualityPreset::default(),
             canvas_quality: QualityPreset::default(),
             lora_library: Vec::new(),
             prompt_improved: false,
@@ -282,7 +281,7 @@ impl Default for ImagesViewState {
 }
 
 impl ImagesViewState {
-    pub fn ensure_forge_storage(&mut self, paths: &MeaisPaths) {
+    pub fn ensure_lora_studio_storage(&mut self, paths: &MeaisPaths) {
         if self.training.output_directory.as_os_str().is_empty() {
             self.training.output_directory = standard_lora_dir_for(paths);
         }
@@ -304,7 +303,7 @@ impl ImagesViewState {
         }
     }
 
-    pub fn sync_forge_identity(&mut self) {
+    pub fn sync_lora_studio_identity(&mut self) {
         self.training.lora_name = if self.lora_name.trim().is_empty() {
             "LoRA".to_owned()
         } else {
@@ -330,8 +329,8 @@ impl ImagesViewState {
         capacity
     }
 
-    pub fn apply_forge_quality(&mut self, preset: QualityPreset) {
-        self.forge_quality = preset;
+    pub fn apply_lora_studio_quality(&mut self, preset: QualityPreset) {
+        self.lora_studio_quality = preset;
         let capacity = self.hardware_capacity();
         let dataset_size = self.dataset.as_ref().map(|dataset| dataset.entries.len());
         preset.apply_lora(&mut self.training, capacity, dataset_size);
@@ -536,7 +535,7 @@ impl ImagesViewState {
         self.notice = Some(format!("Canvas source set to {}", path.display()));
     }
 
-    pub fn set_forge_dataset_root(&mut self, root: PathBuf) {
+    pub fn set_lora_studio_dataset_root(&mut self, root: PathBuf) {
         if self.training.dataset_root != root {
             self.dataset = None;
             self.captions = None;
@@ -658,7 +657,7 @@ impl ImagesViewState {
         self.auto_dataset.caption_saved = vec![false; report.items.len()];
         self.auto_dataset.caption_errors = vec![None; report.items.len()];
         self.auto_dataset.error = None;
-        self.set_forge_dataset_root(report.output_dir.clone());
+        self.set_lora_studio_dataset_root(report.output_dir.clone());
         self.auto_dataset.notice = Some(format!(
             "Dataset ready: {} accepted, {} rejected; training dataset path updated",
             report.accepted_count, report.rejected_count
@@ -677,7 +676,7 @@ impl ImagesViewState {
         if dir.as_os_str().is_empty() {
             return;
         }
-        self.set_forge_dataset_root(dir.clone());
+        self.set_lora_studio_dataset_root(dir.clone());
         self.auto_dataset.notice = Some(format!("Training dataset set to {}", dir.display()));
     }
 
@@ -814,7 +813,7 @@ impl ImagesViewState {
         self.prompt_task.is_some()
     }
 
-    pub fn scan_forge_dataset(&mut self) {
+    pub fn scan_lora_studio_dataset(&mut self) {
         let root = self.training.dataset_root.clone();
         let mode = self.training.dataset_mode;
         self.dataset_scan_root = root.clone();
@@ -824,7 +823,7 @@ impl ImagesViewState {
         }));
     }
 
-    pub fn scan_forge_dataset_blocking(&mut self) {
+    pub fn scan_lora_studio_dataset_blocking(&mut self) {
         self.dataset_scan_task = None;
         self.dataset_scanning = false;
         let result = scan_dataset(&self.training.dataset_root, self.training.dataset_mode)
@@ -858,8 +857,8 @@ impl ImagesViewState {
                 self.captions = Some(CaptionQueue::from_dataset(&dataset));
                 self.notice = Some(format!("Scanned {} dataset images", dataset.entries.len()));
                 self.dataset = Some(dataset);
-                if self.forge_quality == QualityPreset::Optimal {
-                    self.apply_forge_quality(QualityPreset::Optimal);
+                if self.lora_studio_quality == QualityPreset::Optimal {
+                    self.apply_lora_studio_quality(QualityPreset::Optimal);
                 }
             }
             Err(error) => {
@@ -870,7 +869,7 @@ impl ImagesViewState {
         }
     }
 
-    pub fn has_forge_dataset(&self) -> bool {
+    pub fn has_lora_studio_dataset(&self) -> bool {
         self.dataset.as_ref().is_some_and(|dataset| {
             dataset.root == self.training.dataset_root && !dataset.entries.is_empty()
         })
@@ -897,7 +896,8 @@ impl ImagesViewState {
     }
 
     pub fn training_validation_error(&self) -> Option<String> {
-        if self.training.mode == LoraTrainingMode::MakeUncensored && !self.has_forge_dataset() {
+        if self.training.mode == LoraTrainingMode::MakeUncensored && !self.has_lora_studio_dataset()
+        {
             return Some("Make uncensored requires a scanned dataset containing images".into());
         }
         self.training
@@ -928,7 +928,7 @@ impl ImagesViewState {
 
     pub fn prepare_training_job(&mut self) -> Option<TrainingJob> {
         self.set_nsfw_enabled(self.training.nsfw_enabled);
-        self.sync_forge_identity();
+        self.sync_lora_studio_identity();
         if !self.training.nsfw_enabled && self.training.adult_context != AdultContext::General {
             self.validation_attempted = true;
             return None;

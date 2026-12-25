@@ -116,8 +116,8 @@ impl MeaisApp {
                 ShortcutId::StudioChat
                 | ShortcutId::StudioBooks
                 | ShortcutId::StudioCanvas
-                | ShortcutId::StudioForge
-                | ShortcutId::StudioDubbing
+                | ShortcutId::StudioLoraStudio
+                | ShortcutId::StudioDubStudio
                 | ShortcutId::StudioViewer => {
                     let index = SHORTCUTS
                         .iter()
@@ -339,7 +339,7 @@ impl MeaisApp {
                     &mut self.state.right_panel,
                     &self.state.hardware,
                     self.state.active_tab,
-                    self.state.images.forge_tab,
+                    self.state.images.lora_studio_tab,
                     &self.state.images,
                     &self.state.voices,
                     &self.state.models.installed,
@@ -560,8 +560,8 @@ impl MeaisApp {
                             self.state.dispatch(command);
                         }
                     }
-                    StudioTab::ModelForge => {
-                        let output = views::images::show_forge(
+                    StudioTab::LoraStudio => {
+                        let output = views::images::show_lora_studio(
                             ui,
                             self.state.settings.language,
                             &mut self.state.images,
@@ -582,7 +582,7 @@ impl MeaisApp {
                             self.state.books.voices.push(profile);
                         }
                     }
-                    StudioTab::Dubbing => views::dubbing::show(
+                    StudioTab::DubStudio => views::dubbing::show(
                         ui,
                         self.state.settings.language,
                         &mut self.state.dubbing,
@@ -1159,8 +1159,8 @@ fn tab_icon(tab: StudioTab) -> OrbIcon {
         StudioTab::Chat => OrbIcon::Chat,
         StudioTab::Books => OrbIcon::Books,
         StudioTab::CanvasStudio => OrbIcon::Images,
-        StudioTab::ModelForge => OrbIcon::Forge,
-        StudioTab::Dubbing => OrbIcon::Dubbing,
+        StudioTab::LoraStudio => OrbIcon::LoraStudio,
+        StudioTab::DubStudio => OrbIcon::Dubbing,
         StudioTab::Viewer => OrbIcon::Viewer,
     }
 }

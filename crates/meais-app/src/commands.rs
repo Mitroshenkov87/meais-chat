@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::i18n::{message, t, Language};
 use crate::shortcuts::ShortcutId;
-use crate::state::{AppState, ChatControl, ModelForgeTab, Overlay, StudioTab};
+use crate::state::{AppState, ChatControl, LoraStudioTab, Overlay, StudioTab};
 use crate::ui::JobProgress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +190,7 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
                 ));
             }
         }
-        StudioTab::ModelForge if state.images.forge_tab == ModelForgeTab::Image => {
+        StudioTab::LoraStudio if state.images.lora_studio_tab == LoraStudioTab::Image => {
             if is_running(state.jobs.lora.progress.as_ref()) {
                 commands.push(Command::new(
                     AppAction::CancelLora,
@@ -203,11 +203,11 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
                     AppAction::StartLora,
                     "Start LoRA training",
                     "Current studio",
-                    "train forge job",
+                    "train LoRA Studio job",
                 ));
             }
         }
-        StudioTab::ModelForge => {
+        StudioTab::LoraStudio => {
             if is_running(state.jobs.voice.progress.as_ref()) {
                 commands.push(Command::new(
                     AppAction::CancelVoice,
@@ -224,7 +224,7 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
                 ));
             }
         }
-        StudioTab::Dubbing => {
+        StudioTab::DubStudio => {
             if is_running(state.jobs.dubbing.progress.as_ref()) {
                 commands.push(Command::new(
                     AppAction::CancelDubbing,
@@ -484,10 +484,10 @@ impl AppState {
                     .unwrap_or_default();
                 self.images.sync_model_age_input();
                 if !self.images.training.dataset_root.as_os_str().is_empty() {
-                    self.images.scan_forge_dataset_blocking();
+                    self.images.scan_lora_studio_dataset_blocking();
                 }
                 let id = self.start_lora_training()?.to_string();
-                self.active_tab = StudioTab::ModelForge;
+                self.active_tab = StudioTab::LoraStudio;
                 Ok(id)
             }
             "voice" => {
@@ -505,13 +505,13 @@ impl AppState {
                     .as_ref()
                     .map(|progress| progress.id.clone())
                     .ok_or_else(|| "Voice training was not accepted".to_owned())?;
-                self.active_tab = StudioTab::ModelForge;
-                self.images.forge_tab = ModelForgeTab::Voice;
+                self.active_tab = StudioTab::LoraStudio;
+                self.images.lora_studio_tab = LoraStudioTab::Voice;
                 Ok(id)
             }
             "dubbing" => {
                 if is_running(self.jobs.dubbing.progress.as_ref()) {
-                    return Err("Dubbing is already running".into());
+                    return Err("Dub Studio is already running".into());
                 }
                 let parameters: crate::jobs::DubbingJobParameters = parse_job_parameters(&entry)?;
                 self.dubbing.checkpoint_path =
@@ -523,12 +523,12 @@ impl AppState {
                         .dubbing
                         .notice
                         .clone()
-                        .unwrap_or_else(|| "Dubbing checkpoint could not be loaded".into()));
+                        .unwrap_or_else(|| "Dub Studio checkpoint could not be loaded".into()));
                 }
                 let id = uuid::Uuid::new_v4();
                 self.jobs
                     .start_dubbing(PathBuf::from(self.dubbing.checkpoint_path.trim()), id)?;
-                self.active_tab = StudioTab::Dubbing;
+                self.active_tab = StudioTab::DubStudio;
                 Ok(id.to_string())
             }
             "export" => {
@@ -667,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn model_forge_retry_uses_the_existing_age_validation() {
+    fn lora_studio_retry_uses_the_existing_age_validation() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let paths = meais_core::MeaisPaths::from_home(directory.path());
         let mut state = AppState::new(paths);

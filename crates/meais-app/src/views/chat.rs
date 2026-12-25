@@ -387,7 +387,7 @@ pub fn show(
                     }
                     ui.add(
                         TextEdit::singleline(&mut state.viewer_asset_path)
-                            .hint_text(tr("Image path for ViewCraft"))
+                            .hint_text(tr("Image path for Viewer"))
                             .desired_width(ui.available_width()),
                     );
                 });

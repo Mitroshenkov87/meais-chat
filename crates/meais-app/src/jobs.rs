@@ -437,7 +437,7 @@ impl JobsState {
             .as_ref()
             .is_some_and(JobProgress::is_running)
         {
-            return Err("A ViewCraft job is already running".into());
+            return Err("A Viewer job is already running".into());
         }
         if let ViewerJobRequest::Batch(plan) = &request {
             if plan.config.dry_run {
@@ -448,16 +448,16 @@ impl JobsState {
             }
         }
         let title = match &request {
-            ViewerJobRequest::Enlarge(_) => "ViewCraft enlarge",
-            ViewerJobRequest::Clarity(_) => "ViewCraft Clarity",
-            ViewerJobRequest::Batch(_) => "ViewCraft batch convert",
+            ViewerJobRequest::Enlarge(_) => "Viewer enlarge",
+            ViewerJobRequest::Clarity(_) => "Viewer Clarity",
+            ViewerJobRequest::Batch(_) => "Viewer batch convert",
         };
         let id = Uuid::new_v4().to_string();
         self.viewer.cancellation = Some(DubbingCancellationToken::new());
         self.viewer.progress = Some(JobProgress::start_with_id(
             &id,
             title,
-            "Waiting for the ViewCraft runtime",
+            "Waiting for the Viewer runtime",
             Instant::now(),
         ));
         self.viewer.pending = Some(request);
@@ -480,14 +480,14 @@ impl JobsState {
             .as_ref()
             .is_some_and(JobProgress::is_running)
         {
-            return Err("A BookCraft narration or assembly job is already running".into());
+            return Err("A Books narration or assembly job is already running".into());
         }
         let (title, step) = match &request {
             BooksJobRequest::Narration { queue, .. } => {
                 if queue.is_empty() {
                     return Err("The narration queue is empty".into());
                 }
-                ("BookCraft narration", "Waiting for the narration worker")
+                ("Books narration", "Waiting for the narration worker")
             }
             BooksJobRequest::Assemble(plan) => {
                 if plan.items.is_empty() {
@@ -499,12 +499,9 @@ impl JobsState {
                     .as_ref()
                     .is_some_and(JobProgress::is_running)
                 {
-                    return Err("Wait for the ViewCraft GPU job to finish".into());
+                    return Err("Wait for the Viewer GPU job to finish".into());
                 }
-                (
-                    "BookCraft audiobook assembly",
-                    "Waiting for the audio runtime",
-                )
+                ("Books audiobook assembly", "Waiting for the audio runtime")
             }
         };
         let id = Uuid::new_v4().to_string();
@@ -541,7 +538,7 @@ impl JobsState {
         self.dubbing.cancellation = Some(cancellation);
         self.dubbing.progress = Some(JobProgress::start_with_id(
             job_id.to_string(),
-            "Dubbing pipeline",
+            "Dub Studio pipeline",
             "Loading the checkpoint",
             Instant::now(),
         ));

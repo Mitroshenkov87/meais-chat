@@ -349,7 +349,7 @@ mod smoke_tests {
             for expert_mode in [false, true] {
                 state.right_panel.manual_settings = expert_mode;
                 for tab in StudioTab::ALL {
-                    if matches!(tab, StudioTab::CanvasStudio | StudioTab::ModelForge) {
+                    if matches!(tab, StudioTab::CanvasStudio | StudioTab::LoraStudio) {
                         continue;
                     }
                     state.active_tab = tab;
@@ -374,7 +374,7 @@ mod smoke_tests {
                                 &mut state.quality_preset,
                                 expert_mode,
                             ),
-                            StudioTab::Dubbing => super::dubbing::show(
+                            StudioTab::DubStudio => super::dubbing::show(
                                 ui,
                                 language,
                                 &mut state.dubbing,
@@ -394,7 +394,7 @@ mod smoke_tests {
                                 &mut state.quality_preset,
                                 expert_mode,
                             ),
-                            StudioTab::CanvasStudio | StudioTab::ModelForge => {}
+                            StudioTab::CanvasStudio | StudioTab::LoraStudio => {}
                         });
                     }
                 }

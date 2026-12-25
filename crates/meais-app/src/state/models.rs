@@ -26,7 +26,7 @@ use super::{BackgroundTask, TaskPoll};
 pub enum AutomaticTask {
     Canvas,
     ImageLora,
-    Voices,
+    VoiceLora,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

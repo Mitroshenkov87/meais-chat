@@ -7,8 +7,8 @@ The `meais` binary controls local MEAIS workflows and a running MEAIS Chat GUI. 
 ```bash
 meais gui open chat
 meais gui open viewer --path ~/Pictures
-meais gui open forge --path ./dataset
-meais gui open dubbing --path ./input.mkv
+meais gui open lora-studio --path ./dataset
+meais gui open dub-studio --path ./input.mkv
 meais gui status
 meais gui actions
 meais gui action new-chat
@@ -18,7 +18,7 @@ meais gui action toggle-left-panel
 meais gui action toggle-right-panel
 meais gui action open-command-palette
 meais gui action show-shortcuts
-meais gui action validate-forge
+meais gui action validate-lora-studio
 meais gui action start-training
 meais gui action cancel-job <id>
 meais gui action retry-job <id>
@@ -39,8 +39,8 @@ meais gui action wizard-download-ffmpeg
 meais gui action wizard-example chat
 meais gui action wizard-example books
 meais gui action wizard-example canvas
-meais gui action wizard-example forge
-meais gui action wizard-example dubbing
+meais gui action wizard-example lora-studio
+meais gui action wizard-example dub-studio
 meais gui action wizard-example viewer
 meais gui notify "Export complete"
 meais gui notify "Export failed" --error
@@ -59,7 +59,7 @@ meais gui quit
 
 `gui status` reports the current screen, panels, interface language, reduced-motion setting, autosave status, setup wizard state and plan, toasts, jobs, job history count, and selected paths. `gui set language en|ru` selects English or Russian, and `gui action toggle-language` switches between them. The choice is stored in the autosaved settings snapshot. `start-training` runs the same validation as the LoRA Studio button; restricted LoRA training is refused unless Model age is at least 18. Screenshots use egui's viewport screenshot support and return an error when the window backend does not provide an image.
 
-The chosen UI tab name is **Dub Studio** in English and Russian. Rust retains the `meais-dubbing` library and `dubbing` job identifiers so call sites do not need compatibility shims.
+The six canonical GUI tabs are Chat (`StudioTab::Chat`), Books (`StudioTab::Books`), Canvas Studio (`StudioTab::CanvasStudio`), LoRA Studio (`StudioTab::LoraStudio`), Dub Studio (`StudioTab::DubStudio`), and Viewer (`StudioTab::Viewer`). English and Russian UI labels use these names. See [`NAMING.md`](NAMING.md) for subtitles, control/session IDs, and crate mappings. Rust retains the `meais-dubbing` library and `dubbing` job identifiers for the underlying pipeline rather than as tab names.
 
 ## Session autosave and restore
 
@@ -91,7 +91,7 @@ meais gui action wizard-skip
 meais gui action wizard-finish
 meais gui action wizard-download-model <model-id>
 meais gui action wizard-download-ffmpeg
-meais gui action wizard-example <chat|books|canvas|forge|dubbing|viewer>
+meais gui action wizard-example <chat|books|canvas|lora-studio|dub-studio|viewer>
 ```
 
 The wizard opens automatically when `<data>/setup/wizard.json` is absent. Skip and Finish persist `skipped` and `completed` outcomes respectively; Theme & Settings can reopen the wizard without deleting that marker. `setup reset` removes the marker and its backup so the next GUI launch counts as a first run. All three `setup` subcommands work without a running GUI.
@@ -144,7 +144,7 @@ meais models list --json
 
 Each installed-model record retains its existing fields and adds `vram_fit` (`fits`, `tight`, or `too large`) and the probed `vram_gib`. The fit calculation is shared with the GUI model cards.
 
-## Images Canvas
+## Canvas Studio
 
 ```sh
 # Validate and print the job plan (default; no GPU or model download).
@@ -160,13 +160,13 @@ written beneath `canvas-output/`. The worker may require an installed model and 
 ## Auto-Dataset Wizard
 
 ```sh
-# Validate and print the forgecraft.forge.prepare_dataset request (default dry run).
+# Validate and print the internal RPC command `forgecraft.forge.prepare_dataset` request (default dry run).
 meais images prepare-dataset --input ./raw-photos --output ./prepared --trigger sks
 # Prepare with a size preset; Expert/NSFW caption routing is explicitly opt-in.
 meais images prepare-dataset --input ./raw-photos --output ./prepared --trigger sks --resolution 768 --nsfw --execute
 ```
 
-The input folder must exist and the trigger token is required. `--resolution` accepts `512`, `768` (default), or `1024`; omitting `--execute` performs no preparation. With `--execute`, the `forgecraft.forge.prepare_dataset` worker scans, resizes, captions, and screens photos and returns the quality and rejection summary, report path, and per-image results. Use `--json` for machine-readable output. In **LoRA Studio → Image LoRA**, the same wizard accepts a raw photo folder and preset, inherits the unified Expert sidebar `nsfw_enabled` choice, and polls the worker asynchronously. It displays accepted/rejected quality counts (blurry, duplicate, low-resolution, corrupt, outlier-face), and caption clothing counts when NSFW is enabled. Captions are editable and saved to the reported `.txt` file. Successful preparation fills the training dataset path; **Use training dataset** also provides a one-click handoff.
+The input folder must exist and the trigger token is required. `--resolution` accepts `512`, `768` (default), or `1024`; omitting `--execute` performs no preparation. With `--execute`, the internal RPC command `forgecraft.forge.prepare_dataset` scans, resizes, captions, and screens photos and returns the quality and rejection summary, report path, and per-image results. Use `--json` for machine-readable output. In **LoRA Studio → Image LoRA**, the same wizard accepts a raw photo folder and preset, inherits the unified Expert sidebar `nsfw_enabled` choice, and polls the worker asynchronously. It displays accepted/rejected quality counts (blurry, duplicate, low-resolution, corrupt, outlier-face), and caption clothing counts when NSFW is enabled. Captions are editable and saved to the reported `.txt` file. Successful preparation fills the training dataset path; **Use training dataset** also provides a one-click handoff.
 
 ## Merge LoRA
 

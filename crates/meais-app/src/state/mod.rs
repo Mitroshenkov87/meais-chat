@@ -1,7 +1,7 @@
 mod app;
 mod books;
 mod chat;
-mod forge;
+mod lora_studio;
 mod models;
 mod viewer;
 
@@ -14,9 +14,9 @@ pub use app::{
 };
 pub use books::{BooksMode, BooksViewState, DubbingViewState};
 pub use chat::{ChatControl, ChatSendRequest, ChatViewState};
-pub use forge::{
+pub use lora_studio::{
     default_auto_dataset_output_dir, default_base_model_id, AutoDatasetState, ImagesViewState,
-    LoraMergeEntryState, LoraMergeState, ModelForgeTab, VoiceTrainingState,
+    LoraMergeEntryState, LoraMergeState, LoraStudioTab, VoiceTrainingState,
 };
 pub use models::{AutomaticTask, ModelsViewState, RightPanelViewState};
 pub use viewer::ViewerViewState;

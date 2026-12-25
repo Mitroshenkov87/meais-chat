@@ -205,7 +205,7 @@ impl BooksViewState {
 
     fn start_narration(&mut self, jobs: &mut crate::jobs::JobsState, resume: bool) {
         if jobs.books.is_running() {
-            self.notice = Some("A BookCraft narration or assembly job is already running".into());
+            self.notice = Some("A Books narration or assembly job is already running".into());
             return;
         }
         if self.selected_voice.is_none() {
@@ -321,7 +321,7 @@ impl BooksViewState {
 
     pub fn start_assembly(&mut self, jobs: &mut crate::jobs::JobsState) {
         if jobs.books.is_running() {
-            self.notice = Some("A BookCraft narration or assembly job is already running".into());
+            self.notice = Some("A Books narration or assembly job is already running".into());
             return;
         }
         let Some(book) = &self.book else {
@@ -785,7 +785,7 @@ impl DubbingViewState {
         };
         self.persist_checkpoint()
             .and_then(|checkpoint| jobs.start_dubbing(checkpoint, job_id))?;
-        self.notice = Some("Dubbing pipeline started".into());
+        self.notice = Some("Dub Studio pipeline started".into());
         Ok(job_id.to_string())
     }
 
@@ -864,7 +864,7 @@ mod live_execution_tests {
         state.start_assembly(&mut jobs);
         assert_eq!(
             state.notice.as_deref(),
-            Some("A BookCraft narration or assembly job is already running")
+            Some("A Books narration or assembly job is already running")
         );
         jobs.cancel_books();
         assert!(jobs

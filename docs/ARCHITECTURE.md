@@ -17,10 +17,10 @@ meais-chat/
 └── crates/
     ├── meais-core/            # Integrated meais-common internals (paths, MDL, GPU lock, worker protocol, provenance, license gate, theme)
     ├── meais-chat-engine/     # Local llama-server sidecar, streaming inference, chat store, cross-tab dispatch
-    ├── meais-books/           # BookCraft: audiobook production + Plotweaver drafting
-    ├── meais-images/          # ForgeCraft: Canvas generation/editing + LoRA Studio LoRA training
+    ├── meais-books/           # Books: audiobook production + Plotweaver drafting
+    ├── meais-images/          # Canvas Studio generation/editing + LoRA Studio adapter training
     ├── meais-dubbing/         # Dub Studio: end-to-end local video dubbing pipeline
-    ├── meais-viewer/          # ViewCraft: ImageGlass-style viewer, batch converter, Enlarge/Clarity hooks
+    ├── meais-viewer/          # Viewer: ImageGlass-style viewer, batch converter, Enlarge/Clarity hooks
     ├── meais-app/             # Unified eframe/egui desktop shell (6 tabs + GPU/worker bar + MDL manager)
     └── meais-cli/             # Unified clap CLI with --json output and selftest
 ```

@@ -334,9 +334,9 @@ impl JobRuntime {
             }
         }
         if disconnected && !finished {
-            history_error = Some("The BookCraft worker disconnected".into());
+            history_error = Some("The Books worker disconnected".into());
             if let Some(progress) = state.jobs.books.progress.as_mut() {
-                progress.fail("The BookCraft worker disconnected", Instant::now());
+                progress.fail("The Books worker disconnected", Instant::now());
             }
         }
         if finished || disconnected {

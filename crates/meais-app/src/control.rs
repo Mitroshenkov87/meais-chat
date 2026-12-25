@@ -21,7 +21,7 @@ use crate::commands::AppAction;
 use crate::i18n::Language;
 use crate::setup_wizard::WizardExample;
 use crate::shell::MeaisApp;
-use crate::state::{AppState, BooksMode, ModelForgeTab, Overlay, StudioTab};
+use crate::state::{AppState, BooksMode, LoraStudioTab, Overlay, StudioTab};
 use crate::ui::{JobProgress, ToastKind};
 
 pub struct PendingControl {
@@ -293,15 +293,17 @@ fn open_screen(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
                 app.state.images.use_canvas_source(PathBuf::from(path));
             }
         }
-        "forge" => {
-            app.state.select_tab(StudioTab::ModelForge);
-            app.state.images.forge_tab = ModelForgeTab::Image;
+        "lora-studio" => {
+            app.state.select_tab(StudioTab::LoraStudio);
+            app.state.images.lora_studio_tab = LoraStudioTab::Image;
             if let Some(path) = path {
-                app.state.images.set_forge_dataset_root(PathBuf::from(path));
+                app.state
+                    .images
+                    .set_lora_studio_dataset_root(PathBuf::from(path));
             }
         }
-        "dubbing" => {
-            app.state.select_tab(StudioTab::Dubbing);
+        "dub-studio" => {
+            app.state.select_tab(StudioTab::DubStudio);
             if let Some(path) = path {
                 app.state.dubbing.set_input_path(PathBuf::from(path));
             }
@@ -335,7 +337,7 @@ fn open_screen(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
         }
         _ => {
             return Err(format!(
-                "Unknown screen `{screen}`; expected chat, books, canvas, forge, dubbing, viewer, models, jobs, settings, or setup-wizard"
+                "Unknown screen `{screen}`; expected chat, books, canvas, lora-studio, dub-studio, viewer, models, jobs, settings, or setup-wizard"
             ));
         }
     }
@@ -403,11 +405,11 @@ fn status(app: &MeaisApp) -> Value {
             "books_source": state.books.source_path,
             "books_project": state.books.plot_path,
             "canvas_source": state.images.job.source_image,
-            "forge_dataset": state.images.training.dataset_root,
-            "forge_output": state.images.training.output_directory,
-            "dubbing_input": state.dubbing.input_path,
-            "dubbing_output": state.dubbing.output_path,
-            "dubbing_checkpoint": state.dubbing.checkpoint_path,
+            "lora_studio_dataset": state.images.training.dataset_root,
+            "lora_studio_output": state.images.training.output_directory,
+            "dub_studio_input": state.dubbing.input_path,
+            "dub_studio_output": state.dubbing.output_path,
+            "dub_studio_checkpoint": state.dubbing.checkpoint_path,
             "viewer_folder": state.viewer.folder_path,
             "viewer_image": state.viewer.selected_path(),
             "models_directory": state.paths.models(),
@@ -420,8 +422,8 @@ fn tab_name(tab: StudioTab) -> &'static str {
         StudioTab::Chat => "chat",
         StudioTab::Books => "books",
         StudioTab::CanvasStudio => "canvas",
-        StudioTab::ModelForge => "forge",
-        StudioTab::Dubbing => "dubbing",
+        StudioTab::LoraStudio => "lora-studio",
+        StudioTab::DubStudio => "dub-studio",
         StudioTab::Viewer => "viewer",
     }
 }
@@ -445,11 +447,11 @@ fn tabs_status(state: &AppState) -> Value {
         .progress
         .as_ref()
         .is_some_and(JobProgress::is_running);
-    let voices_tab_active =
-        state.active_tab == StudioTab::ModelForge && state.images.forge_tab == ModelForgeTab::Voice;
-    let forge_tab = match state.images.forge_tab {
-        ModelForgeTab::Image => "image-lora",
-        ModelForgeTab::Voice => "voices",
+    let voice_lora_active = state.active_tab == StudioTab::LoraStudio
+        && state.images.lora_studio_tab == LoraStudioTab::Voice;
+    let lora_studio_tab = match state.images.lora_studio_tab {
+        LoraStudioTab::Image => "image-lora",
+        LoraStudioTab::Voice => "voice-lora",
     };
     let active_downloads = state
         .jobs
@@ -480,9 +482,9 @@ fn tabs_status(state: &AppState) -> Value {
             "lora_running": progress_running(state.jobs.lora.progress.as_ref()),
             "notice": state.images.notice,
         },
-        "forge": {
-            "active": state.active_tab == StudioTab::ModelForge,
-            "subtab": forge_tab,
+        "lora-studio": {
+            "active": state.active_tab == StudioTab::LoraStudio,
+            "subtab": lora_studio_tab,
             "dataset_root": state.images.training.dataset_root,
             "output_dir": state.images.training.output_directory,
             "dataset_images": state.images.dataset.as_ref().map(|dataset| dataset.entries.len()),
@@ -507,8 +509,8 @@ fn tabs_status(state: &AppState) -> Value {
             "job_id": progress_id(state.jobs.books.progress.as_ref()),
             "notice": books.notice,
         },
-        "voices": {
-            "active": voices_tab_active && state.overlay.is_none(),
+        "voice-lora": {
+            "active": voice_lora_active && state.overlay.is_none(),
             "voice_name": state.voices.config.voice_name,
             "dataset_dir": state.voices.config.dataset_dir,
             "dataset_exists": state.voices.config.dataset_dir.exists(),
@@ -523,8 +525,8 @@ fn tabs_status(state: &AppState) -> Value {
             "error": state.voices.error,
             "notice": state.voices.notice,
         },
-        "dubbing": {
-            "active": state.active_tab == StudioTab::Dubbing,
+        "dub-studio": {
+            "active": state.active_tab == StudioTab::DubStudio,
             "input_path": state.dubbing.input_path,
             "output_path": state.dubbing.output_path,
             "source_language": state.dubbing.source_language,
@@ -611,8 +613,8 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         description: "Cancel a running GUI job",
     },
     ActionSpec {
-        name: "validate-forge",
-        usage: "validate-forge",
+        name: "validate-lora-studio",
+        usage: "validate-lora-studio",
         description: "Validate LoRA Studio training settings",
     },
     ActionSpec {
@@ -623,7 +625,8 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
     ActionSpec {
         name: "start-voice-training",
         usage: "start-voice-training",
-        description: "Start voice training on the Voices tab, auto-preparing the dataset if needed",
+        description:
+            "Start voice training on the Voice LoRA tab, auto-preparing the dataset if needed",
     },
     ActionSpec {
         name: "start-narration",
@@ -639,7 +642,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
     ActionSpec {
         name: "start-dubbing",
         usage: "start-dubbing",
-        description: "Start movie dubbing with the current Dubbing tab inputs",
+        description: "Start movie dubbing with the current Dub Studio tab inputs",
     },
     ActionSpec {
         name: "refresh-models",
@@ -723,7 +726,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
     },
     ActionSpec {
         name: "wizard-example",
-        usage: "wizard-example <chat|books|canvas|forge|dubbing|viewer>",
+        usage: "wizard-example <chat|books|canvas|lora-studio|dub-studio|viewer>",
         description: "Finish setup and open a safe local example",
     },
 ];
@@ -737,7 +740,7 @@ enum NamedAction {
     ExportProject(Option<PathBuf>),
     RetryJob(String),
     CancelJob(String),
-    ValidateForge,
+    ValidateLoraStudio,
     StartTraining,
     StartVoiceTraining,
     StartNarration,
@@ -781,7 +784,7 @@ fn parse_action(name: &str, args: &[String]) -> Result<NamedAction, String> {
             _ => Err("Action `export-project` accepts at most one non-empty path".into()),
         },
         "show-shortcuts" => no_args(NamedAction::App(AppAction::ShowShortcuts)),
-        "validate-forge" => no_args(NamedAction::ValidateForge),
+        "validate-lora-studio" => no_args(NamedAction::ValidateLoraStudio),
         "start-training" => no_args(NamedAction::StartTraining),
         "start-voice-training" => no_args(NamedAction::StartVoiceTraining),
         "start-narration" => no_args(NamedAction::StartNarration),
@@ -870,7 +873,7 @@ fn run_named_action(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
                 Err(format!("Job is unknown or not running: {id}"))
             }
         }
-        NamedAction::ValidateForge => {
+        NamedAction::ValidateLoraStudio => {
             app.state.images.validate_training();
             let rows = meais_images::forge::forge_validation_rows(
                 &app.state.images.training,
@@ -994,8 +997,8 @@ fn fail_with_voice_error(state: &mut AppState, message: String) -> Result<Value,
 }
 
 fn start_voice_training(state: &mut AppState, name: &str) -> Result<Value, String> {
-    state.select_tab(StudioTab::ModelForge);
-    state.images.forge_tab = ModelForgeTab::Voice;
+    state.select_tab(StudioTab::LoraStudio);
+    state.images.lora_studio_tab = LoraStudioTab::Voice;
     if progress_running(state.jobs.voice.progress.as_ref()) {
         return fail_with_voice_error(state, "Voice training is already running".into());
     }
@@ -1008,13 +1011,13 @@ fn start_voice_training(state: &mut AppState, name: &str) -> Result<Value, Strin
     if state.voices.config.voice_name.trim().is_empty() {
         return fail_with_voice_error(
             state,
-            "Voice training requires a voice name in the Voices tab".into(),
+            "Voice training requires a voice name in the Voice LoRA tab".into(),
         );
     }
     if state.voices.config.dataset_dir.as_os_str().is_empty() {
         return fail_with_voice_error(
             state,
-            "Voice training requires a dataset folder or audio file in the Voices tab".into(),
+            "Voice training requires a dataset folder or audio file in the Voice LoRA tab".into(),
         );
     }
     if !state.voices.config.dataset_dir.exists() {
@@ -1050,7 +1053,7 @@ fn start_narration(state: &mut AppState, name: &str) -> Result<Value, String> {
     state.select_tab(StudioTab::Books);
     state.books.mode = BooksMode::Audiobook;
     if state.jobs.books.is_running() {
-        return Err("A BookCraft narration or assembly job is already running".into());
+        return Err("A Books narration or assembly job is already running".into());
     }
     if state.books.selected_voice.is_none() {
         return Err("Create a voice profile before queuing narration".into());
@@ -1081,7 +1084,7 @@ fn export_audiobook(state: &mut AppState, name: &str) -> Result<Value, String> {
     state.select_tab(StudioTab::Books);
     state.books.mode = BooksMode::Audiobook;
     if state.jobs.books.is_running() {
-        return Err("A BookCraft narration or assembly job is already running".into());
+        return Err("A Books narration or assembly job is already running".into());
     }
     let Some(book) = &state.books.book else {
         return Err("Load a book before assembling the audiobook".into());
@@ -1111,7 +1114,7 @@ fn export_audiobook(state: &mut AppState, name: &str) -> Result<Value, String> {
 }
 
 fn start_dubbing(state: &mut AppState, name: &str) -> Result<Value, String> {
-    state.select_tab(StudioTab::Dubbing);
+    state.select_tab(StudioTab::DubStudio);
     let job_id = state
         .dubbing
         .start_pipeline(&mut state.jobs)
@@ -1363,8 +1366,8 @@ mod tests {
         let error = start_voice_training(&mut state, "start-voice-training")
             .expect_err("voice name required");
         assert!(error.contains("voice name"), "{error}");
-        assert_eq!(state.active_tab, StudioTab::ModelForge);
-        assert_eq!(state.images.forge_tab, ModelForgeTab::Voice);
+        assert_eq!(state.active_tab, StudioTab::LoraStudio);
+        assert_eq!(state.images.lora_studio_tab, LoraStudioTab::Voice);
         assert!(state.voices.error.is_some());
 
         state.voices.config.voice_name = "Narrator".into();
@@ -1406,7 +1409,7 @@ mod tests {
 
         let error = start_dubbing(&mut state, "start-dubbing").expect_err("empty dubbing input");
         assert!(!error.is_empty());
-        assert_eq!(state.active_tab, StudioTab::Dubbing);
+        assert_eq!(state.active_tab, StudioTab::DubStudio);
         assert!(state.dubbing.notice.is_some());
 
         let error = download_model(&mut state, "download-model", "not-a-bundled-model")
@@ -1427,14 +1430,20 @@ mod tests {
         let state = AppState::new(MeaisPaths::from_home(temp.path()));
         let tabs = tabs_status(&state);
         for tab in [
-            "chat", "images", "forge", "books", "voices", "dubbing", "models",
+            "chat",
+            "images",
+            "lora-studio",
+            "books",
+            "voice-lora",
+            "dub-studio",
+            "models",
         ] {
             assert!(
                 tabs.get(tab).is_some_and(Value::is_object),
                 "missing tab `{tab}`"
             );
         }
-        assert_eq!(tabs["voices"]["active"], json!(false));
+        assert_eq!(tabs["voice-lora"]["active"], json!(false));
         assert_eq!(tabs["books"]["has_book"], json!(false));
         assert_eq!(tabs["models"]["installed_count"], json!(0));
     }

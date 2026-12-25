@@ -197,9 +197,9 @@ impl Default for ViewerHandoffDispatcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewerOpenSource {
-    BookCraft,
-    ForgeCraftImages,
-    MovieDubber,
+    Books,
+    CanvasStudio,
+    DubStudio,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,7 +243,7 @@ impl ViewerOpenRequest {
     pub fn from_dispatch(source: ViewerOpenSource, dispatch: CrossTabDispatch) -> Result<Self> {
         if dispatch.target != CrossTabTarget::Viewer {
             return Err(ViewerError::Handoff(
-                "the dispatch is not addressed to ViewCraft".into(),
+                "the dispatch is not addressed to Viewer".into(),
             ));
         }
         let CrossTabCommand::OpenInViewer { asset_path } = dispatch.command else {
@@ -343,12 +343,12 @@ mod tests {
     #[test]
     fn results_from_other_tabs_round_trip_open_in_viewer() {
         let dispatcher = CrossTabDispatcher::new();
-        let request = open_result_image(ViewerOpenSource::ForgeCraftImages, "canvas.png")
+        let request = open_result_image(ViewerOpenSource::CanvasStudio, "canvas.png")
             .expect("open request")
             .with_provenance_id("record-id");
         request.dispatch(&dispatcher).expect("dispatch");
         let received = dispatcher.try_next().expect("dispatch");
-        let open = ViewerOpenRequest::from_dispatch(ViewerOpenSource::ForgeCraftImages, received)
+        let open = ViewerOpenRequest::from_dispatch(ViewerOpenSource::CanvasStudio, received)
             .expect("open command");
         assert_eq!(open.asset_path, std::path::PathBuf::from("canvas.png"));
         assert_eq!(open.provenance_id.as_deref(), Some("record-id"));

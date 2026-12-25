@@ -15,7 +15,7 @@ pub enum OrbIcon {
     Chat,
     Books,
     Images,
-    Forge,
+    LoraStudio,
     Dubbing,
     Viewer,
     Models,
@@ -119,7 +119,7 @@ pub fn paint_icon_tinted(
                 accent_stroke,
             );
         }
-        OrbIcon::Forge => {
+        OrbIcon::LoraStudio => {
             painter.line(
                 vec![
                     point(-0.8, -0.62),

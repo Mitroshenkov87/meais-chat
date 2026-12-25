@@ -439,7 +439,7 @@ impl JobRuntime {
         };
         let models_root = state.paths.models().to_path_buf();
         let mut spec = python_worker_spec("books_worker.py");
-        spec.tab = "images/forge/voices".into();
+        spec.tab = "lora-studio/voice-lora".into();
         spec.model_id = Some(request.config.base_model_id.clone());
         spec.requires_gpu = true;
         spec.vram_mb = 12_288;
@@ -801,7 +801,7 @@ impl JobRuntime {
                                 let completion_notice = job
                                     .record(meais_dubbing::PipelineStage::MuxMkv)
                                     .and_then(|record| record.message.clone())
-                                    .unwrap_or_else(|| "Dubbing pipeline completed".into());
+                                    .unwrap_or_else(|| "Dub Studio pipeline completed".into());
                                 history_outputs = vec![job.config.output_path.clone()];
                                 state.dubbing.state = Some(job);
                                 state.dubbing.notice = Some(completion_notice);
@@ -809,7 +809,7 @@ impl JobRuntime {
                                     progress.set_step("Dubbed video saved");
                                     progress.complete(Instant::now());
                                 }
-                                state.success_toast("Dubbing pipeline completed");
+                                state.success_toast("Dub Studio pipeline completed");
                             }
                             Err(error) => {
                                 if !error.to_ascii_lowercase().contains("cancel") {
@@ -1062,9 +1062,9 @@ impl JobRuntime {
             }
         }
         if disconnected && !finished {
-            history_error = Some("The ViewCraft worker disconnected".into());
+            history_error = Some("The Viewer worker disconnected".into());
             if let Some(progress) = state.jobs.viewer.progress.as_mut() {
-                progress.fail("The ViewCraft worker disconnected", Instant::now());
+                progress.fail("The Viewer worker disconnected", Instant::now());
             }
         }
         if finished || disconnected {

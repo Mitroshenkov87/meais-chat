@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use super::models::AutomaticApplyKey;
 use super::{
     AutomaticTask, BooksMode, BooksViewState, ChatViewState, DubbingViewState, ImagesViewState,
-    ModelForgeTab, ModelsViewState, RightPanelViewState, ViewerViewState, VoiceTrainingState,
+    LoraStudioTab, ModelsViewState, RightPanelViewState, ViewerViewState, VoiceTrainingState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,9 +42,8 @@ pub enum StudioTab {
     Chat,
     Books,
     CanvasStudio,
-    #[serde(alias = "model-forge", alias = "model_forge")]
-    ModelForge,
-    Dubbing,
+    LoraStudio,
+    DubStudio,
     Viewer,
 }
 
@@ -53,8 +52,8 @@ impl StudioTab {
         Self::Chat,
         Self::Books,
         Self::CanvasStudio,
-        Self::ModelForge,
-        Self::Dubbing,
+        Self::LoraStudio,
+        Self::DubStudio,
         Self::Viewer,
     ];
 
@@ -65,8 +64,8 @@ impl StudioTab {
                 Self::Chat => "Chat",
                 Self::Books => "Books",
                 Self::CanvasStudio => "Canvas Studio",
-                Self::ModelForge => "LoRA Studio",
-                Self::Dubbing => "Dub Studio",
+                Self::LoraStudio => "LoRA Studio",
+                Self::DubStudio => "Dub Studio",
                 Self::Viewer => "Viewer",
             },
         )
@@ -77,11 +76,11 @@ impl StudioTab {
             language,
             match self {
                 Self::Chat => "MEAIS Chat · local conversations",
-                Self::Books => "BookCraft · narration and drafting",
-                Self::CanvasStudio => "ForgeCraft · image generation",
-                Self::ModelForge => "LoRA Studio · image and voice adapters",
-                Self::Dubbing => "Dub Studio · resumable local pipelines",
-                Self::Viewer => "ViewCraft · inspection and restoration",
+                Self::Books => "Books · narration and drafting",
+                Self::CanvasStudio => "Canvas Studio · image generation",
+                Self::LoraStudio => "LoRA Studio · image and voice adapters",
+                Self::DubStudio => "Dub Studio · resumable local pipelines",
+                Self::Viewer => "Viewer · inspection and restoration",
             },
         )
     }
@@ -91,8 +90,8 @@ impl StudioTab {
             Self::Chat => 1,
             Self::Books => 2,
             Self::CanvasStudio => 3,
-            Self::ModelForge => 4,
-            Self::Dubbing => 5,
+            Self::LoraStudio => 4,
+            Self::DubStudio => 5,
             Self::Viewer => 6,
         }
     }
@@ -447,9 +446,9 @@ impl AppState {
         }
         let task = match self.active_tab {
             StudioTab::CanvasStudio => AutomaticTask::Canvas,
-            StudioTab::ModelForge => match self.images.forge_tab {
-                ModelForgeTab::Image => AutomaticTask::ImageLora,
-                ModelForgeTab::Voice => AutomaticTask::Voices,
+            StudioTab::LoraStudio => match self.images.lora_studio_tab {
+                LoraStudioTab::Image => AutomaticTask::ImageLora,
+                LoraStudioTab::Voice => AutomaticTask::VoiceLora,
             },
             _ => return,
         };
@@ -469,7 +468,9 @@ impl AppState {
                 .dataset
                 .as_ref()
                 .map(|dataset| dataset.entries.len()),
-            AutomaticTask::Voices if !self.voices.clips.is_empty() => Some(self.voices.clips.len()),
+            AutomaticTask::VoiceLora if !self.voices.clips.is_empty() => {
+                Some(self.voices.clips.len())
+            }
             _ => None,
         };
         let key = AutomaticApplyKey {
@@ -528,7 +529,7 @@ impl AppState {
                     .training
                     .apply_automatic_preset(preset.steps, preset.learning_rate);
             }
-            AutomaticTask::Voices => {
+            AutomaticTask::VoiceLora => {
                 let preset = voice_preset(capacity.tier());
                 self.right_panel.automatic_reason = preset.reason.clone();
                 self.right_panel.automatic_precision = "adapter precision".into();
@@ -780,9 +781,9 @@ impl AppState {
                 caption,
                 asset_path,
             } => {
-                self.images.forge_tab = ModelForgeTab::Image;
+                self.images.lora_studio_tab = LoraStudioTab::Image;
                 self.images.incoming_caption = Some((caption, asset_path));
-                self.active_tab = StudioTab::ModelForge;
+                self.active_tab = StudioTab::LoraStudio;
             }
             CrossTabCommand::SendToDubbingTranslate {
                 text,
@@ -792,7 +793,7 @@ impl AppState {
                 self.dubbing.source_language = source_language.unwrap_or_default();
                 self.dubbing.target_language = target_language;
                 self.dubbing.apply_incoming_translation(&text);
-                self.active_tab = StudioTab::Dubbing;
+                self.active_tab = StudioTab::DubStudio;
             }
             CrossTabCommand::OpenInViewer { asset_path } => {
                 self.viewer.open_asset(&asset_path);
@@ -822,10 +823,10 @@ impl AppState {
             }
             meais_viewer::ViewerHandoffTarget::Dubbing => {
                 self.dubbing.input_path = handoff.asset_path.to_string_lossy().into_owned();
-                self.active_tab = StudioTab::Dubbing;
+                self.active_tab = StudioTab::DubStudio;
             }
         }
-        self.toast("ViewCraft handoff received");
+        self.toast("Viewer handoff received");
     }
 }
 
@@ -836,10 +837,10 @@ trait DispatchTargetTitle {
 impl DispatchTargetTitle for CrossTabDispatch {
     fn target_title(&self) -> &'static str {
         match self.target {
-            meais_chat_engine::CrossTabTarget::Books => "BookCraft",
-            meais_chat_engine::CrossTabTarget::Images => "ForgeCraft",
+            meais_chat_engine::CrossTabTarget::Books => "Books",
+            meais_chat_engine::CrossTabTarget::Images => "Canvas Studio",
             meais_chat_engine::CrossTabTarget::Dubbing => "Dub Studio",
-            meais_chat_engine::CrossTabTarget::Viewer => "ViewCraft",
+            meais_chat_engine::CrossTabTarget::Viewer => "Viewer",
         }
     }
 }

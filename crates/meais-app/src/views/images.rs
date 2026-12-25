@@ -13,7 +13,7 @@ use meais_viewer::handoff::ViewerHandoff;
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_button, icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
-use crate::state::{CrossTabQueue, ImagesViewState, ModelForgeTab, VoiceTrainingState};
+use crate::state::{CrossTabQueue, ImagesViewState, LoraStudioTab, VoiceTrainingState};
 use crate::theme::{
     page_header, pill, section_header, show_card, CANVAS, ERROR, HONEY, HONEY_HOVER, SPACE_2,
     SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
@@ -26,7 +26,7 @@ use crate::ui::{
 use crate::views::{notice, path_editor};
 
 #[derive(Default)]
-pub struct ForgeOutput {
+pub struct LoraStudioOutput {
     pub command: Option<CrossTabCommand>,
     pub registered_voice: Option<VoiceProfile>,
 }
@@ -100,7 +100,7 @@ pub fn show_canvas(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn show_forge(
+pub fn show_lora_studio(
     ui: &mut egui::Ui,
     language: Language,
     state: &mut ImagesViewState,
@@ -112,18 +112,18 @@ pub fn show_forge(
     reduced_motion: bool,
     runtime: &tokio::runtime::Runtime,
     nsfw_enabled: bool,
-) -> ForgeOutput {
+) -> LoraStudioOutput {
     state.set_nsfw_enabled(nsfw_enabled);
-    let mut output = ForgeOutput::default();
-    let (title, subtitle) = match state.forge_tab {
-        ModelForgeTab::Image => (
+    let mut output = LoraStudioOutput::default();
+    let (title, subtitle) = match state.lora_studio_tab {
+        LoraStudioTab::Image => (
             t(language, "Image LoRA"),
             t(
                 language,
                 "Character, style and merger tools with optimal defaults",
             ),
         ),
-        ModelForgeTab::Voice => (
+        LoraStudioTab::Voice => (
             t(language, "Voice LoRA"),
             t(language, "Voice preparation and adapter training"),
         ),
@@ -132,23 +132,23 @@ pub fn show_forge(
     ui.add_space(SPACE_3);
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(
-            &mut state.forge_tab,
-            ModelForgeTab::Image,
+            &mut state.lora_studio_tab,
+            LoraStudioTab::Image,
             t(language, "Image LoRA"),
         );
         ui.selectable_value(
-            &mut state.forge_tab,
-            ModelForgeTab::Voice,
+            &mut state.lora_studio_tab,
+            LoraStudioTab::Voice,
             t(language, "Voice LoRA"),
         );
     });
     ui.add_space(SPACE_3);
-    match state.forge_tab {
-        ModelForgeTab::Image => {
-            state.ensure_forge_storage(paths);
+    match state.lora_studio_tab {
+        LoraStudioTab::Image => {
+            state.ensure_lora_studio_storage(paths);
             super::auto_dataset::show(ui, language, state, paths, runtime);
             let mut action = None;
-            forge(
+            lora_studio(
                 ui,
                 language,
                 state,
@@ -165,13 +165,13 @@ pub fn show_forge(
             notice(ui, language, &state.notice);
             if let Some(action) = action {
                 match action {
-                    ForgeAction::Scan => state.scan_forge_dataset(),
-                    ForgeAction::DatasetDrop(selection) => {
+                    LoraStudioAction::Scan => state.scan_lora_studio_dataset(),
+                    LoraStudioAction::DatasetDrop(selection) => {
                         let notice =
                             drop_notice(language, &selection, t(language, "dataset folder"));
                         if let Some(path) = selection.path {
-                            state.set_forge_dataset_root(path);
-                            state.scan_forge_dataset();
+                            state.set_lora_studio_dataset_root(path);
+                            state.scan_lora_studio_dataset();
                         }
                         if let Some(outcome) = state.notice.take() {
                             state.notice = Some(format!("{notice} · {outcome}"));
@@ -179,20 +179,20 @@ pub fn show_forge(
                             state.notice = Some(notice);
                         }
                     }
-                    ForgeAction::InspectSource => state.inspect_training_source(),
-                    ForgeAction::ValidateTraining => state.validate_training(),
-                    ForgeAction::StartTraining => {
+                    LoraStudioAction::InspectSource => state.inspect_training_source(),
+                    LoraStudioAction::ValidateTraining => state.validate_training(),
+                    LoraStudioAction::StartTraining => {
                         if let Some(job) = state.prepare_training_job_with_models(paths) {
                             jobs.start_lora(job);
                         }
                     }
-                    ForgeAction::LoadRecord => state.load_lora_record(),
-                    ForgeAction::VerifySignature => state.verify_lora_signature(),
-                    ForgeAction::VerifyHash => state.verify_lora_hash(),
+                    LoraStudioAction::LoadRecord => state.load_lora_record(),
+                    LoraStudioAction::VerifySignature => state.verify_lora_signature(),
+                    LoraStudioAction::VerifyHash => state.verify_lora_hash(),
                 }
             }
         }
-        ModelForgeTab::Voice => {
+        LoraStudioTab::Voice => {
             output.registered_voice = crate::views::voices::show(
                 ui,
                 language,
@@ -802,7 +802,7 @@ fn canvas_gallery_tile(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn forge(
+fn lora_studio(
     ui: &mut egui::Ui,
     language: Language,
     state: &mut ImagesViewState,
@@ -811,7 +811,7 @@ fn forge(
     thumbnails: &mut ThumbnailCache,
     manual_settings: bool,
     reduced_motion: bool,
-    action: &mut Option<ForgeAction>,
+    action: &mut Option<LoraStudioAction>,
 ) {
     let tr = |text| t(language, text);
     show_card(ui, |ui| {
@@ -846,7 +846,7 @@ fn forge(
                 });
             if state.training.mode != previous_mode {
                 state.training.set_mode(state.training.mode);
-                state.apply_forge_quality(state.forge_quality);
+                state.apply_lora_studio_quality(state.lora_studio_quality);
             }
         });
         base_lora_underlay(
@@ -871,7 +871,7 @@ fn forge(
                 .hint_text(tr("Style, character, trigger words or notes"))
                 .desired_width(f32::INFINITY),
         );
-        state.sync_forge_identity();
+        state.sync_lora_studio_identity();
 
         if state.training.mode.requires_source() {
             ui.label(RichText::new(tr("Source LoRA")).color(TEXT_PRIMARY));
@@ -884,7 +884,7 @@ fn forge(
             }
             ui.horizontal_wrapped(|ui| {
                 if icon_text_button(ui, OrbIcon::Search, tr("Read source")).clicked() {
-                    *action = Some(ForgeAction::InspectSource);
+                    *action = Some(LoraStudioAction::InspectSource);
                 }
             });
         }
@@ -897,17 +897,17 @@ fn forge(
         );
         if let Some(selection) = drop_zone(
             ui,
-            "forge-dataset-drop",
+            "lora-studio-dataset-drop",
             language,
             tr("Drop a dataset folder"),
             tr("Drop a folder or an image; the first suitable item sets the dataset path"),
             DropTarget::Folder,
         ) {
-            *action = Some(ForgeAction::DatasetDrop(selection));
+            *action = Some(LoraStudioAction::DatasetDrop(selection));
         }
         ui.horizontal_wrapped(|ui| {
             if icon_text_button(ui, OrbIcon::Folder, tr("Choose dataset folder")).clicked() {
-                state.forge_dataset_picker_open = !state.forge_dataset_picker_open;
+                state.lora_studio_dataset_picker_open = !state.lora_studio_dataset_picker_open;
             }
             let has_dataset_path = !state.training.dataset_root.as_os_str().is_empty();
             if ui
@@ -917,7 +917,7 @@ fn forge(
                 .inner
                 .clicked()
             {
-                *action = Some(ForgeAction::Scan);
+                *action = Some(LoraStudioAction::Scan);
             }
             if !state.training.dataset_root.as_os_str().is_empty() {
                 ui.label(
@@ -927,14 +927,14 @@ fn forge(
                 );
             }
         });
-        if state.forge_dataset_picker_open || manual_settings {
+        if state.lora_studio_dataset_picker_open || manual_settings {
             ui.label(RichText::new(tr("Dataset directory")).color(TEXT_SECONDARY));
             let mut text = state.training.dataset_root.to_string_lossy().into_owned();
             if ui
                 .add(TextEdit::singleline(&mut text).desired_width(f32::INFINITY))
                 .changed()
             {
-                state.set_forge_dataset_root(PathBuf::from(text.trim()));
+                state.set_lora_studio_dataset_root(PathBuf::from(text.trim()));
             }
         }
 
@@ -957,7 +957,7 @@ fn forge(
         });
         ui.horizontal_wrapped(|ui| {
             if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
-                state.forge_output_picker_open = !state.forge_output_picker_open;
+                state.lora_studio_output_picker_open = !state.lora_studio_output_picker_open;
             }
             if custom_output
                 && icon_text_button(ui, OrbIcon::Refresh, tr("Reset to default folder")).clicked()
@@ -965,7 +965,7 @@ fn forge(
                 state.reset_lora_output_to_default(paths);
             }
         });
-        if state.forge_output_picker_open || manual_settings {
+        if state.lora_studio_output_picker_open || manual_settings {
             ui.label(RichText::new(tr("Output directory")).color(TEXT_SECONDARY));
             path_editor(ui, &mut state.training.output_directory);
             if manual_settings {
@@ -1013,20 +1013,20 @@ fn forge(
         ui.add_space(SPACE_2);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tr("Quality")).strong().color(TEXT_PRIMARY));
-            let previous = state.forge_quality;
-            ComboBox::from_id_salt("forge-quality")
-                .selected_text(t(language, state.forge_quality.label()))
+            let previous = state.lora_studio_quality;
+            ComboBox::from_id_salt("lora-studio-quality")
+                .selected_text(t(language, state.lora_studio_quality.label()))
                 .show_ui(ui, |ui| {
                     for preset in QualityPreset::ALL {
                         ui.selectable_value(
-                            &mut state.forge_quality,
+                            &mut state.lora_studio_quality,
                             preset,
                             t(language, preset.label()),
                         );
                     }
                 });
-            if state.forge_quality != previous {
-                state.apply_forge_quality(state.forge_quality);
+            if state.lora_studio_quality != previous {
+                state.apply_lora_studio_quality(state.lora_studio_quality);
             }
         });
 
@@ -1058,7 +1058,7 @@ fn forge(
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(tr("Base model")).color(TEXT_PRIMARY));
-                        ComboBox::from_id_salt("forge-base-model")
+                        ComboBox::from_id_salt("lora-studio-base-model")
                             .selected_text(state.training.base_model.model_id().to_owned())
                             .show_ui(ui, |ui| {
                                 for model_id in
@@ -1150,7 +1150,7 @@ fn forge(
                     );
                     let uncensored_without_dataset = state.training.mode
                         == LoraTrainingMode::MakeUncensored
-                        && !state.has_forge_dataset();
+                        && !state.has_lora_studio_dataset();
                     let validate_reason = uncensored_without_dataset.then_some(tr(
                         "Select and scan a dataset with images to enable this action",
                     ));
@@ -1164,7 +1164,7 @@ fn forge(
                         )
                         .clicked()
                         {
-                            *action = Some(ForgeAction::ValidateTraining);
+                            *action = Some(LoraStudioAction::ValidateTraining);
                         }
                     });
                 });
@@ -1194,13 +1194,18 @@ fn forge(
             )
             .clicked()
             {
-                *action = Some(ForgeAction::StartTraining);
+                *action = Some(LoraStudioAction::StartTraining);
             }
         });
 
         ui.add_space(SPACE_2);
         section_header(ui, tr("Validation checklist"), None);
-        forge_checklist(ui, language, &forge_validation_rows(state), manual_settings);
+        lora_studio_checklist(
+            ui,
+            language,
+            &lora_studio_validation_rows(state),
+            manual_settings,
+        );
 
         if let Some(dataset) = &state.dataset {
             ui.horizontal_wrapped(|ui| {
@@ -1308,7 +1313,7 @@ fn forge(
                 tr("Record JSON path"),
                 |ui| {
                     if icon_text_button(ui, OrbIcon::Search, tr("Inspect record")).clicked() {
-                        *action = Some(ForgeAction::LoadRecord);
+                        *action = Some(LoraStudioAction::LoadRecord);
                     }
                 },
             );
@@ -1320,7 +1325,7 @@ fn forge(
                     if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify signature"))
                         .clicked()
                     {
-                        *action = Some(ForgeAction::VerifySignature);
+                        *action = Some(LoraStudioAction::VerifySignature);
                     }
                 },
             );
@@ -1332,7 +1337,7 @@ fn forge(
                     if primary_icon_text_button(ui, OrbIcon::Check, tr("Verify file hash"))
                         .clicked()
                     {
-                        *action = Some(ForgeAction::VerifyHash);
+                        *action = Some(LoraStudioAction::VerifyHash);
                     }
                 },
             );
@@ -1382,7 +1387,12 @@ fn forge(
     }
 }
 
-fn forge_checklist(ui: &mut egui::Ui, language: Language, rows: &[ValidationRow], detailed: bool) {
+fn lora_studio_checklist(
+    ui: &mut egui::Ui,
+    language: Language,
+    rows: &[ValidationRow],
+    detailed: bool,
+) {
     ui.vertical(|ui| {
         for row in rows {
             ui.horizontal_top(|ui| {
@@ -1448,7 +1458,7 @@ fn short_folder_label(path: &Path) -> String {
     }
 }
 
-fn forge_validation_rows(state: &ImagesViewState) -> Vec<ValidationRow> {
+fn lora_studio_validation_rows(state: &ImagesViewState) -> Vec<ValidationRow> {
     meais_images::forge::forge_validation_rows(
         &state.training,
         &state.likeness,
@@ -1465,7 +1475,7 @@ enum CanvasAction {
     SendToChat(PathBuf),
 }
 
-enum ForgeAction {
+enum LoraStudioAction {
     Scan,
     DatasetDrop(DropSelection),
     InspectSource,
@@ -1486,7 +1496,7 @@ mod tests {
     #[test]
     fn checklist_is_pending_before_validation() {
         let state = ImagesViewState::default();
-        let rows = forge_validation_rows(&state);
+        let rows = lora_studio_validation_rows(&state);
         assert!(rows
             .iter()
             .all(|row| row.status == ValidationStatus::Pending));
@@ -1503,7 +1513,7 @@ mod tests {
         };
         state.validation_attempted = true;
         state.training.model_age = Some(17);
-        let rows = forge_validation_rows(&state);
+        let rows = lora_studio_validation_rows(&state);
         let policy = rows.last().expect("policy row");
         assert_eq!(policy.status, ValidationStatus::Fail);
         assert_eq!(
@@ -1523,7 +1533,7 @@ mod tests {
         state.training = LoraTrainingConfig::new("dataset", "output");
         state.likeness.sface_similarity_threshold = 2.0;
         state.validation_attempted = true;
-        let rows = forge_validation_rows(&state);
+        let rows = lora_studio_validation_rows(&state);
         assert_eq!(rows[0].status, ValidationStatus::Pass);
         assert_eq!(rows[1].status, ValidationStatus::Fail);
         assert!(rows[1]
