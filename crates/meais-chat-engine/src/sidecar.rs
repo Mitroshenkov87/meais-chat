@@ -7,7 +7,7 @@ use std::{
 
 use meais_core::{
     gpu_lock::{GpuLockGuard, GpuLockMetadata},
-    hardware::{gpu_probe, ModelPark, ModelReservation},
+    hardware::{gpu_probe, ram_probe, ModelPark, ModelReservation},
     mdl::ModelStore,
     MeaisPaths,
 };
@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    config::SidecarConfig,
+    config::{MoeOffloadMode, SidecarConfig},
     error::{ChatEngineError, Result},
     gguf_meta::block_and_experts,
     vram_plan::{plan_server, vram_budget_gb, ServerPlan},
@@ -62,6 +62,17 @@ pub fn llama_server_args(
     config: &SidecarConfig,
     model_path: &Path,
     plan: Option<&ServerPlan>,
+) -> Vec<String> {
+    // An unknown RAM amount uses the safe default: llama.cpp already defaults to mmap.
+    // Runtime startup supplies a probe so automatic mode can avoid exhausting system RAM.
+    llama_server_args_with_ram(config, model_path, plan, None)
+}
+
+fn llama_server_args_with_ram(
+    config: &SidecarConfig,
+    model_path: &Path,
+    plan: Option<&ServerPlan>,
+    available_ram_mb: Option<u64>,
 ) -> Vec<String> {
     let batch = config.batch_size_override.unwrap_or_else(|| {
         plan.map_or(
@@ -126,19 +137,86 @@ pub fn llama_server_args(
         args.push(cache_type.into());
     }
 
-    let n_cpu_moe = config
-        .cpu_moe_override
-        .or_else(|| plan.map(|plan| plan.n_cpu_moe))
-        .unwrap_or(0);
-    if n_cpu_moe > 0 {
-        args.push("--n-cpu-moe".into());
-        args.push(n_cpu_moe.to_string());
+    let tensor_override = config
+        .tensor_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(tensor_override) = tensor_override {
+        args.extend(["-ot".into(), tensor_override.into()]);
+    } else {
+        let n_cpu_moe = config
+            .cpu_moe_override
+            .or_else(|| plan.map(|plan| plan.n_cpu_moe))
+            .unwrap_or(0);
+        if n_cpu_moe > 0 {
+            match config.moe_offload_mode {
+                MoeOffloadMode::NCpuMoe => {
+                    args.extend(["--n-cpu-moe".into(), n_cpu_moe.to_string()]);
+                }
+                MoeOffloadMode::TensorOverride => {
+                    args.extend(["-ot".into(), "ffn_.*_exps=CPU".into()]);
+                }
+            }
+        }
     }
 
     if config.flash_attn {
         args.extend(["--flash-attn".into(), "on".into()]);
     }
+
+    if should_prefer_mmap(config, model_path, available_ram_mb) {
+        args.extend(["--load-mode".into(), "mmap".into()]);
+    }
+
+    if let Some(draft_model) = config
+        .draft_model_path
+        .as_ref()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        args.extend([
+            "--model-draft".into(),
+            draft_model.to_string_lossy().into_owned(),
+        ]);
+        if let Some(draft_max) = config.draft_max {
+            args.extend(["--spec-draft-n-max".into(), draft_max.to_string()]);
+        }
+    }
+
+    if config.fit {
+        if let Some(plan) = plan {
+            args.extend(["--fit".into(), "on".into()]);
+            args.extend(["--fit-target".into(), plan.fit_target_mib.to_string()]);
+        }
+    }
+
     args
+}
+
+fn should_prefer_mmap(
+    config: &SidecarConfig,
+    model_path: &Path,
+    available_ram_mb: Option<u64>,
+) -> bool {
+    match config.mmap {
+        Some(enabled) => enabled,
+        None => {
+            const MMAP_RAM_MARGIN_MIB: u64 = 1024;
+            const BYTES_PER_MIB: u64 = 1024 * 1024;
+            let Some(available_ram_mb) = available_ram_mb else {
+                return true;
+            };
+            let model_size_mb = std::fs::metadata(model_path)
+                .ok()
+                .filter(|metadata| metadata.is_file() && metadata.len() > 0)
+                .map(|metadata| {
+                    let bytes = metadata.len();
+                    bytes / BYTES_PER_MIB + u64::from(bytes % BYTES_PER_MIB != 0)
+                })
+                .unwrap_or(config.vram_estimate_mb);
+            available_ram_mb >= model_size_mb.saturating_add(MMAP_RAM_MARGIN_MIB)
+        }
+    }
 }
 
 pub fn model_weight_gb(model_path: &Path, fallback_vram_mb: u64) -> f64 {
@@ -327,7 +405,9 @@ impl LlamaSidecar {
                 "computed llama-server VRAM plan"
             );
         }
-        let args = llama_server_args(&self.config, &model_path, plan.as_ref());
+        let available_ram_mb = Some(ram_probe().available_mb).filter(|available| *available > 0);
+        let args =
+            llama_server_args_with_ram(&self.config, &model_path, plan.as_ref(), available_ram_mb);
         self.server_plan = plan;
 
         let mut command = Command::new(&self.config.binary_path);
@@ -582,6 +662,34 @@ mod tests {
     }
 
     #[test]
+    fn eight_gb_older_gpu_uses_flash_q8_and_mmap() {
+        let config = SidecarConfig::default();
+        let plan = resolve_server_plan(
+            &config,
+            5.0,
+            Some(VramCapacity {
+                free_gb: 7.5,
+                total_gb: 8.0,
+            }),
+            32,
+            0,
+        )
+        .expect("plan");
+        assert_eq!(plan.vram_tier, crate::vram_plan::VramTier::OlderSmall);
+
+        let args = llama_server_args_with_ram(
+            &config,
+            Path::new("/models/rtx-2070.gguf"),
+            Some(&plan),
+            Some(32 * 1024),
+        );
+        assert_eq!(flag_value(&args, "--flash-attn"), Some("on"));
+        assert_eq!(flag_value(&args, "--cache-type-k"), Some("q8_0"));
+        assert_eq!(flag_value(&args, "--cache-type-v"), Some("q8_0"));
+        assert_eq!(flag_value(&args, "--load-mode"), Some("mmap"));
+    }
+
+    #[test]
     fn sixteen_gb_gpu_spills_large_dense_model_args() {
         let config = SidecarConfig::default();
         let vram = Some(VramCapacity {
@@ -590,6 +698,7 @@ mod tests {
         });
         let plan = resolve_server_plan(&config, 22.0, vram, 64, 0).expect("plan");
         assert!(plan.spilled);
+        assert_eq!(plan.vram_tier, crate::vram_plan::VramTier::Primary16);
         assert!(plan.n_gpu_layers < 64);
         assert!(plan.context < config.ctx_size);
 
@@ -602,8 +711,9 @@ mod tests {
             flag_value(&args, "--ctx-size"),
             Some(plan.context.to_string().as_str())
         );
-        assert_eq!(flag_value(&args, "--cache-type-k"), Some("q4_0"));
-        assert_eq!(flag_value(&args, "--cache-type-v"), Some("q4_0"));
+        assert_eq!(flag_value(&args, "--cache-type-k"), Some("q8_0"));
+        assert_eq!(flag_value(&args, "--cache-type-v"), Some("q8_0"));
+        assert_eq!(flag_value(&args, "--load-mode"), Some("mmap"));
         assert_eq!(flag_value(&args, "--batch-size"), Some("256"));
         assert_eq!(flag_value(&args, "--ubatch-size"), Some("128"));
         assert_eq!(flag_value(&args, "--parallel"), Some("1"));
@@ -619,6 +729,7 @@ mod tests {
         });
         let plan = resolve_server_plan(&config, 8.0, vram, 32, 0).expect("plan");
         assert!(!plan.spilled);
+        assert_eq!(plan.vram_tier, crate::vram_plan::VramTier::Large24);
 
         let args = llama_server_args(&config, Path::new("/models/model.gguf"), Some(&plan));
         assert_eq!(flag_value(&args, "--n-gpu-layers"), Some("999"));
@@ -628,8 +739,31 @@ mod tests {
         assert_eq!(flag_value(&args, "--batch-size"), Some("2048"));
         assert_eq!(flag_value(&args, "--ubatch-size"), Some("512"));
         assert_eq!(flag_value(&args, "--flash-attn"), Some("on"));
+        assert_eq!(flag_value(&args, "--load-mode"), Some("mmap"));
         assert_eq!(flag_value(&args, "--parallel"), Some("1"));
         assert!(!args.iter().any(|arg| arg == "--n-cpu-moe"));
+    }
+
+    #[test]
+    fn twenty_four_gb_cache_override_takes_precedence() {
+        let config = SidecarConfig {
+            cache_type_override: Some("q4_0".into()),
+            ..SidecarConfig::default()
+        };
+        let plan = resolve_server_plan(
+            &config,
+            8.0,
+            Some(VramCapacity {
+                free_gb: 23.0,
+                total_gb: 24.0,
+            }),
+            32,
+            0,
+        )
+        .expect("plan");
+        let args = llama_server_args(&config, Path::new("model.gguf"), Some(&plan));
+        assert_eq!(flag_value(&args, "--cache-type-k"), Some("q4_0"));
+        assert_eq!(flag_value(&args, "--cache-type-v"), Some("q4_0"));
     }
 
     #[test]
@@ -688,9 +822,9 @@ mod tests {
             total_gb: 16.0,
         });
         let plan = resolve_server_plan(&config, 20.0, vram, 48, 8).expect("plan");
-        assert_eq!(plan.n_cpu_moe, 48);
+        assert_eq!(plan.n_cpu_moe, 22);
         let args = llama_server_args(&config, Path::new("moe.gguf"), Some(&plan));
-        assert_eq!(flag_value(&args, "--n-cpu-moe"), Some("48"));
+        assert_eq!(flag_value(&args, "--n-cpu-moe"), Some("22"));
         assert_eq!(flag_value(&args, "--n-gpu-layers"), Some("999"));
 
         config.ctx_size_override = Some(4096);
@@ -707,6 +841,122 @@ mod tests {
         assert_eq!(flag_value(&args, "--cache-type-k"), Some("q8_0"));
         assert_eq!(flag_value(&args, "--cache-type-v"), Some("q8_0"));
         assert!(!args.iter().any(|arg| arg == "--n-cpu-moe"));
+    }
+
+    #[test]
+    fn moe_tensor_override_mode_uses_cpu_expert_pattern() {
+        let mut config = SidecarConfig {
+            moe_offload_mode: MoeOffloadMode::TensorOverride,
+            ..SidecarConfig::default()
+        };
+        let plan = resolve_server_plan(
+            &config,
+            20.0,
+            Some(VramCapacity {
+                free_gb: 14.5,
+                total_gb: 16.0,
+            }),
+            48,
+            8,
+        )
+        .expect("plan");
+
+        let args = llama_server_args(&config, Path::new("moe.gguf"), Some(&plan));
+        assert_eq!(flag_value(&args, "-ot"), Some("ffn_.*_exps=CPU"));
+        assert!(!args.iter().any(|arg| arg == "--n-cpu-moe"));
+
+        config.tensor_override = Some("custom_.*=CPU".into());
+        let args = llama_server_args(&config, Path::new("moe.gguf"), Some(&plan));
+        assert_eq!(flag_value(&args, "-ot"), Some("custom_.*=CPU"));
+        assert_eq!(args.iter().filter(|arg| *arg == "-ot").count(), 1);
+        assert!(!args.iter().any(|arg| arg == "--n-cpu-moe"));
+    }
+
+    #[test]
+    fn speculative_draft_uses_b11476_flag_names() {
+        let mut config = SidecarConfig {
+            draft_model_path: Some(PathBuf::from("/models/draft.gguf")),
+            draft_max: Some(5),
+            ..SidecarConfig::default()
+        };
+        let args = llama_server_args(&config, Path::new("model.gguf"), None);
+        assert_eq!(
+            flag_value(&args, "--model-draft"),
+            Some("/models/draft.gguf")
+        );
+        assert_eq!(flag_value(&args, "--spec-draft-n-max"), Some("5"));
+        assert!(!args.iter().any(|arg| arg == "--draft-max"));
+
+        config.draft_model_path = None;
+        let args = llama_server_args(&config, Path::new("model.gguf"), None);
+        assert!(!args.iter().any(|arg| arg == "--spec-draft-n-max"));
+        assert!(!args.iter().any(|arg| arg == "--draft-max"));
+    }
+
+    #[test]
+    fn fit_is_opt_in_and_requires_a_gpu_plan() {
+        let mut config = SidecarConfig::default();
+        let plan = resolve_server_plan(
+            &config,
+            8.0,
+            Some(VramCapacity {
+                free_gb: 14.5,
+                total_gb: 16.0,
+            }),
+            32,
+            0,
+        )
+        .expect("plan");
+        let args = llama_server_args(&config, Path::new("model.gguf"), Some(&plan));
+        assert!(!args.iter().any(|arg| arg == "--fit"));
+        assert!(!args.iter().any(|arg| arg == "--fit-target"));
+
+        config.fit = true;
+        let args = llama_server_args(&config, Path::new("model.gguf"), Some(&plan));
+        assert_eq!(flag_value(&args, "--fit"), Some("on"));
+        assert_eq!(
+            flag_value(&args, "--fit-target"),
+            Some(plan.fit_target_mib.to_string().as_str())
+        );
+
+        let args = llama_server_args(&config, Path::new("model.gguf"), None);
+        assert!(!args.iter().any(|arg| arg == "--fit"));
+        assert!(!args.iter().any(|arg| arg == "--fit-target"));
+    }
+
+    #[test]
+    fn auto_mmap_skips_critically_tight_ram_without_dio() {
+        let mut config = SidecarConfig {
+            vram_estimate_mb: 8192,
+            ..SidecarConfig::default()
+        };
+        let model = Path::new("model.gguf");
+        let args = llama_server_args_with_ram(&config, model, None, Some(9000));
+        assert!(!args.iter().any(|arg| arg == "--load-mode"));
+        assert!(!args.iter().any(|arg| arg == "dio"));
+
+        let args = llama_server_args_with_ram(&config, model, None, Some(9216));
+        assert_eq!(flag_value(&args, "--load-mode"), Some("mmap"));
+
+        config.mmap = Some(false);
+        let args = llama_server_args_with_ram(&config, model, None, Some(64 * 1024));
+        assert!(!args.iter().any(|arg| arg == "--load-mode"));
+        assert!(!args.iter().any(|arg| arg == "dio"));
+    }
+
+    #[test]
+    fn cpu_only_fallback_keeps_args_valid() {
+        let config = SidecarConfig {
+            fit: true,
+            ..SidecarConfig::default()
+        };
+        let args =
+            llama_server_args_with_ram(&config, Path::new("model.gguf"), None, Some(64 * 1024));
+        assert_eq!(flag_value(&args, "--n-gpu-layers"), Some("99"));
+        assert_eq!(flag_value(&args, "--load-mode"), Some("mmap"));
+        assert!(!args.iter().any(|arg| arg == "--fit"));
+        assert!(!args.iter().any(|arg| arg == "--n-cpu-moe"));
+        assert!(!args.iter().any(|arg| arg == "-ot"));
     }
 
     #[test]

@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MODEL_ID: &str = "t-lite-it-2.1";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeOffloadMode {
+    #[default]
+    NCpuMoe,
+    TensorOverride,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidecarConfig {
@@ -26,7 +34,14 @@ pub struct SidecarConfig {
     pub batch_size_override: Option<u32>,
     pub ubatch_size_override: Option<u32>,
     pub cache_type_override: Option<String>,
+    #[serde(alias = "n_cpu_moe")]
     pub cpu_moe_override: Option<u32>,
+    pub tensor_override: Option<String>,
+    pub moe_offload_mode: MoeOffloadMode,
+    pub mmap: Option<bool>,
+    pub draft_model_path: Option<PathBuf>,
+    pub draft_max: Option<u32>,
+    pub fit: bool,
 }
 
 impl Default for SidecarConfig {
@@ -52,6 +67,12 @@ impl Default for SidecarConfig {
             ubatch_size_override: None,
             cache_type_override: None,
             cpu_moe_override: None,
+            tensor_override: None,
+            moe_offload_mode: MoeOffloadMode::default(),
+            mmap: None,
+            draft_model_path: None,
+            draft_max: None,
+            fit: false,
         }
     }
 }
