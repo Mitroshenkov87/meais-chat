@@ -307,7 +307,7 @@ fn recommendations_step(ui: &mut egui::Ui, state: &AppState) {
     });
     ui.add_space(SPACE_2);
     show_card(ui, |ui| {
-        section_header(ui, tr("Dubbing"), None);
+        section_header(ui, tr("Dub Studio"), None);
         for model in &recommendation.dubbing_model_ids {
             ui.label(model);
         }
@@ -332,7 +332,7 @@ fn downloads_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardU
                 ui.label(RichText::new(&model.id).strong());
                 ui.label(match model.purpose.as_str() {
                     "Chat" => tr("Chat"),
-                    "Dubbing" => tr("Dubbing"),
+                    "Dub Studio" => tr("Dub Studio"),
                     _ => tr("Images"),
                 });
                 ui.label(if model.installed {
@@ -392,7 +392,7 @@ fn downloads_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardU
                     .color(TEXT_SECONDARY),
             );
         } else {
-            ui.label(format!("{} · {}", tr("Dubbing"), tr("Size unknown")));
+            ui.label(format!("{} · {}", tr("Dub Studio"), tr("Size unknown")));
             if primary_button(ui, tr("Download")).clicked() {
                 actions.push(WizardUiAction::DownloadFfmpeg);
             }
@@ -419,7 +419,7 @@ fn examples_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUi
             WizardExample::Books => tr("Load a short paragraph into Books without queuing narration."),
             WizardExample::Canvas => tr("Load a landscape prompt and the recommended image settings without generating."),
             WizardExample::ModelForge => tr("Open a general LoRA Studio setup with Model age 18; no dataset is scanned and no training starts."),
-            WizardExample::Dubbing => tr("Open Dubbing with instructions for an existing local video."),
+            WizardExample::Dubbing => tr("Open Dub Studio with instructions for an existing local video."),
             WizardExample::Viewer => tr("Generate and open a small local sample image in Viewer."),
         };
         show_card(ui, |ui| {

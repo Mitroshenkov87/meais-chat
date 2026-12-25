@@ -330,7 +330,7 @@ where
         recommendation
             .dubbing_model_ids
             .iter()
-            .map(|id| (id.clone(), "Dubbing")),
+            .map(|id| (id.clone(), "Dub Studio")),
     );
     purposes.push((recommendation.image_model_id.clone(), "Images"));
     let mut seen = BTreeSet::new();

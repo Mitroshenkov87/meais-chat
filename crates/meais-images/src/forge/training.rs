@@ -192,6 +192,8 @@ pub struct LoraTrainingConfig {
     pub adult_context: AdultContext,
     #[serde(default)]
     pub nsfw_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_adapter_path: Option<PathBuf>,
     #[serde(default)]
     pub base_lora_path: Option<PathBuf>,
     #[serde(default)]
@@ -229,6 +231,7 @@ impl Default for LoraTrainingConfig {
             training_seed: random_seed(),
             adult_context: AdultContext::General,
             nsfw_enabled: false,
+            training_adapter_path: None,
             base_lora_path: None,
             base_lora_scale: None,
             content_rating: crate::forge::ContentRating::Sfw,

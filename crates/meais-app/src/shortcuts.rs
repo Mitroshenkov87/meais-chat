@@ -81,7 +81,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new(
         ShortcutId::StudioDubbing,
         "Ctrl+5",
-        "Open Dubbing",
+        "Open Dub Studio",
         Some(Key::Num5),
         Modifiers::CTRL,
     ),

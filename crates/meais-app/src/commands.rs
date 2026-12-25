@@ -349,12 +349,15 @@ impl AppState {
         {
             return Err("LoRA training is already running".into());
         }
-        let job = self.images.prepare_training_job().ok_or_else(|| {
-            self.images
-                .notice
-                .clone()
-                .unwrap_or_else(|| "LoRA training validation failed".into())
-        })?;
+        let job = self
+            .images
+            .prepare_training_job_with_models(&self.paths)
+            .ok_or_else(|| {
+                self.images
+                    .notice
+                    .clone()
+                    .unwrap_or_else(|| "LoRA training validation failed".into())
+            })?;
         let id = job.id;
         self.jobs.start_lora(job);
         Ok(id)

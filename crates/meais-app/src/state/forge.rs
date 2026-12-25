@@ -12,16 +12,20 @@ use meais_books::audiobook::voice_training::{
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_books::audiobook::voices::VoiceRegistry;
 use meais_core::automode::HardwareCapacity;
+use meais_core::gpu_lock::GpuLock;
 use meais_core::hardware::HardwareProfile;
+use meais_core::worker::WorkerProgress;
 use meais_core::MeaisPaths;
-use meais_images::canvas::enhance_prompt;
 use meais_images::canvas::CanvasJobSpec;
 use meais_images::canvas::LoraStackEntry;
 use meais_images::canvas::DEFAULT_BASE_MODEL_ID;
+use meais_images::canvas::{enhance_prompt_with_sidecar, PromptEnhanceRequest};
 use meais_images::forge::discover_lora_library;
+use meais_images::forge::save_dataset_caption;
 use meais_images::forge::scan_dataset;
 use meais_images::forge::standard_lora_dir;
 use meais_images::forge::standard_lora_dir_for;
+use meais_images::forge::AutoDatasetBridge;
 use meais_images::forge::BaseModelKind;
 use meais_images::forge::CaptionQueue;
 use meais_images::forge::DatasetManifest;
@@ -30,10 +34,14 @@ use meais_images::forge::LoraManifest;
 use meais_images::forge::LoraRecord;
 use meais_images::forge::LoraTrainingConfig;
 use meais_images::forge::LoraTrainingMode;
+use meais_images::forge::PrepareDatasetConfig;
+use meais_images::forge::PrepareDatasetResponse;
 use meais_images::forge::QualityGateConfig;
 use meais_images::forge::TrainingJob;
+use meais_images::forge::DEFAULT_PREPARE_RESOLUTION;
 use meais_images::policy::AdultContext;
 use meais_images::policy::WorkerAgeEstimator;
+use meais_images::CancellationToken;
 use meais_images::QualityPreset;
 use serde::Deserialize;
 use serde::Serialize;
@@ -134,8 +142,52 @@ const fn default_merge_rank() -> u32 {
     16
 }
 
+pub type PromptImprovementTask = BackgroundTask<(
+    Result<meais_images::canvas::PromptEnhanceResult, String>,
+    String,
+    bool,
+)>;
+
+#[derive(Debug)]
+pub struct AutoDatasetState {
+    pub input_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub trigger_token: String,
+    pub resolution: u32,
+    pub report: Option<PrepareDatasetResponse>,
+    pub caption_drafts: Vec<String>,
+    pub caption_saved: Vec<bool>,
+    pub caption_errors: Vec<Option<String>>,
+    pub progress: Option<WorkerProgress>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub task: Option<BackgroundTask<Result<PrepareDatasetResponse, String>>>,
+    pub(crate) progress_rx: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerProgress>>,
+}
+
+impl Default for AutoDatasetState {
+    fn default() -> Self {
+        Self {
+            input_dir: PathBuf::new(),
+            output_dir: PathBuf::new(),
+            trigger_token: String::new(),
+            resolution: DEFAULT_PREPARE_RESOLUTION,
+            report: None,
+            caption_drafts: Vec::new(),
+            caption_saved: Vec::new(),
+            caption_errors: Vec::new(),
+            progress: None,
+            error: None,
+            notice: None,
+            task: None,
+            progress_rx: None,
+        }
+    }
+}
+
 pub struct ImagesViewState {
     pub forge_tab: ModelForgeTab,
+    pub auto_dataset: AutoDatasetState,
     pub merge: LoraMergeState,
     pub job: CanvasJobSpec,
     pub seed_input: String,
@@ -165,6 +217,7 @@ pub struct ImagesViewState {
     pub canvas_quality: QualityPreset,
     pub lora_library: Vec<LoraLibraryEntry>,
     pub prompt_improved: bool,
+    pub prompt_task: Option<PromptImprovementTask>,
     pub enhance_with_llm: bool,
     pub enhance_target_lang: String,
     lora_library_loaded: bool,
@@ -188,6 +241,7 @@ impl Default for ImagesViewState {
         let model_age_input_value = training.model_age;
         Self {
             forge_tab: ModelForgeTab::Image,
+            auto_dataset: AutoDatasetState::default(),
             merge: LoraMergeState::default(),
             job,
             seed_input,
@@ -217,6 +271,7 @@ impl Default for ImagesViewState {
             canvas_quality: QualityPreset::default(),
             lora_library: Vec::new(),
             prompt_improved: false,
+            prompt_task: None,
             enhance_with_llm: false,
             enhance_target_lang: "en".to_owned(),
             lora_library_loaded: false,
@@ -295,7 +350,7 @@ impl ImagesViewState {
             self.prompt_improved = false;
             return false;
         }
-        let enhanced = enhance_prompt(&self.job.prompt, russian);
+        let enhanced = meais_images::canvas::enhance_prompt(&self.job.prompt, russian);
         if enhanced == self.job.prompt.trim() {
             self.notice = Some("Prompt is already detailed — ready to generate".into());
             self.prompt_improved = true;
@@ -492,6 +547,182 @@ impl ImagesViewState {
         self.training.dataset_root = root;
     }
 
+    pub fn set_auto_dataset_input_dir(&mut self, dir: PathBuf) {
+        self.auto_dataset.input_dir = dir;
+        if self.auto_dataset.output_dir.as_os_str().is_empty() {
+            self.ensure_auto_dataset_output_dir();
+        }
+    }
+
+    pub fn ensure_auto_dataset_output_dir(&mut self) {
+        if self.auto_dataset.output_dir.as_os_str().is_empty()
+            && !self.auto_dataset.input_dir.as_os_str().is_empty()
+        {
+            self.auto_dataset.output_dir =
+                default_auto_dataset_output_dir(&self.auto_dataset.input_dir);
+        }
+    }
+
+    pub fn build_auto_dataset_config(&self) -> Result<PrepareDatasetConfig, String> {
+        let config = PrepareDatasetConfig {
+            input_dir: self.auto_dataset.input_dir.clone(),
+            output_dir: self.auto_dataset.output_dir.clone(),
+            trigger_token: self.auto_dataset.trigger_token.trim().to_owned(),
+            resolution: self.auto_dataset.resolution,
+            nsfw_enabled: self.training.nsfw_enabled,
+            blur_threshold: None,
+            dedup_threshold: None,
+            min_dimension: None,
+            captioner_model_path: None,
+        };
+        config.validate().map_err(|error| error.to_string())?;
+        if !config.input_dir.is_dir() {
+            return Err(format!(
+                "Raw photos folder does not exist: {}",
+                config.input_dir.display()
+            ));
+        }
+        Ok(config)
+    }
+
+    pub fn start_auto_dataset(&mut self, paths: &MeaisPaths, runtime: &tokio::runtime::Runtime) {
+        if self.auto_dataset_running() {
+            return;
+        }
+        self.ensure_auto_dataset_output_dir();
+        let config = match self.build_auto_dataset_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.auto_dataset.error = Some(error);
+                return;
+            }
+        };
+        let mut spec = crate::job_runtime::python_worker_spec("images_worker.py");
+        spec.env.insert(
+            "MEAIS_MODELS_DIR".into(),
+            paths.models().to_string_lossy().into_owned(),
+        );
+        let bridge = AutoDatasetBridge::new(spec, GpuLock::from_paths(paths));
+        let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.auto_dataset.progress = None;
+        self.auto_dataset.progress_rx = Some(progress_rx);
+        self.auto_dataset.error = None;
+        self.auto_dataset.notice = None;
+        self.auto_dataset.report = None;
+        self.auto_dataset.caption_drafts.clear();
+        self.auto_dataset.caption_saved.clear();
+        self.auto_dataset.caption_errors.clear();
+        self.auto_dataset.task = Some(BackgroundTask::from_runtime(runtime, async move {
+            bridge
+                .prepare_dataset(&config, Some(progress_tx), CancellationToken::new())
+                .await
+                .map_err(|error| error.to_string())
+        }));
+    }
+
+    pub fn auto_dataset_running(&self) -> bool {
+        self.auto_dataset.task.is_some()
+    }
+
+    pub fn poll_auto_dataset(&mut self) {
+        if let Some(progress_rx) = self.auto_dataset.progress_rx.as_mut() {
+            while let Ok(update) = progress_rx.try_recv() {
+                self.auto_dataset.progress = Some(update);
+            }
+        }
+        let outcome = self.auto_dataset.task.as_ref().map(|task| task.poll());
+        match outcome {
+            Some(TaskPoll::Ready(result)) => {
+                self.auto_dataset.task = None;
+                self.auto_dataset.progress_rx = None;
+                match result {
+                    Ok(report) => self.apply_auto_dataset_result(report),
+                    Err(error) => self.auto_dataset.error = Some(error),
+                }
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.auto_dataset.task = None;
+                self.auto_dataset.progress_rx = None;
+                self.auto_dataset.error = Some("Auto-dataset worker disconnected".into());
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+    }
+
+    pub fn apply_auto_dataset_result(&mut self, report: PrepareDatasetResponse) {
+        self.auto_dataset.output_dir = report.output_dir.clone();
+        self.auto_dataset.caption_drafts = report
+            .items
+            .iter()
+            .map(|item| item.caption.clone())
+            .collect();
+        self.auto_dataset.caption_saved = vec![false; report.items.len()];
+        self.auto_dataset.caption_errors = vec![None; report.items.len()];
+        self.auto_dataset.error = None;
+        self.set_forge_dataset_root(report.output_dir.clone());
+        self.auto_dataset.notice = Some(format!(
+            "Dataset ready: {} accepted, {} rejected; training dataset path updated",
+            report.accepted_count, report.rejected_count
+        ));
+        self.auto_dataset.report = Some(report);
+    }
+
+    pub fn apply_auto_dataset_to_training(&mut self) {
+        let dir = self
+            .auto_dataset
+            .report
+            .as_ref()
+            .map(|report| report.output_dir.clone())
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| self.auto_dataset.output_dir.clone());
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        self.set_forge_dataset_root(dir.clone());
+        self.auto_dataset.notice = Some(format!("Training dataset set to {}", dir.display()));
+    }
+
+    pub fn save_auto_dataset_caption(&mut self, index: usize) {
+        if index >= self.auto_dataset.caption_drafts.len() {
+            return;
+        }
+        let Some(item) = self
+            .auto_dataset
+            .report
+            .as_ref()
+            .and_then(|report| report.items.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let caption_path = item.effective_caption_path();
+        let draft = self.auto_dataset.caption_drafts[index].clone();
+        if let Some(saved) = self.auto_dataset.caption_saved.get_mut(index) {
+            *saved = false;
+        }
+        if let Some(error) = self.auto_dataset.caption_errors.get_mut(index) {
+            *error = None;
+        }
+        match save_dataset_caption(&caption_path, &draft) {
+            Ok(()) => {
+                if let Some(slot) = self.auto_dataset.caption_saved.get_mut(index) {
+                    *slot = true;
+                }
+                if let Some(report) = self.auto_dataset.report.as_mut() {
+                    if let Some(entry) = report.items.get_mut(index) {
+                        entry.caption = draft.trim().to_owned();
+                        entry.caption_path = caption_path;
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(slot) = self.auto_dataset.caption_errors.get_mut(index) {
+                    *slot = Some(error.to_string());
+                }
+            }
+        }
+    }
+
     pub fn add_gallery_output(&mut self) {
         let path = gallery_path_from_input(&self.gallery_input);
         if path.is_file() {
@@ -501,6 +732,87 @@ impl ImagesViewState {
         } else {
             self.notice = Some("Choose an existing image output".into());
         }
+    }
+
+    /// Run local enhancement without starting a model on the UI thread. Any
+    /// unavailable-model or inference failure is handled by the prompt module's
+    /// offline fallback, which is explicit in the returned warning.
+    pub fn start_prompt_improvement(
+        &mut self,
+        paths: MeaisPaths,
+        nsfw_enabled: bool,
+        russian: bool,
+    ) {
+        if self.prompt_task.is_some() || self.job.prompt.trim().is_empty() {
+            return;
+        }
+        let original_prompt = self.job.prompt.clone();
+        let request = PromptEnhanceRequest {
+            prompt: original_prompt.clone(),
+            target_lang: self.enhance_target_lang.clone(),
+            style: None,
+            suggest_negative: false,
+            model_id: meais_chat_engine::DEFAULT_MODEL_ID.to_owned(),
+            offline_fallback: true,
+            nsfw_enabled,
+        };
+        self.notice = Some("Improving prompt with the local LLM…".into());
+        self.prompt_task = Some(BackgroundTask::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| {
+                    runtime
+                        .block_on(enhance_prompt_with_sidecar(&request, &paths))
+                        .map_err(|error| error.to_string())
+                });
+            (result, original_prompt, russian)
+        }));
+    }
+
+    pub fn poll_prompt_improvement(&mut self) {
+        let Some(result) = self.prompt_task.as_ref().map(BackgroundTask::poll) else {
+            return;
+        };
+        match result {
+            TaskPoll::Pending => {}
+            TaskPoll::Ready((result, original, russian)) => {
+                match result {
+                    Ok(result) => {
+                        self.job.prompt = result.enhanced_prompt;
+                        self.prompt_improved = true;
+                        self.notice = Some(if result.used_llm {
+                            result
+                                .warning
+                                .unwrap_or_else(|| "Enhanced with the local LLM".into())
+                        } else {
+                            result.warning.unwrap_or_else(|| {
+                                "Local LLM unavailable; used local prompt polish".into()
+                            })
+                        });
+                    }
+                    Err(error) => {
+                        self.prompt_improved = true;
+                        self.job.prompt = meais_images::canvas::enhance_prompt(&original, russian);
+                        self.notice = Some(format!(
+                            "Local LLM unavailable; used local prompt polish: {error}"
+                        ));
+                    }
+                }
+                self.prompt_task = None;
+            }
+            TaskPoll::Disconnected => {
+                self.notice = Some(
+                    "Prompt improvement was interrupted; your original prompt is unchanged".into(),
+                );
+                self.prompt_task = None;
+            }
+        }
+    }
+
+    pub fn is_prompt_improving(&self) -> bool {
+        self.prompt_task.is_some()
     }
 
     pub fn scan_forge_dataset(&mut self) {
@@ -594,6 +906,16 @@ impl ImagesViewState {
             .and_then(|()| self.likeness.validate())
             .err()
             .map(|error| error.to_string())
+    }
+
+    pub fn prepare_training_job_with_models(&mut self, paths: &MeaisPaths) -> Option<TrainingJob> {
+        if meais_images::forge::apply_automatic_training_adapter(&mut self.training, paths.models())
+        {
+            self.notice = Some(
+                "Automatically using the installed Ostris Z-Image-Turbo training adapter".into(),
+            );
+        }
+        self.prepare_training_job()
     }
 
     pub fn validate_training(&mut self) {
@@ -931,6 +1253,18 @@ fn strip_wrapping_quotes(value: &str) -> &str {
     trimmed
 }
 
+pub fn default_auto_dataset_output_dir(input_dir: &std::path::Path) -> PathBuf {
+    let name = input_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "dataset".into());
+    match input_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(format!("{name}-dataset")),
+        _ => PathBuf::from(format!("{name}-dataset")),
+    }
+}
+
 fn gallery_path_from_input(input: &str) -> PathBuf {
     let mut value = strip_wrapping_quotes(input);
     if value
@@ -955,8 +1289,80 @@ fn gallery_path_from_input(input: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{gallery_path_from_input, ImagesViewState};
+    use super::{
+        default_auto_dataset_output_dir, gallery_path_from_input, BackgroundTask, ImagesViewState,
+    };
     use std::path::{Path, PathBuf};
+
+    use meais_images::canvas::PromptEnhanceResult;
+
+    #[test]
+    fn prompt_improvement_falls_back_without_claiming_llm_success() {
+        let mut state = ImagesViewState {
+            prompt_task: Some(BackgroundTask::spawn(|| {
+                (
+                    Ok(PromptEnhanceResult {
+                        original_prompt: "portrait".into(),
+                        enhanced_prompt: "Offline polished portrait".into(),
+                        negative_prompt: None,
+                        target_lang: "en".into(),
+                        used_llm: false,
+                        warning: Some("Local LLM unavailable; used local prompt polish".into()),
+                    }),
+                    "portrait".into(),
+                    false,
+                )
+            })),
+            ..Default::default()
+        };
+        for _ in 0..200 {
+            state.poll_prompt_improvement();
+            if state.prompt_task.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(state.job.prompt, "Offline polished portrait");
+        assert!(state
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("local prompt polish")));
+    }
+
+    #[test]
+    fn prompt_improvement_applies_local_llm_result_on_background_task() {
+        let mut state = ImagesViewState {
+            enhance_target_lang: "en".into(),
+            ..Default::default()
+        };
+        state.job.prompt = "a lighthouse".into();
+        state.job.negative_prompt = "existing negative".into();
+        state.prompt_task = Some(BackgroundTask::spawn(|| {
+            (
+                Ok(PromptEnhanceResult {
+                    original_prompt: "a lighthouse".into(),
+                    enhanced_prompt: "A detailed lighthouse at sunset".into(),
+                    negative_prompt: None,
+                    target_lang: "en".into(),
+                    used_llm: true,
+                    warning: None,
+                }),
+                "a lighthouse".into(),
+                false,
+            )
+        }));
+        for _ in 0..200 {
+            state.poll_prompt_improvement();
+            if state.prompt_task.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(state.prompt_task.is_none());
+        assert_eq!(state.job.prompt, "A detailed lighthouse at sunset");
+        assert_eq!(state.job.negative_prompt, "existing negative");
+        assert!(state.prompt_improved);
+    }
 
     #[test]
     fn gallery_path_input_strips_quotes_and_file_urls() {
@@ -1060,5 +1466,93 @@ mod tests {
         state.gallery_input = format!("\"{}\"", missing.display());
         state.add_gallery_output();
         assert_eq!(state.gallery.len(), 1);
+    }
+
+    fn sample_prepared_report(
+        output_dir: &std::path::Path,
+    ) -> meais_images::forge::PrepareDatasetResponse {
+        meais_images::forge::PrepareDatasetResponse {
+            output_dir: output_dir.to_path_buf(),
+            report_path: output_dir.join("report.json"),
+            total_scanned: 3,
+            accepted_count: 2,
+            rejected_count: 1,
+            rejected_breakdown: meais_images::forge::RejectedBreakdown {
+                blurry: 1,
+                ..Default::default()
+            },
+            clothing_breakdown: meais_images::forge::ClothingBreakdown {
+                clothed: 2,
+                ..Default::default()
+            },
+            resolution: 768,
+            trigger_token: "sks".into(),
+            nsfw_enabled: true,
+            items: vec![meais_images::forge::PrepareDatasetItem {
+                source_path: output_dir.join("raw.webp"),
+                output_path: output_dir.join("1.webp"),
+                caption_path: output_dir.join("1.txt"),
+                caption: "sks initial".into(),
+                status: "accepted".into(),
+                reason: None,
+                blur_score: Some(120.0),
+                clothing_state: Some("clothed".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn auto_dataset_defaults_and_handoff_use_unified_nsfw_flag() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let raw = temp.path().join("raw-photos");
+        std::fs::create_dir(&raw).expect("raw folder");
+        let mut state = ImagesViewState::default();
+        state.set_auto_dataset_input_dir(raw.clone());
+        assert_eq!(state.auto_dataset.resolution, 768);
+        assert_eq!(
+            state.auto_dataset.output_dir,
+            default_auto_dataset_output_dir(&raw)
+        );
+        state.auto_dataset.trigger_token = " sks ".into();
+        state.set_nsfw_enabled(true);
+        let config = state.build_auto_dataset_config().expect("valid config");
+        assert!(config.nsfw_enabled);
+        assert_eq!(config.trigger_token, "sks");
+        state.set_nsfw_enabled(false);
+        assert!(
+            !state
+                .build_auto_dataset_config()
+                .expect("config")
+                .nsfw_enabled
+        );
+    }
+
+    #[test]
+    fn auto_dataset_result_auto_fills_training_root_and_saves_captions() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let prepared = temp.path().join("prepared");
+        std::fs::create_dir(&prepared).expect("prepared dir");
+        let mut state = ImagesViewState::default();
+        state.apply_auto_dataset_result(sample_prepared_report(&prepared));
+        assert_eq!(state.training.dataset_root, prepared);
+        assert_eq!(state.auto_dataset.caption_drafts, vec!["sks initial"]);
+
+        state.auto_dataset.caption_drafts[0] = "  sks edited portrait  ".into();
+        state.save_auto_dataset_caption(0);
+        assert!(state.auto_dataset.caption_saved[0]);
+        assert!(state.auto_dataset.caption_errors[0].is_none());
+        assert_eq!(
+            std::fs::read_to_string(prepared.join("1.txt")).expect("saved txt"),
+            "sks edited portrait\n"
+        );
+        assert_eq!(
+            state.auto_dataset.report.as_ref().expect("report").items[0].caption,
+            "sks edited portrait"
+        );
+
+        state.auto_dataset.caption_drafts[0] = "   ".into();
+        state.save_auto_dataset_caption(0);
+        assert!(!state.auto_dataset.caption_saved[0]);
+        assert!(state.auto_dataset.caption_errors[0].is_some());
     }
 }

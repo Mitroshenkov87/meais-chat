@@ -59,6 +59,8 @@ meais gui quit
 
 `gui status` reports the current screen, panels, interface language, reduced-motion setting, autosave status, setup wizard state and plan, toasts, jobs, job history count, and selected paths. `gui set language en|ru` selects English or Russian, and `gui action toggle-language` switches between them. The choice is stored in the autosaved settings snapshot. `start-training` runs the same validation as the LoRA Studio button; restricted LoRA training is refused unless Model age is at least 18. Screenshots use egui's viewport screenshot support and return an error when the window backend does not provide an image.
 
+The chosen UI tab name is **Dub Studio** in English and Russian. Rust retains the `meais-dubbing` library and `dubbing` job identifiers so call sites do not need compatibility shims.
+
 ## Session autosave and restore
 
 ```bash
@@ -70,7 +72,7 @@ meais session restore --json
 meais session discard --json
 ```
 
-The GUI saves meaningful changes after a short debounce and saves periodically every 30 seconds by default. Theme & Settings provides an autosave toggle, an interval from 5 to 3600 seconds, and save, restore, and discard actions. The snapshot includes the interface language, open chats and drafts, books, Canvas and LoRA Studio settings, dubbing, Viewer state, and the selected screen. Active workers are not restarted by a restore.
+The GUI saves meaningful changes after a short debounce and saves periodically every 30 seconds by default. Theme & Settings provides an autosave toggle, an interval from 5 to 3600 seconds, and save, restore, and discard actions. The snapshot includes the interface language, open chats and drafts, books, Canvas and LoRA Studio settings, Dub Studio inputs, Viewer state, and the selected screen. Active workers are not restarted by a restore.
 
 Snapshots are written to `<data>/autosave/session.json` using a synced temporary file and atomic replacement. The previous valid copy is `<data>/autosave/session.json.bak`; a corrupt main file falls back to that backup. `<data>/autosave/running.lock` is created at startup and removed on clean GUI exit, including `meais gui quit`.
 
@@ -94,7 +96,7 @@ meais gui action wizard-example <chat|books|canvas|forge|dubbing|viewer>
 
 The wizard opens automatically when `<data>/setup/wizard.json` is absent. Skip and Finish persist `skipped` and `completed` outcomes respectively; Theme & Settings can reopen the wizard without deleting that marker. `setup reset` removes the marker and its backup so the next GUI launch counts as a first run. All three `setup` subcommands work without a running GUI.
 
-`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. Tiers below 24 GB select the optimized `z-image-turbo-bf16-16gb` FP8 preset. Systems with at least 23,000 MB of VRAM and at least 60,000 MB of total system RAM select `z-image-turbo-bf16`, combining the BF16 transformer with the FP8 text encoder; the RAM cutoff allows the usual reporting gap on 64 GB machines. Systems with 24 GB VRAM but less total RAM also select the FP8 preset to avoid paging during staging. Image downloads also include the scheduler, tokenizer, VAE, and pipeline metadata from the Turbo mirror's `main` branch. Chat and dubbing retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
+`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. Tiers below 24 GB select the optimized `z-image-turbo-bf16-16gb` FP8 preset. Systems with at least 23,000 MB of VRAM and at least 60,000 MB of total system RAM select `z-image-turbo-bf16`, combining the BF16 transformer with the FP8 text encoder; the RAM cutoff allows the usual reporting gap on 64 GB machines. Systems with 24 GB VRAM but less total RAM also select the FP8 preset to avoid paging during staging. Image downloads also include the scheduler, tokenizer, VAE, and pipeline metadata from the Turbo mirror's `main` branch. Chat and Dub Studio retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
 
 The Downloads step lists the recommended models, known package sizes, installation state, and ffmpeg. A model Download action queues each verified catalog file as a separate resumable background job with SHA-256 verification. The ffmpeg action uses the pinned ffmpeg installer. Both appear in the job progress UI and persisted Job log, and both are cancellable. Merely opening the wizard, changing steps, or requesting a plan never queues a download. Skip remains available during transfers.
 
@@ -155,6 +157,28 @@ meais images canvas "A watercolor landscape" --execute --output ./canvas.webp
 Execution is opt-in. `--output` requires `--execute`; without `--output`, the generated image is
 written beneath `canvas-output/`. The worker may require an installed model and age estimator.
 
+## Auto-Dataset Wizard
+
+```sh
+# Validate and print the forgecraft.forge.prepare_dataset request (default dry run).
+meais images prepare-dataset --input ./raw-photos --output ./prepared --trigger sks
+# Prepare with a size preset; Expert/NSFW caption routing is explicitly opt-in.
+meais images prepare-dataset --input ./raw-photos --output ./prepared --trigger sks --resolution 768 --nsfw --execute
+```
+
+The input folder must exist and the trigger token is required. `--resolution` accepts `512`, `768` (default), or `1024`; omitting `--execute` performs no preparation. With `--execute`, the `forgecraft.forge.prepare_dataset` worker scans, resizes, captions, and screens photos and returns the quality and rejection summary, report path, and per-image results. Use `--json` for machine-readable output. In **LoRA Studio → Image LoRA**, the same wizard accepts a raw photo folder and preset, inherits the unified Expert sidebar `nsfw_enabled` choice, and polls the worker asynchronously. It displays accepted/rejected quality counts (blurry, duplicate, low-resolution, corrupt, outlier-face), and caption clothing counts when NSFW is enabled. Captions are editable and saved to the reported `.txt` file. Successful preparation fills the training dataset path; **Use training dataset** also provides a one-click handoff.
+
+## Merge LoRA
+
+```sh
+# Inspect a deterministic merge plan without executing it.
+meais images merge-lora --lora ./first.safetensors --lora ./second.safetensors --output ./merged.safetensors
+# Optional PATH=WEIGHT syntax and local execution.
+meais images merge-lora --lora ./first.safetensors=0.7 --lora ./second.safetensors=0.3 --rank 16 --output ./merged.safetensors --execute
+```
+
+`merge-lora` requires at least two local LoRA files, a power-of-two rank from 1 through 256, finite non-negative weights, and identical input architectures/ranks. `--alpha` and `--name` optionally set the merged adapter's alpha and output name. `--content-rating auto|sfw|nsfw` defaults to `auto`, which classifies inputs from their local provenance. The resulting merge report includes the common provenance policy and a `NOASSERTION` license; the tool does not invent new rights or attestations.
+
 ## LoRA Studio validation
 
 ```bash
@@ -169,7 +193,7 @@ The command scans a supplied dataset and prints pass, warning, pending, and fail
 
 Canvas accepts `--lora <PATH>` and `--lora-scale <FLOAT>` (default `1.0`), plus `--base-lora <PATH>` and `--base-lora-scale <FLOAT>`. The optional paths and scales appear in the printed plan and JSON worker request only when the corresponding LoRA is selected.
 
-`train-lora` validates and prints a training plan by default, without starting the GPU worker. `--dataset`, `--output`, and `--trigger` are required. `--steps` defaults to `1000`; `--rank`, `--lr`, `--checkpoint-every`, `--model-id`, `--base-lora`, and `--base-lora-scale` are optional. Add `--execute` to run the `forgecraft.forge.train_lora` request through the same Python resolution as Canvas.
+`train-lora` validates and prints a request plan. For Z-Image-Turbo, GUI and live CLI execution automatically add the installed Ostris `zimage-turbo-training-adapter` file to `training_adapter_path`; a missing adapter is left unset and custom base models are respected.
 
 ```sh
 meais images train-lora --dataset ./dataset --output ./adapter.safetensors --trigger sks

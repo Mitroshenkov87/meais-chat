@@ -1,4 +1,5 @@
 pub mod about;
+pub mod auto_dataset;
 pub mod books;
 pub mod chat;
 pub mod command_palette;

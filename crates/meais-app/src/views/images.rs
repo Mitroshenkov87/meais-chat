@@ -44,8 +44,13 @@ pub fn show_canvas(
     nsfw_enabled: bool,
 ) -> Option<CrossTabCommand> {
     state.set_nsfw_enabled(nsfw_enabled);
-    let mut open_in_viewer = None;
+    state.poll_prompt_improvement();
+    if state.is_prompt_improving() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     let mut action = None;
+    let mut open_in_viewer = None;
     page_header(
         ui,
         t(language, "Generate images"),
@@ -63,6 +68,7 @@ pub fn show_canvas(
         thumbnails,
         manual_settings,
         reduced_motion,
+        nsfw_enabled,
         &mut action,
         &mut open_in_viewer,
     );
@@ -140,6 +146,7 @@ pub fn show_forge(
     match state.forge_tab {
         ModelForgeTab::Image => {
             state.ensure_forge_storage(paths);
+            super::auto_dataset::show(ui, language, state, paths, runtime);
             let mut action = None;
             forge(
                 ui,
@@ -175,7 +182,7 @@ pub fn show_forge(
                     ForgeAction::InspectSource => state.inspect_training_source(),
                     ForgeAction::ValidateTraining => state.validate_training(),
                     ForgeAction::StartTraining => {
-                        if let Some(job) = state.prepare_training_job() {
+                        if let Some(job) = state.prepare_training_job_with_models(paths) {
                             jobs.start_lora(job);
                         }
                     }
@@ -219,6 +226,7 @@ fn canvas(
     thumbnails: &mut ThumbnailCache,
     manual_settings: bool,
     reduced_motion: bool,
+    nsfw_enabled: bool,
     action: &mut Option<CanvasAction>,
     open: &mut Option<PathBuf>,
 ) {
@@ -234,18 +242,25 @@ fn canvas(
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(tr("Prompt")).strong().color(TEXT_PRIMARY));
                 if icon_text_button(ui, OrbIcon::Rename, tr("Improve prompt")).clicked() {
-                    let russian = if state.enhance_with_llm {
-                        state.enhance_target_lang.trim().eq_ignore_ascii_case("ru")
+                    let russian = state.enhance_target_lang.trim().eq_ignore_ascii_case("ru")
+                        || language == Language::Russian;
+                    if state.enhance_with_llm {
+                        match MeaisPaths::resolve() {
+                            Ok(paths) => {
+                                state.start_prompt_improvement(paths, nsfw_enabled, russian);
+                            }
+                            Err(error) => {
+                                state.notice = Some(format!(
+                                    "Local LLM is unavailable ({error}); choose local polish or check MEAIS model settings"
+                                ));
+                            }
+                        }
                     } else {
-                        language == Language::Russian
-                    };
-                    state.improve_canvas_prompt(russian);
-                    if state.enhance_with_llm && state.prompt_improved {
-                        state.notice = Some(
-                            "Applied instant local polish; run `meais images enhance-prompt` for full LLM expansion"
-                                .into(),
-                        );
+                        state.improve_canvas_prompt(russian);
                     }
+                }
+                if state.is_prompt_improving() {
+                    ui.spinner();
                 }
                 ui.checkbox(&mut state.enhance_with_llm, "LLM");
                 if state.enhance_with_llm {

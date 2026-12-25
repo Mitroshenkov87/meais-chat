@@ -1,6 +1,6 @@
 [package]
 name = "meais-dubbing"
-description = "Movie Dubber local video translation, voice cloning, and MKV production for MEAIS Chat"
+description = "Dub Studio local video translation, voice cloning, and MKV production for MEAIS Chat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
