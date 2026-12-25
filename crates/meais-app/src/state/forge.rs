@@ -602,7 +602,7 @@ impl ImagesViewState {
             "MEAIS_MODELS_DIR".into(),
             paths.models().to_string_lossy().into_owned(),
         );
-        let bridge = AutoDatasetBridge::new(spec, GpuLock::from_paths(paths));
+        let bridge = AutoDatasetBridge::new(spec);
         let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
         self.auto_dataset.progress = None;
         self.auto_dataset.progress_rx = Some(progress_rx);

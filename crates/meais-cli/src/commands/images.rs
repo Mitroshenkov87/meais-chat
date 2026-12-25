@@ -837,7 +837,7 @@ async fn execute_prepare_dataset(
         "MEAIS_MODELS_DIR".into(),
         paths.models().to_string_lossy().into_owned(),
     );
-    let bridge = AutoDatasetBridge::new(spec, GpuLock::from_paths(paths));
+    let bridge = AutoDatasetBridge::new(spec);
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<meais_core::worker::WorkerProgress>();
     let printer = tokio::spawn(async move {

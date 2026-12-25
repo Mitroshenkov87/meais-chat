@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use meais_core::gpu_lock::GpuLock;
 use meais_core::worker::{
     WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerLog, WorkerLogLevel, WorkerMessage,
     WorkerProgress, WorkerRequest, WorkerSpec, WorkerSupervisor,
@@ -239,18 +238,15 @@ pub struct AutoDatasetBridge {
 }
 
 impl AutoDatasetBridge {
-    pub fn new(mut spec: WorkerSpec, gpu_lock: GpuLock) -> Self {
+    pub fn new(mut spec: WorkerSpec) -> Self {
         spec.app = "meais-chat".into();
         spec.tab = "images/forge/auto-dataset".into();
-        spec.requires_gpu = true;
-        if spec.vram_mb == 0 {
-            spec.vram_mb = 8_192;
-        }
+        spec.requires_gpu = false;
         if spec.kill_timeout == Duration::ZERO {
             spec.kill_timeout = Duration::from_secs(5);
         }
         Self {
-            supervisor: WorkerSupervisor::new(spec).with_gpu_lock(gpu_lock),
+            supervisor: WorkerSupervisor::new(spec),
         }
     }
 
@@ -322,9 +318,13 @@ impl AutoDatasetBridge {
                     }
                 },
                 None => {
-                    return Err(ImagesError::Worker(
-                        "the worker event stream ended unexpectedly".into(),
-                    ));
+                    return match handle.wait().await {
+                        Err(error) => Err(error.into()),
+                        Ok(code) => Err(ImagesError::Worker(format!(
+                            "the worker event stream ended unexpectedly (worker exited with code {})",
+                            code.code()
+                        ))),
+                    };
                 }
             }
         }
@@ -565,15 +565,28 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_bridge_returns_before_spawning_worker() {
-        let bridge = AutoDatasetBridge::new(
-            WorkerSpec::new("unused-images-worker"),
-            GpuLock::new("unused-gpu.lock"),
-        );
+        let bridge = AutoDatasetBridge::new(WorkerSpec::new("unused-images-worker"));
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         let result = bridge
             .prepare_dataset(&sample_config(), None, cancellation)
             .await;
         assert!(matches!(result, Err(ImagesError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn launch_failure_surfaces_the_supervisor_error() {
+        let missing_worker = "meais-test-missing-auto-dataset-worker";
+        let bridge = AutoDatasetBridge::new(WorkerSpec::new(missing_worker));
+        let error = bridge
+            .prepare_dataset(&sample_config(), None, CancellationToken::new())
+            .await
+            .expect_err("a missing worker executable must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("spawning") && message.contains(missing_worker),
+            "unexpected error: {message}"
+        );
+        assert!(!message.contains("event stream ended unexpectedly"));
     }
 }
