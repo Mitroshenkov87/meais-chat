@@ -84,6 +84,7 @@ At startup, a session left by an unclean shutdown is restored automatically with
 meais setup status [--json]
 meais setup plan [--json]
 meais setup reset [--json]
+meais setup sd-cli [--backend vulkan|cpu|cuda12] [--force]
 meais gui action open-setup-wizard
 meais gui action wizard-next
 meais gui action wizard-back
@@ -96,7 +97,7 @@ meais gui action wizard-example <chat|books|canvas|lora-studio|dub-studio|viewer
 
 The wizard opens automatically when `<data>/setup/wizard.json` is absent. Skip and Finish persist `skipped` and `completed` outcomes respectively; Theme & Settings can reopen the wizard without deleting that marker. `setup reset` removes the marker and its backup so the next GUI launch counts as a first run. All three `setup` subcommands work without a running GUI.
 
-`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. Tiers below 24 GB select the optimized `z-image-turbo-bf16-16gb` FP8 preset. Systems with at least 23,000 MB of VRAM and at least 60,000 MB of total system RAM select `z-image-turbo-bf16`, combining the BF16 transformer with the FP8 text encoder; the RAM cutoff allows the usual reporting gap on 64 GB machines. Systems with 24 GB VRAM but less total RAM also select the FP8 preset to avoid paging during staging. Image downloads also include the scheduler, tokenizer, VAE, and pipeline metadata from the Turbo mirror's `main` branch. Chat and Dub Studio retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
+`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads and includes the managed sd-cli installation or planned release asset. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. Tiers below 24 GB select the optimized `z-image-turbo-bf16-16gb` FP8 preset. Systems with at least 23,000 MB of VRAM and at least 60,000 MB of total system RAM select `z-image-turbo-bf16`, combining the BF16 transformer with the FP8 text encoder; the RAM cutoff allows the usual reporting gap on 64 GB machines. Systems with 24 GB VRAM but less total RAM also select the FP8 preset to avoid paging during staging. Image downloads also include the scheduler, tokenizer, VAE, and pipeline metadata from the Turbo mirror's `main` branch. Chat and Dub Studio retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
 
 The Downloads step lists the recommended models, known package sizes, installation state, and ffmpeg. A model Download action queues each verified catalog file as a separate resumable background job with SHA-256 verification. The ffmpeg action uses the pinned ffmpeg installer. Both appear in the job progress UI and persisted Job log, and both are cancellable. Merely opening the wizard, changing steps, or requesting a plan never queues a download. Skip remains available during transfers.
 

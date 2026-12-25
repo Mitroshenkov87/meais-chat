@@ -1,6 +1,9 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use meais_core::hardware::HardwareProfile;
+use meais_core::sd_cli::{
+    current_sd_cli_asset, discover_managed_sd_cli, ensure_sd_cli_with_force, SdCliBackend,
+};
 use meais_core::setup::{
     model_download_plan, recommendation_for_profile, SetupMarkerStore, SetupOutcome,
 };
@@ -20,6 +23,12 @@ enum SetupCommand {
     Status,
     Reset,
     Plan,
+    SdCli {
+        #[arg(long, default_value = "vulkan")]
+        backend: SdCliBackend,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 pub async fn run(args: SetupArgs, paths: &MeaisPaths, json_output: bool) -> Result<()> {
@@ -60,6 +69,29 @@ pub async fn run(args: SetupArgs, paths: &MeaisPaths, json_output: bool) -> Resu
                 ),
             )
         }
+        SetupCommand::SdCli { backend, force } => {
+            let installed = ensure_sd_cli_with_force(
+                paths.tools(),
+                backend,
+                std::future::pending::<()>(),
+                force,
+            )
+            .await?;
+            let data = json!({
+                "program": "sd-cli",
+                "backend": backend.as_str(),
+                "release": meais_core::sd_cli::SD_CPP_RELEASE,
+                "path": installed,
+                "forced": force,
+            });
+            let human = format!(
+                "sd-cli: installed ({} backend, release {})\nPath: {}",
+                backend.as_str(),
+                meais_core::sd_cli::SD_CPP_RELEASE,
+                data["path"].as_str().unwrap_or("unknown path")
+            );
+            emit(json_output, "setup sd-cli", data, human)
+        }
         SetupCommand::Plan => {
             let (profile, detection_error) = match HardwareProfile::probe() {
                 Ok(profile) => (Some(profile), None),
@@ -68,6 +100,12 @@ pub async fn run(args: SetupArgs, paths: &MeaisPaths, json_output: bool) -> Resu
             let recommendation = recommendation_for_profile(profile.as_ref());
             let models = model_download_plan(paths, &recommendation);
             let ffmpeg = meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools());
+            let sd_cli = discover_managed_sd_cli(&paths.tools());
+            let sd_cli_backend = SdCliBackend::default();
+            let sd_cli_asset = current_sd_cli_asset(sd_cli_backend);
+            let sd_cli_asset_name = sd_cli_asset.as_ref().ok().map(|asset| asset.archive_name);
+            let sd_cli_asset_size = sd_cli_asset.as_ref().ok().map(|asset| asset.archive_bytes);
+            let sd_cli_asset_error = sd_cli_asset.err().map(|error| error.to_string());
             let data = json!({
                 "hardware": profile,
                 "detection_error": detection_error,
@@ -77,6 +115,15 @@ pub async fn run(args: SetupArgs, paths: &MeaisPaths, json_output: bool) -> Resu
                     "installed": ffmpeg.is_some(),
                     "path": ffmpeg,
                     "size_bytes": Value::Null,
+                },
+                "sd_cli": {
+                    "installed": sd_cli.is_some(),
+                    "path": sd_cli,
+                    "install_directory": meais_core::sd_cli::managed_sd_cli_dir(&paths.tools()),
+                    "backend": sd_cli_backend.as_str(),
+                    "asset": sd_cli_asset_name,
+                    "size_bytes": sd_cli_asset_size,
+                    "error": sd_cli_asset_error,
                 },
                 "downloads_started": false,
             });
@@ -154,6 +201,26 @@ fn plan_text(data: &Value) -> String {
             data["ffmpeg"]["path"].as_str().unwrap_or("installed")
         } else {
             "not installed; size unknown"
+        }
+    ));
+    lines.push(format!(
+        "sd-cli: {}",
+        if data["sd_cli"]["installed"].as_bool().unwrap_or(false) {
+            data["sd_cli"]["path"]
+                .as_str()
+                .unwrap_or("installed")
+                .to_owned()
+        } else if let Some(asset) = data["sd_cli"]["asset"].as_str() {
+            let size = data["sd_cli"]["size_bytes"].as_u64().unwrap_or(0);
+            format!(
+                "not installed; planned {asset}, {:.1} MiB",
+                size as f64 / (1024.0 * 1024.0)
+            )
+        } else {
+            format!(
+                "not installed; {}",
+                data["sd_cli"]["error"].as_str().unwrap_or("unavailable")
+            )
         }
     ));
     lines.push("No downloads started.".into());

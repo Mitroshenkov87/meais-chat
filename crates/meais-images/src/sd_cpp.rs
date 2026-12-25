@@ -1,6 +1,8 @@
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use crate::{ImagesError, Result};
 
@@ -29,10 +31,12 @@ pub struct SdCppPlan {
 /// Locate sd-cli using explicit values, without reading or modifying process state.
 ///
 /// An environment or configured path is used only when it names an existing file.
-/// Otherwise, both `sd-cli` and `sd-cli.exe` are searched for in each PATH entry.
+/// Otherwise, the managed `<tools>/sd-cpp` directory and then PATH are searched
+/// for both `sd-cli` and `sd-cli.exe`.
 pub fn detect_sd_cli_with(
     env_value: Option<&OsStr>,
     configured_path: Option<&Path>,
+    tools: Option<&Path>,
     path_value: Option<&OsStr>,
 ) -> Option<PathBuf> {
     env_value
@@ -43,6 +47,7 @@ pub fn detect_sd_cli_with(
                 .filter(|path| path.is_file())
                 .map(Path::to_path_buf)
         })
+        .or_else(|| tools.and_then(meais_core::sd_cli::discover_managed_sd_cli))
         .or_else(|| {
             let path_value = path_value?;
             std::env::split_paths(path_value).find_map(|directory| {
@@ -56,9 +61,22 @@ pub fn detect_sd_cli_with(
 
 /// Locate an optional sd-cli installation using the real process environment.
 pub fn detect_sd_cli(configured_path: Option<&Path>) -> Option<PathBuf> {
+    let tools = meais_core::MeaisPaths::resolve()
+        .ok()
+        .map(|paths| paths.tools());
+    detect_sd_cli_at(configured_path, tools.as_deref())
+}
+
+/// Locate sd-cli for a specific MEAIS tools directory.
+pub fn detect_sd_cli_at(configured_path: Option<&Path>, tools: Option<&Path>) -> Option<PathBuf> {
     let env_value = std::env::var_os(SD_CLI_PATH_ENV);
     let path_value = std::env::var_os("PATH");
-    detect_sd_cli_with(env_value.as_deref(), configured_path, path_value.as_deref())
+    detect_sd_cli_with(
+        env_value.as_deref(),
+        configured_path,
+        tools,
+        path_value.as_deref(),
+    )
 }
 
 /// Build portable sd-cli arguments, including memory-saving defaults for every tier.
@@ -107,6 +125,94 @@ pub fn sd_cpp_command(binary: &Path, plan: &SdCppPlan) -> Command {
     command
 }
 
+/// Run sd-cli on a blocking worker, killing the child if cancellation is requested.
+pub async fn run_sd_cpp_cancellable(
+    binary: Option<PathBuf>,
+    plan: SdCppPlan,
+    cancellation: crate::CancellationToken,
+) -> Result<Output> {
+    tokio::task::spawn_blocking(move || {
+        run_sd_cpp_cancellable_blocking(binary.as_deref(), &plan, cancellation)
+    })
+    .await
+    .map_err(|error| ImagesError::Worker(format!("sd-cli task failed: {error}")))?
+}
+
+fn run_sd_cpp_cancellable_blocking(
+    binary: Option<&Path>,
+    plan: &SdCppPlan,
+    cancellation: crate::CancellationToken,
+) -> Result<Output> {
+    let binary = binary.ok_or_else(|| {
+        ImagesError::Worker(format!(
+            "sd-cli is unavailable; set {SD_CLI_PATH_ENV} or use the default Python worker"
+        ))
+    })?;
+    let mut child = sd_cpp_command(binary, plan)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| ImagesError::io(format!("launching {}", binary.display()), error))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ImagesError::Worker("sd-cli stdout was not piped".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ImagesError::Worker("sd-cli stderr was not piped".into()))?;
+    let stdout_reader = std::thread::spawn(move || read_output(stdout));
+    let stderr_reader = std::thread::spawn(move || read_output(stderr));
+
+    let (status, cancelled) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status, false),
+            Ok(None) if cancellation.is_cancelled() => {
+                child.kill().map_err(|error| {
+                    ImagesError::io(format!("killing {}", binary.display()), error)
+                })?;
+                let status = child.wait().map_err(|error| {
+                    ImagesError::io(format!("waiting for {}", binary.display()), error)
+                })?;
+                break (status, true);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ImagesError::io(
+                    format!("waiting for {}", binary.display()),
+                    error,
+                ));
+            }
+        }
+    };
+    let stdout = join_reader(stdout_reader)?;
+    let stderr = join_reader(stderr_reader)?;
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
+    if cancelled || cancellation.is_cancelled() {
+        return Err(ImagesError::Cancelled);
+    }
+    check_sd_cpp_output(output)
+}
+
+fn read_output(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn join_reader(reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>) -> Result<Vec<u8>> {
+    reader
+        .join()
+        .map_err(|_| ImagesError::Worker("an sd-cli output reader panicked".into()))?
+        .map_err(|error| ImagesError::io("reading sd-cli process output", error))
+}
+
 /// Run an optionally detected sd-cli binary and preserve successful process output.
 pub fn run_sd_cpp(binary: Option<&Path>, plan: &SdCppPlan) -> Result<Output> {
     let binary = binary.ok_or_else(|| {
@@ -117,6 +223,10 @@ pub fn run_sd_cpp(binary: Option<&Path>, plan: &SdCppPlan) -> Result<Output> {
     let output = sd_cpp_command(binary, plan)
         .output()
         .map_err(|error| ImagesError::io(format!("launching {}", binary.display()), error))?;
+    check_sd_cpp_output(output)
+}
+
+fn check_sd_cpp_output(output: Output) -> Result<Output> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
@@ -140,8 +250,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        build_sd_cpp_args, detect_sd_cli_with, run_sd_cpp, sd_cpp_command, SdCppPlan,
-        SD_CLI_PATH_ENV,
+        build_sd_cpp_args, detect_sd_cli_with, run_sd_cpp, run_sd_cpp_cancellable,
+        run_sd_cpp_cancellable_blocking, sd_cpp_command, SdCppPlan, SD_CLI_PATH_ENV,
     };
 
     fn plan(vram_mb: u32) -> SdCppPlan {
@@ -272,16 +382,17 @@ mod tests {
             detect_sd_cli_with(
                 Some(env_binary.as_os_str()),
                 Some(&configured_binary),
+                None,
                 Some(&path),
             ),
             Some(env_binary)
         );
         assert_eq!(
-            detect_sd_cli_with(None, Some(&configured_binary), Some(&path)),
+            detect_sd_cli_with(None, Some(&configured_binary), None, Some(&path)),
             Some(configured_binary)
         );
         assert_eq!(
-            detect_sd_cli_with(None, None, Some(&path)),
+            detect_sd_cli_with(None, None, None, Some(&path)),
             Some(path_binary)
         );
     }
@@ -294,27 +405,106 @@ mod tests {
         touch(&configured_binary);
 
         assert_eq!(
-            detect_sd_cli_with(Some(missing.as_os_str()), Some(&configured_binary), None,),
+            detect_sd_cli_with(
+                Some(missing.as_os_str()),
+                Some(&configured_binary),
+                None,
+                None,
+            ),
             Some(configured_binary)
         );
 
         let not_a_file = directory.path();
         assert_eq!(
-            detect_sd_cli_with(Some(not_a_file.as_os_str()), Some(not_a_file), None),
+            detect_sd_cli_with(Some(not_a_file.as_os_str()), Some(not_a_file), None, None),
             None
         );
-        assert_eq!(detect_sd_cli_with(None, None, None), None);
+        assert_eq!(detect_sd_cli_with(None, None, None, None), None);
         let empty_path = std::env::join_paths([directory.path()]).expect("empty test PATH");
-        assert_eq!(detect_sd_cli_with(None, None, Some(&empty_path)), None);
+        assert_eq!(
+            detect_sd_cli_with(None, None, None, Some(&empty_path)),
+            None
+        );
     }
 
     #[test]
-    fn windows_binary_name_is_found_on_path() {
+    fn managed_install_precedes_path_detection() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let tools = directory.path().join("tools");
+        let managed = tools.join("sd-cpp");
+        let path_directory = directory.path().join("bin");
+        fs::create_dir_all(&managed).expect("managed directory");
+        fs::create_dir(&path_directory).expect("PATH directory");
+        let managed_binary = managed.join("sd-cli");
+        let path_binary = path_directory.join("sd-cli");
+        touch(&managed_binary);
+        touch(&path_binary);
+        let path = std::env::join_paths([&path_directory]).expect("test PATH");
+        assert_eq!(
+            detect_sd_cli_with(None, None, Some(&tools), Some(&path)),
+            Some(managed_binary)
+        );
+    }
+
+    #[test]
+    fn windows_binary_name_is_found_on_managed_install_and_path() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let binary = directory.path().join("sd-cli.exe");
         touch(&binary);
         let path = std::env::join_paths([directory.path()]).expect("test PATH");
-        assert_eq!(detect_sd_cli_with(None, None, Some(&path)), Some(binary));
+        assert_eq!(
+            detect_sd_cli_with(None, None, None, Some(&path)),
+            Some(binary)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_kills_a_running_sd_cli_process() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let binary = directory.path().join("sd-cli");
+        fs::write(&binary, "#!/bin/sh\nwhile :; do :; done\n").expect("test sd-cli");
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+            .expect("executable test sd-cli");
+        let cancellation = crate::CancellationToken::new();
+        let trigger = cancellation.clone();
+        let cancel_after_start = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_sd_cpp_cancellable(Some(binary), plan(8 * 1024), cancellation),
+        )
+        .await
+        .expect("cancellation must not leave sd-cli running")
+        .expect_err("cancelled");
+        assert!(matches!(error, crate::ImagesError::Cancelled));
+        cancel_after_start.await.expect("cancellation task");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sd_cli_returns_its_stdout_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let binary = directory.path().join("sd-cli");
+        fs::write(
+            &binary,
+            "#!/bin/sh\nprintf 'generated'\nprintf 'warning' >&2\n",
+        )
+        .expect("test sd-cli");
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+            .expect("executable test sd-cli");
+        let cancellation = crate::CancellationToken::new();
+        let output = run_sd_cpp_cancellable_blocking(Some(&binary), &plan(8 * 1024), cancellation)
+            .expect("successful sd-cli");
+        assert_eq!(output.stdout, b"generated");
+        assert_eq!(output.stderr, b"warning");
     }
 
     #[test]

@@ -18,4 +18,7 @@ pub use spec::{
     CanvasJobSpec, EnlargeUpscaleRequest, GenerationMode, ImageSize, LoraStackEntry, OutputFormat,
     RegionRefineSpec, SamplerConfig, DEFAULT_BASE_MODEL_ID, MAX_OUTPAINT_SIDE,
 };
-pub use worker::{CanvasJobResult, CanvasProgressEvent, CanvasWorkerBridge};
+pub use worker::{
+    select_image_backend, CanvasJobResult, CanvasProgressEvent, CanvasWorkerBridge, ImageBackend,
+    IMAGE_BACKEND_ENV,
+};

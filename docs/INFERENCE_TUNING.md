@@ -67,3 +67,20 @@ The target comes from the plan's reserved VRAM headroom. If fit is not enabled, 
 GPU locking, image/TTS exclusion, and idle GPU-lock release are unchanged.
 
 The tiered planning and practical inference defaults were inspired by ideas in the MIT-licensed [alesha-pro/inference-optimization-playbook](https://github.com/alesha-pro/inference-optimization-playbook) by Alexey Fateev (@superalesha). The CPU-side `-ot` expert override and guarded `--fit` ideas were informed by [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) (MIT) and modern llama.cpp. These are idea references only; no code was copied.
+
+## GGUF image generation with stable-diffusion.cpp
+
+Canvas text-to-image jobs with an unambiguous local diffusion GGUF and PNG, WebP, or JPEG output use the MIT-licensed [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) `sd-cli` runtime. When it is missing, an eligible Canvas job automatically provisions it into `<MEAIS_HOME>/tools/sd-cpp`; a provisioning failure falls back to Python and is cached until the process exits. Successful installation is returned without another download. MEAIS pins release **master-1307-0a45f1e**. Vulkan is the default backend; a failed Vulkan download retries the CPU archive, while CUDA 12 can be selected explicitly on Windows x86_64. macOS arm64 Vulkan and CPU both select its single published archive.
+
+Install or inspect the runtime with:
+
+```bash
+meais setup sd-cli [--backend vulkan|cpu|cuda12] [--force]
+meais setup plan
+```
+
+`setup plan` does not download anything. Detection checks `MEAIS_SD_CLI_PATH`, an explicit configured path, the managed `tools/sd-cpp` directory, then `PATH`. CPU and CUDA archives are not selected on unsupported platforms; CUDA 12 is Windows-only.
+
+Explicit `model_path`, `checkpoint_path`, or `gguf_path` parameters, a GGUF `base_model_id`, or a single diffusion GGUF in the selected model's local directory enables this route. Encoder/VAE-named GGUF files and ambiguous diffusion selections are not routed. Only plain text-to-image jobs with PNG, WebP, or JPEG output use `sd-cli`; PNG is direct and WebP/JPEG are converted using the workspace `image` crate. Edits, multi-LoRA stack jobs, provenance, AVIF, and diffusers models retain the Python worker. `MEAIS_IMAGE_BACKEND=python` forces the Python path. A provisioning or runtime failure logs a warning and retries Python, but job cancellation does not. Both paths use the same GPU lock and post-generation content checks.
+
+The sd-cli plan enables memory mapping and diffusion Flash Attention. At 12,288 MiB total VRAM or less it adds VAE tiling and CPU offload; at 6,144 MiB or less it also places CLIP on CPU. `vram_mb` or `vram_override_mb` parameters override the hardware probe. Single-LoRA jobs pass the file's parent through `--lora-model-dir` and add `<lora:stem:scale>` to the prompt unless already present.

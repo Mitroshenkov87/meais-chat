@@ -336,7 +336,9 @@ impl CanvasJobSpec {
                 "the prompt must not be empty",
             ));
         }
-        validate_model_id(&self.base_model_id)?;
+        if !self.base_model_id.to_ascii_lowercase().ends_with(".gguf") {
+            validate_model_id(&self.base_model_id)?;
+        }
         if self.width == 0 || self.height == 0 {
             return Err(ImagesError::invalid_input(
                 "Canvas job",

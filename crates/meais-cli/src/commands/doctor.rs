@@ -54,7 +54,14 @@ pub async fn run(_args: DoctorArgs, paths: &MeaisPaths, json_output: bool) -> Re
         "store_stub_seen": !python_stub_paths.is_empty(),
         "store_stub_paths": python_stub_paths,
     });
+    let sd_cli = meais_images::sd_cpp::detect_sd_cli_at(None, Some(&paths.tools()));
+    let sd_cli_worker = json!({
+        "program": "sd-cli",
+        "available": sd_cli.is_some(),
+        "path": sd_cli,
+    });
     let workers = std::iter::once(python_worker)
+        .chain(std::iter::once(sd_cli_worker))
         .chain(
             ["ffmpeg", "ffprobe", "llama-server"]
                 .into_iter()
@@ -195,13 +202,46 @@ fn executable_extensions() -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::{doctor_is_healthy, find_executable};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
 
     #[test]
     fn missing_python_is_not_healthy() {
         assert!(!doctor_is_healthy(true, false));
         assert!(doctor_is_healthy(true, true));
         assert!(!doctor_is_healthy(false, true));
+    }
+
+    #[test]
+    fn missing_sd_cli_does_not_make_doctor_unhealthy() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let tools = directory.path().join("tools");
+        let sd_cli = meais_images::sd_cpp::detect_sd_cli_with(
+            None,
+            None,
+            Some(&tools),
+            Some(OsStr::new("")),
+        );
+        assert!(sd_cli.is_none());
+        assert!(doctor_is_healthy(true, true));
+
+        let managed = tools.join("sd-cpp");
+        std::fs::create_dir_all(&managed).expect("managed directory");
+        let binary = managed.join(if cfg!(windows) {
+            "sd-cli.exe"
+        } else {
+            "sd-cli"
+        });
+        std::fs::write(&binary, b"fixture").expect("sd-cli fixture");
+        assert_eq!(
+            meais_images::sd_cpp::detect_sd_cli_with(
+                None,
+                None,
+                Some(&tools),
+                Some(OsStr::new("")),
+            ),
+            Some(binary)
+        );
+        assert!(doctor_is_healthy(true, true));
     }
 
     #[test]
