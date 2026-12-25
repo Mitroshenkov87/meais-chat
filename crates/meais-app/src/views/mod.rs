@@ -5,6 +5,7 @@ pub mod command_palette;
 pub mod dubbing;
 pub mod images;
 pub mod job_log;
+pub(crate) mod lora_merge;
 pub mod models;
 pub mod p2p;
 pub mod right_panel;

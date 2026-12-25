@@ -62,6 +62,11 @@ enum ChatEvent {
     Finished(Result<String, String>),
 }
 
+fn sync_nsfw_mode(state: &mut AppState) {
+    let enabled = state.settings.nsfw_enabled;
+    state.images.set_nsfw_enabled(enabled);
+}
+
 impl MeaisApp {
     pub fn new(
         creation: &eframe::CreationContext<'_>,
@@ -76,6 +81,7 @@ impl MeaisApp {
             ControlServer::start(paths.clone(), creation.egui_ctx.clone())?;
         let mut state = AppState::new(paths);
         let session = SessionManager::initialize(&state.paths.clone(), &mut state)?;
+        sync_nsfw_mode(&mut state);
         let now = Instant::now();
         let last_active_tab = state.active_tab;
         Ok(Self {
@@ -308,12 +314,14 @@ impl MeaisApp {
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
+        sync_nsfw_mode(&mut self.state);
         if self.state.right_panel.collapsed {
             return;
         }
         let ctx = ui.ctx().clone();
         let max_width = RIGHT_PANEL_MAX_WIDTH
             .min((ctx.content_rect().width() - 360.0).max(RIGHT_PANEL_MIN_WIDTH));
+        let nsfw_enabled = self.state.settings.nsfw_enabled;
         egui::Panel::right("graphite-setup-guide")
             .resizable(true)
             .default_size(RIGHT_PANEL_WIDTH)
@@ -335,11 +343,15 @@ impl MeaisApp {
                     &self.state.images,
                     &self.state.voices,
                     &self.state.models.installed,
+                    &mut self.state.settings.nsfw_enabled,
                     &mut self.state.jobs,
                     self.state.settings.reduce_motion,
                     &self.runtime,
                 );
             });
+        if self.state.settings.nsfw_enabled != nsfw_enabled {
+            self.state.images.set_nsfw_enabled(nsfw_enabled);
+        }
         if self.state.right_panel.hf_needs_repaint() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -543,6 +555,7 @@ impl MeaisApp {
                             &mut self.state.thumbnails,
                             self.state.right_panel.manual_settings,
                             reduced,
+                            self.state.settings.nsfw_enabled,
                         ) {
                             self.state.dispatch(command);
                         }
@@ -558,6 +571,8 @@ impl MeaisApp {
                             &mut self.state.thumbnails,
                             self.state.right_panel.manual_settings,
                             reduced,
+                            &self.runtime,
+                            self.state.settings.nsfw_enabled,
                         );
                         if let Some(command) = output.command {
                             self.state.dispatch(command);
@@ -589,6 +604,10 @@ impl MeaisApp {
                     ),
                 }
             });
+        views::lora_merge::poll(&mut self.state.images);
+        if self.state.images.merge.task.is_some() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {

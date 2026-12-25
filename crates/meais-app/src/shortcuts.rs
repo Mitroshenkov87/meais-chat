@@ -74,7 +74,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new(
         ShortcutId::StudioForge,
         "Ctrl+4",
-        "Open Model Forge",
+        "Open LoRA Studio",
         Some(Key::Num4),
         Modifiers::CTRL,
     ),

@@ -12,7 +12,7 @@ MEAIS Chat merges five integrated workflows into one desktop application, one sh
 
 1. **Chat** — Built-in local LLM chat layer powered by a local `llama-server` sidecar running the uncensored (abliterated) Gemma 4 12B Q4_K_M model from the MEAIS model store, with cross-tab command hooks into every creative workspace.
 2. **Books** *(BookCraft)* — Audiobook production (EPUB/FB2/TXT/DOCX ingestion, Russian stress & speaker-marking hooks, voice cloning & Qwen3-TTS narration, chapter assembly) and Plotweaver (project bible, outline & chapter drafting, continuity tracking, Markdown/EPUB/DOCX export).
-3. **Images** *(ForgeCraft)* — Canvas (text-to-image, img2img, inpaint, region refine, WebP output with embedded provenance) and Model Forge (dataset management, captioning, LoRA training, signed LoRA records, person-likeness presets).
+3. **Images** *(ForgeCraft)* — Canvas (text-to-image, img2img, inpaint, region refine, WebP output with embedded provenance) and LoRA Studio (dataset management, captioning, LoRA training, signed LoRA records, person-likeness presets).
 4. **Dubbing** *(Movie Dubber)* — Full local video dubbing pipeline (media probe, audio extraction, stem separation, ASR + diarization, local Gemma 4 12B translation, voice-cloned TTS, time-stretching alignment, MKV muxing).
 5. **Viewer** *(ViewCraft)* — Native Rust ImageGlass-style media viewer (fast directory/filmstrip index, zoom/pan/rotation, color-profile/EXIF/provenance inspection, batch WebP/PNG/JPEG/AVIF conversion) with integrated Enlarge (AI upscaling) and Clarity (AI video restoration) worker hooks.
 

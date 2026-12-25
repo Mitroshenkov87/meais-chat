@@ -311,6 +311,14 @@ mod tests {
         assert_eq!(request.operation, CANVAS_OPERATION);
         assert_eq!(request.model_id.as_deref(), Some("z-image-turbo-fp8"));
         assert_eq!(request.input["seed"].as_u64(), Some(job.seed));
+        assert_eq!(request.input["nsfw_enabled"].as_bool(), Some(false));
+
+        let mut nsfw_job = CanvasJobSpec::new("an unrestricted portrait");
+        nsfw_job.nsfw_enabled = true;
+        let request = bridge(30.0)
+            .worker_request(&nsfw_job)
+            .expect("NSFW worker request");
+        assert_eq!(request.input["nsfw_enabled"].as_bool(), Some(true));
     }
 
     #[test]

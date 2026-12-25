@@ -190,7 +190,7 @@ pub fn available_commands(state: &AppState) -> Vec<Command> {
                 ));
             }
         }
-        StudioTab::ModelForge if state.images.forge_tab == ModelForgeTab::ImageLora => {
+        StudioTab::ModelForge if state.images.forge_tab == ModelForgeTab::Image => {
             if is_running(state.jobs.lora.progress.as_ref()) {
                 commands.push(Command::new(
                     AppAction::CancelLora,
@@ -503,7 +503,7 @@ impl AppState {
                     .map(|progress| progress.id.clone())
                     .ok_or_else(|| "Voice training was not accepted".to_owned())?;
                 self.active_tab = StudioTab::ModelForge;
-                self.images.forge_tab = ModelForgeTab::Voices;
+                self.images.forge_tab = ModelForgeTab::Voice;
                 Ok(id)
             }
             "dubbing" => {
@@ -672,6 +672,7 @@ mod tests {
             mode: meais_images::forge::LoraTrainingMode::Continue,
             output_directory: directory.path().join("output"),
             adult_context: meais_images::policy::AdultContext::Sexual,
+            nsfw_enabled: true,
             model_age: None,
             ..Default::default()
         };
@@ -763,8 +764,8 @@ mod tests {
 
     #[test]
     fn command_search_supports_substrings_fuzzy_terms_and_rejections() {
-        assert!(search_score("model", "Open Model Forge").is_some());
-        assert!(search_score("omf", "Open Model Forge").is_some());
+        assert!(search_score("lora studio", "Open LoRA Studio").is_some());
+        assert!(search_score("lors", "Open LoRA Studio").is_some());
         assert!(search_score("motion settings", "Settings motion accessibility").is_some());
         assert_eq!(search_score("xyz", "New chat"), None);
         assert!(search_score("настройки", "Настройки · внешний вид").is_some());

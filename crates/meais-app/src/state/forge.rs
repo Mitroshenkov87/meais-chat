@@ -44,12 +44,99 @@ use super::{BackgroundTask, TaskPoll};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelForgeTab {
-    ImageLora,
-    Voices,
+    #[serde(alias = "canvas")]
+    #[serde(alias = "image-lora", alias = "image_lora")]
+    Image,
+    #[serde(alias = "voices")]
+    #[serde(alias = "voice_lora")]
+    Voice,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoraMergeEntryState {
+    pub path: String,
+    pub weight: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoraMergeState {
+    pub inputs: Vec<LoraMergeEntryState>,
+    pub output_path: String,
+    #[serde(default = "default_merge_rank")]
+    pub rank: u32,
+    pub alpha: String,
+    pub name: String,
+    pub content_rating: meais_images::forge::LoraMergeContentRating,
+    #[serde(skip)]
+    pub dry_run_plan: String,
+    #[serde(skip)]
+    pub task: Option<BackgroundTask<Result<meais_core::worker::WorkerResult, String>>>,
+}
+
+impl Default for LoraMergeEntryState {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            weight: 1.0,
+        }
+    }
+}
+
+impl Default for LoraMergeState {
+    fn default() -> Self {
+        Self {
+            inputs: vec![
+                LoraMergeEntryState::default(),
+                LoraMergeEntryState::default(),
+            ],
+            output_path: String::new(),
+            rank: default_merge_rank(),
+            alpha: String::new(),
+            name: String::new(),
+            content_rating: meais_images::forge::LoraMergeContentRating::Auto,
+            dry_run_plan: String::new(),
+            task: None,
+        }
+    }
+}
+
+impl Clone for LoraMergeState {
+    fn clone(&self) -> Self {
+        Self {
+            inputs: self.inputs.clone(),
+            output_path: self.output_path.clone(),
+            rank: self.rank,
+            alpha: self.alpha.clone(),
+            name: self.name.clone(),
+            content_rating: self.content_rating,
+            dry_run_plan: self.dry_run_plan.clone(),
+            task: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for LoraMergeState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoraMergeState")
+            .field("inputs", &self.inputs)
+            .field("output_path", &self.output_path)
+            .field("rank", &self.rank)
+            .field("alpha", &self.alpha)
+            .field("name", &self.name)
+            .field("content_rating", &self.content_rating)
+            .finish_non_exhaustive()
+    }
+}
+
+const fn default_merge_rank() -> u32 {
+    16
 }
 
 pub struct ImagesViewState {
     pub forge_tab: ModelForgeTab,
+    pub merge: LoraMergeState,
     pub job: CanvasJobSpec,
     pub seed_input: String,
     pub last_canvas_plan: Option<CanvasJobSpec>,
@@ -100,7 +187,8 @@ impl Default for ImagesViewState {
             .unwrap_or_default();
         let model_age_input_value = training.model_age;
         Self {
-            forge_tab: ModelForgeTab::ImageLora,
+            forge_tab: ModelForgeTab::Image,
+            merge: LoraMergeState::default(),
             job,
             seed_input,
             last_canvas_plan: None,
@@ -240,13 +328,35 @@ impl ImagesViewState {
     pub fn canvas_lora_choices(&self) -> Vec<(String, String)> {
         let mut choices: Vec<(String, String)> = Vec::new();
         for entry in &self.lora_library {
-            if !choices.iter().any(|(id, _)| id == &entry.model_id) {
-                choices.push((entry.model_id.clone(), entry.name.clone()));
+            let rating = entry
+                .path
+                .as_ref()
+                .map(meais_images::forge::lora_content_rating)
+                .unwrap_or_default();
+            if meais_images::forge::lora_visible(rating, self.job.nsfw_enabled)
+                && !choices.iter().any(|(id, _)| id == &entry.model_id)
+            {
+                choices.push((
+                    entry.model_id.clone(),
+                    format!("{} [{}]", entry.name, rating.as_str().to_uppercase()),
+                ));
             }
         }
         for lora in &self.job.loras {
-            if !choices.iter().any(|(id, _)| id == &lora.model_id) {
-                choices.push((lora.model_id.clone(), lora.model_id.clone()));
+            let rating = self
+                .lora_library
+                .iter()
+                .find(|entry| entry.model_id == lora.model_id)
+                .and_then(|entry| entry.path.as_ref())
+                .map(meais_images::forge::lora_content_rating)
+                .unwrap_or_default();
+            if meais_images::forge::lora_visible(rating, self.job.nsfw_enabled)
+                && !choices.iter().any(|(id, _)| id == &lora.model_id)
+            {
+                choices.push((
+                    lora.model_id.clone(),
+                    format!("{} [{}]", lora.model_id, rating.as_str().to_uppercase()),
+                ));
             }
         }
         choices
@@ -291,6 +401,46 @@ impl ImagesViewState {
         self.model_age_input_value = self.training.model_age;
     }
 
+    pub fn set_nsfw_enabled(&mut self, enabled: bool) {
+        self.job.nsfw_enabled = enabled;
+        self.training.nsfw_enabled = enabled;
+        if !enabled {
+            let selected_is_nsfw = self.selected_canvas_lora().is_some_and(|id| {
+                self.lora_library
+                    .iter()
+                    .find(|entry| entry.model_id == id)
+                    .and_then(|entry| entry.path.as_ref())
+                    .is_some_and(|path| {
+                        meais_images::forge::lora_content_rating(path)
+                            == meais_images::forge::ContentRating::Nsfw
+                    })
+            });
+            if selected_is_nsfw {
+                self.select_canvas_lora(None);
+            }
+            self.job.lora_path = None;
+            self.job.lora_scale = None;
+            self.job.base_lora_path = None;
+            self.job.base_lora_scale = None;
+            self.training.base_lora_path = None;
+            self.training.base_lora_scale = None;
+            self.training.adult_context = AdultContext::General;
+            if self.training.mode == LoraTrainingMode::MakeUncensored {
+                self.training.set_mode(LoraTrainingMode::New);
+            }
+            self.training.content_rating = meais_images::forge::ContentRating::Sfw;
+        } else {
+            self.training.content_rating = if self.training.base_lora_path.is_some()
+                || self.training.adult_context.is_sexual()
+                || self.training.mode == LoraTrainingMode::MakeUncensored
+            {
+                meais_images::forge::ContentRating::Nsfw
+            } else {
+                meais_images::forge::ContentRating::Sfw
+            };
+        }
+    }
+
     pub fn prepare_canvas_job(&mut self) -> Option<CanvasJobSpec> {
         match self.seed_input.trim().parse::<u64>() {
             Ok(seed) => self.job.seed = seed,
@@ -300,6 +450,10 @@ impl ImagesViewState {
             }
         }
         match self.job.validate() {
+            Ok(()) if !self.job.nsfw_enabled && self.job.base_lora_path.is_some() => {
+                self.notice = Some("Enable NSFW mode to use a base LoRA underlay".into());
+                None
+            }
             Ok(()) => Some(self.job.clone()),
             Err(error) => {
                 self.notice = Some(error.to_string());
@@ -443,6 +597,7 @@ impl ImagesViewState {
     }
 
     pub fn validate_training(&mut self) {
+        self.set_nsfw_enabled(self.training.nsfw_enabled);
         self.validation_attempted = true;
         self.notice = Some(match self.training_validation_error() {
             Some(error) => error,
@@ -451,7 +606,12 @@ impl ImagesViewState {
     }
 
     pub fn prepare_training_job(&mut self) -> Option<TrainingJob> {
+        self.set_nsfw_enabled(self.training.nsfw_enabled);
         self.sync_forge_identity();
+        if !self.training.nsfw_enabled && self.training.adult_context != AdultContext::General {
+            self.validation_attempted = true;
+            return None;
+        }
         if self.training.output_directory.as_os_str().is_empty() {
             self.training.output_directory = standard_lora_dir();
         }
@@ -736,7 +896,7 @@ impl VoiceTrainingState {
         let result = (|| {
             let mut registry = VoiceRegistry::load(paths).map_err(|error| error.to_string())?;
             let mut profile = VoiceProfile::new(self.config.voice_name.trim(), "und");
-            profile.description = "Voice trained in Model Forge".into();
+            profile.description = "Voice trained in LoRA Studio".into();
             profile.engine_voice = Some(id);
             registry
                 .create(profile.clone())
@@ -819,6 +979,66 @@ mod tests {
         assert_eq!(
             gallery_path_from_input("日本語のファイル.png"),
             PathBuf::from("日本語のファイル.png")
+        );
+    }
+
+    #[test]
+    fn lora_choices_filter_and_badge_ratings_with_the_shared_gate() {
+        let directory = tempfile::tempdir().expect("temporary LoRA library");
+        let sfw = directory.path().join("sfw.safetensors");
+        let nsfw = directory.path().join("nsfw.safetensors");
+        std::fs::write(&sfw, b"placeholder").expect("SFW LoRA fixture");
+        std::fs::write(&nsfw, b"placeholder").expect("NSFW LoRA fixture");
+        std::fs::write(
+            directory.path().join("nsfw.meais-model.json"),
+            r#"{"content_rating":"nsfw"}"#,
+        )
+        .expect("NSFW descriptor");
+        let entry = |model_id: &str, path: PathBuf| meais_images::forge::LoraLibraryEntry {
+            model_id: model_id.into(),
+            name: model_id.into(),
+            description: None,
+            path: Some(path),
+            model_store: false,
+        };
+        let mut state = ImagesViewState {
+            lora_library: vec![entry("sfw", sfw), entry("nsfw", nsfw)],
+            ..Default::default()
+        };
+        assert_eq!(
+            state.canvas_lora_choices(),
+            vec![("sfw".into(), "sfw [SFW]".into())]
+        );
+        state.set_nsfw_enabled(true);
+        assert!(state
+            .canvas_lora_choices()
+            .contains(&("nsfw".into(), "nsfw [NSFW]".into())));
+    }
+
+    #[test]
+    fn disabling_nsfw_clears_underlays_and_restricted_training_payload_fields() {
+        let mut state = ImagesViewState::default();
+        state.set_nsfw_enabled(true);
+        state.job.base_lora_path = Some(PathBuf::from("base.safetensors"));
+        state.job.base_lora_scale = Some(1.0);
+        state.training.base_lora_path = Some(PathBuf::from("base.safetensors"));
+        state.training.base_lora_scale = Some(1.0);
+        state.training.adult_context = meais_images::policy::AdultContext::Sexual;
+        state.training.content_rating = meais_images::forge::ContentRating::Nsfw;
+        state.set_nsfw_enabled(false);
+        assert!(!state.job.nsfw_enabled);
+        assert!(!state.training.nsfw_enabled);
+        assert_eq!(state.job.base_lora_path, None);
+        assert_eq!(state.job.base_lora_scale, None);
+        assert_eq!(state.training.base_lora_path, None);
+        assert_eq!(state.training.base_lora_scale, None);
+        assert_eq!(
+            state.training.adult_context,
+            meais_images::policy::AdultContext::General
+        );
+        assert_eq!(
+            state.training.content_rating,
+            meais_images::forge::ContentRating::Sfw
         );
     }
 

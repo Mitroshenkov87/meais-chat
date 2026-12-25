@@ -390,7 +390,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Chat", "Чат"),
     ("Books", "Книги"),
     ("Canvas Studio", "Холст"),
-    ("Model Forge", "Кузница"),
+    ("LoRA Studio", "LoRA Studio"),
     ("Dubbing", "Дубляж"),
     ("Viewer", "Просмотр"),
     ("MEAIS Chat · local conversations", "MEAIS Chat · локальные диалоги"),
@@ -479,7 +479,33 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Open Chat", "Открыть чат"),
     ("Open Books", "Открыть книги"),
     ("Open Canvas Studio", "Открыть Холст"),
-    ("Open Model Forge", "Открыть Кузницу"),
+    ("Open LoRA Studio", "Открыть LoRA Studio"),
+    ("Choose base LoRA...", "Выбрать базовый LoRA…"),
+    ("Choose local file...", "Выбрать локальный файл…"),
+    ("Local .safetensors underlay", "Локальный файл .safetensors базового LoRA"),
+    ("SFW base · compact NSFW underlay is hidden", "SFW-база · компактный NSFW-слой скрыт"),
+    ("Scale ", "Сила влияния "),
+    ("Use compact base NSFW LoRA underlay", "Использовать компактный базовый NSFW LoRA"),
+    ("Use installed compact preset", "Использовать установленный компактный пресет"),
+    ("Add LoRA", "Добавить LoRA"),
+    ("Remove", "Удалить"),
+    ("Weight", "Вес"),
+    ("Add from LoRA library", "Добавить из библиотеки LoRA"),
+    ("Alpha (optional)", "Alpha (необязательно)"),
+    ("Choose LoRA...", "Выбрать LoRA…"),
+    ("Local LoRA .safetensors", "Локальный LoRA .safetensors"),
+    ("Merged output .safetensors", "Результат объединения .safetensors"),
+    ("Merging locally…", "Локальное объединение…"),
+    ("Name (optional)", "Имя (необязательно)"),
+    ("Preview merge plan", "Просмотреть план объединения"),
+    ("Target rank", "Целевой ранг"),
+    ("Voice LoRA", "Голосовой LoRA"),
+    ("Image LoRA", "LoRA изображений"),
+    ("Merge LoRAs", "Объединить LoRA"),
+    ("NSFW mode (Images & LoRA Studio)", "NSFW-режим (Изображения и LoRA Studio)"),
+    ("Character, style and merger tools with optimal defaults", "Персонажи, стили и объединение с оптимальными параметрами"),
+    ("Voice preparation and adapter training", "Подготовка голоса и обучение адаптера"),
+    ("Combine two or more local adapters into one .safetensors", "Объединить несколько локальных адаптеров в один файл .safetensors"),
     ("Open Dubbing", "Открыть дубляж"),
     ("Open Viewer", "Открыть просмотр"),
     ("Toggle Model Manager", "Переключить менеджер моделей"),
@@ -536,7 +562,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Russian stress dictionary", "Словарь русских ударений"),
     ("Unicode normalization", "Нормализация Unicode"),
     ("No voice profile", "Нет голосового профиля"),
-    ("Train voices in Model Forge", "Обучите голоса в Кузнице"),
+    ("Train voices in LoRA Studio", "Обучите голоса в LoRA Studio"),
     ("Chapters", "Главы"),
     ("Segment preview", "Предпросмотр фрагмента"),
     ("Normalization and stress are applied before synthesis", "Нормализация и ударения применяются перед синтезом"),
@@ -777,7 +803,6 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("CPU / low memory", "CPU / мало памяти"),
     ("Output sent to Chat", "Результат отправлен в чат"),
     ("Send to Chat", "Отправить в чат"),
-    ("Image LoRA", "LoRA изображений"),
     ("Voices", "Голоса"),
     ("dataset folder", "папка набора данных"),
     ("Canvas job", "Задание Canvas"),
@@ -1099,7 +1124,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Verify the source URL and the expected SHA-256, then remove or replace the mismatched destination or partial download before retrying.", "Проверьте URL и ожидаемый SHA-256, удалите или замените несовпадающий файл и повторите загрузку."),
     ("Check the network connection and source URL, then retry the download.", "Проверьте сетевое соединение и URL, затем повторите загрузку."),
     ("Check that the saved input, model, dataset, and output paths exist and are accessible, then retry.", "Проверьте доступность сохранённых путей к исходным файлам, модели, набору и результатам, затем повторите."),
-    ("Open Model Forge and correct the validation errors, including Model age, dataset, and training paths, before retrying.", "Откройте Кузницу и исправьте ошибки проверки: возраст модели, набор данных и пути обучения."),
+    ("Open LoRA Studio and correct the validation errors, including Model age, dataset, and training paths, before retrying.", "Откройте LoRA Studio и исправьте ошибки проверки: возраст модели, набор данных и пути обучения."),
     ("Check that Python, the MEAIS worker scripts, and the selected model are installed, then retry.", "Проверьте установку Python, скриптов MEAIS и выбранной модели, затем повторите."),
     ("Review the error and the saved input paths, correct the local environment, and then use Retry.", "Проверьте ошибку и сохранённые пути, исправьте локальное окружение и нажмите «Повторить»."),
     ("Restricted policy gate: ready", "Проверка ограниченного контента: готова"),
@@ -1161,7 +1186,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Load a short story prompt into Chat without sending it.", "Загрузить короткий запрос для рассказа в чат без отправки."),
     ("Load a short paragraph into Books without queuing narration.", "Загрузить короткий абзац в книги без постановки озвучания в очередь."),
     ("Load a landscape prompt and the recommended image settings without generating.", "Загрузить пейзажный запрос и рекомендуемые настройки изображения без генерации."),
-    ("Open a general Model Forge setup with Model age 18; no dataset is scanned and no training starts.", "Открыть обычную настройку Кузницы с возрастом модели 18; набор данных не проверяется и обучение не запускается."),
+    ("Open a general LoRA Studio setup with Model age 18; no dataset is scanned and no training starts.", "Открыть обычную настройку LoRA Studio с возрастом модели 18; набор данных не проверяется и обучение не запускается."),
     ("Open Dubbing with instructions for an existing local video.", "Открыть дубляж с инструкцией для существующего локального видео."),
     ("Generate and open a small local sample image in Viewer.", "Создать и открыть небольшой локальный пример изображения в просмотре."),
     ("Open example", "Открыть пример"),
@@ -1294,9 +1319,12 @@ mod tests {
         assert_eq!(t(Language::English, "Chat"), "Chat");
         assert_eq!(t(Language::Russian, "Chat"), "Чат");
         assert_eq!(t(Language::Russian, "Canvas Studio"), "Холст");
-        assert_eq!(t(Language::Russian, "Model Forge"), "Кузница");
+        assert_eq!(t(Language::Russian, "LoRA Studio"), "LoRA Studio");
         assert_eq!(t(Language::Russian, "Open Canvas Studio"), "Открыть Холст");
-        assert_eq!(t(Language::Russian, "Open Model Forge"), "Открыть Кузницу");
+        assert_eq!(
+            t(Language::Russian, "Open LoRA Studio"),
+            "Открыть LoRA Studio"
+        );
         assert_eq!(
             t(Language::Russian, "NSFW LoRA requires Model age 18 or more"),
             "Для NSFW LoRA возраст модели должен быть не менее 18"
@@ -1361,6 +1389,7 @@ mod tests {
             include_str!("views/command_palette.rs"),
             include_str!("views/dubbing.rs"),
             include_str!("views/images.rs"),
+            include_str!("views/lora_merge.rs"),
             include_str!("views/job_log.rs"),
             include_str!("views/models.rs"),
             include_str!("views/p2p.rs"),

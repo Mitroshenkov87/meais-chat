@@ -295,7 +295,7 @@ fn open_screen(app: &mut MeaisApp, args: &Value) -> Result<Value, String> {
         }
         "forge" => {
             app.state.select_tab(StudioTab::ModelForge);
-            app.state.images.forge_tab = ModelForgeTab::ImageLora;
+            app.state.images.forge_tab = ModelForgeTab::Image;
             if let Some(path) = path {
                 app.state.images.set_forge_dataset_root(PathBuf::from(path));
             }
@@ -445,11 +445,11 @@ fn tabs_status(state: &AppState) -> Value {
         .progress
         .as_ref()
         .is_some_and(JobProgress::is_running);
-    let voices_tab_active = state.active_tab == StudioTab::ModelForge
-        && state.images.forge_tab == ModelForgeTab::Voices;
+    let voices_tab_active =
+        state.active_tab == StudioTab::ModelForge && state.images.forge_tab == ModelForgeTab::Voice;
     let forge_tab = match state.images.forge_tab {
-        ModelForgeTab::ImageLora => "image-lora",
-        ModelForgeTab::Voices => "voices",
+        ModelForgeTab::Image => "image-lora",
+        ModelForgeTab::Voice => "voices",
     };
     let active_downloads = state
         .jobs
@@ -613,12 +613,12 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
     ActionSpec {
         name: "validate-forge",
         usage: "validate-forge",
-        description: "Validate Model Forge training settings",
+        description: "Validate LoRA Studio training settings",
     },
     ActionSpec {
         name: "start-training",
         usage: "start-training",
-        description: "Start image LoRA training in Model Forge after the button's validation",
+        description: "Start image LoRA training in LoRA Studio after the button's validation",
     },
     ActionSpec {
         name: "start-voice-training",
@@ -995,7 +995,7 @@ fn fail_with_voice_error(state: &mut AppState, message: String) -> Result<Value,
 
 fn start_voice_training(state: &mut AppState, name: &str) -> Result<Value, String> {
     state.select_tab(StudioTab::ModelForge);
-    state.images.forge_tab = ModelForgeTab::Voices;
+    state.images.forge_tab = ModelForgeTab::Voice;
     if progress_running(state.jobs.voice.progress.as_ref()) {
         return fail_with_voice_error(state, "Voice training is already running".into());
     }
@@ -1364,7 +1364,7 @@ mod tests {
             .expect_err("voice name required");
         assert!(error.contains("voice name"), "{error}");
         assert_eq!(state.active_tab, StudioTab::ModelForge);
-        assert_eq!(state.images.forge_tab, ModelForgeTab::Voices);
+        assert_eq!(state.images.forge_tab, ModelForgeTab::Voice);
         assert!(state.voices.error.is_some());
 
         state.voices.config.voice_name = "Narrator".into();

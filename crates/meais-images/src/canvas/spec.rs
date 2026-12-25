@@ -244,6 +244,8 @@ pub struct CanvasJobSpec {
     pub output_format: OutputFormat,
     pub metadata: bool,
     pub adult_context: AdultContext,
+    #[serde(default)]
+    pub nsfw_enabled: bool,
     pub parameters: BTreeMap<String, Value>,
 }
 
@@ -273,6 +275,7 @@ impl Default for CanvasJobSpec {
             output_format: OutputFormat::Webp,
             metadata: false,
             adult_context: AdultContext::General,
+            nsfw_enabled: false,
             parameters: BTreeMap::new(),
         }
     }
@@ -545,6 +548,7 @@ mod tests {
         assert_eq!(job.base_model_id, DEFAULT_BASE_MODEL_ID);
         assert_eq!(job.output_format, OutputFormat::Webp);
         assert!(!job.metadata);
+        assert!(!job.nsfw_enabled);
         assert_eq!(job.seed_display(), job.seed.to_string());
     }
 
