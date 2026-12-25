@@ -1285,6 +1285,7 @@ mod tests {
             Some(Path::new("/usr/bin")),
             &probe,
         );
+        let normalized = error.replace('\\', "/");
         for expected in [
             "MEAIS_PYTHON_BOOKS=/path/to/venv/bin/python",
             "/custom/data/venvs/books",
@@ -1295,7 +1296,7 @@ mod tests {
             "/usr/bin/venv",
             "MEAIS_PYTHON and PATH",
         ] {
-            assert!(error.contains(expected), "missing {expected}: {error}");
+            assert!(normalized.contains(expected), "missing {expected}: {error}");
         }
     }
 
