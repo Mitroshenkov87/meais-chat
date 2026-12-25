@@ -4,7 +4,10 @@ pub mod prompt;
 pub mod spec;
 pub mod worker;
 
-pub use prompt::enhance_prompt;
+pub use prompt::{
+    build_prompt_enhance_messages, enhance_prompt, enhance_prompt_with_client,
+    enhance_prompt_with_sidecar, PromptEnhanceLlmClient, PromptEnhanceRequest, PromptEnhanceResult,
+};
 
 pub use metadata::{embed_canvas_metadata, parse_canvas_metadata, CanvasPictureMetadata};
 pub use output::{
