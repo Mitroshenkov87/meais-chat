@@ -142,6 +142,19 @@ meais models list --json
 
 Each installed-model record retains its existing fields and adds `vram_fit` (`fits`, `tight`, or `too large`) and the probed `vram_gib`. The fit calculation is shared with the GUI model cards.
 
+## Images Canvas
+
+```sh
+# Validate and print the job plan (default; no GPU or model download).
+meais images canvas "A watercolor landscape"
+
+# Generate through the existing images_worker.py Canvas bridge.
+meais images canvas "A watercolor landscape" --execute --output ./canvas.webp
+```
+
+Execution is opt-in. `--output` requires `--execute`; without `--output`, the generated image is
+written beneath `canvas-output/`. The worker may require an installed model and age estimator.
+
 ## Model Forge validation
 
 ```bash

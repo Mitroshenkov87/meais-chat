@@ -1,17 +1,20 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use ed25519_dalek::VerifyingKey;
+use meais_core::gpu_lock::GpuLock;
 use meais_core::license_gate::LicenseGate;
 use meais_core::MeaisPaths;
-use meais_images::canvas::{CanvasJobSpec, OutputFormat};
+use meais_images::canvas::{CanvasJobSpec, CanvasWorkerBridge, OutputFormat};
 use meais_images::forge::lora_record::{verify_lora_file_hash, LoraRecord};
 use meais_images::forge::{
     forge_validation_rows, scan_dataset, BaseModelKind, DatasetMode, LoraTrainingConfig,
     LoraTrainingMode, QualityGateConfig, ValidationRow, ValidationStatus,
 };
-use meais_images::policy::{AdultContext, PLANNED_AGE_ESTIMATOR};
+use meais_images::policy::{AdultContext, WorkerAgeEstimator, PLANNED_AGE_ESTIMATOR};
+use meais_images::CancellationToken;
 use serde_json::json;
 
 use crate::output::emit;
@@ -44,6 +47,12 @@ enum ImagesCommand {
         model_id: String,
         #[arg(long)]
         signed_provenance: bool,
+        /// Execute images_worker.py; by default only validate and print the plan.
+        #[arg(long)]
+        execute: bool,
+        /// Write the generated image here. Requires --execute and starts no GPU work in plan mode.
+        #[arg(long, requires = "execute")]
+        output: Option<PathBuf>,
     },
     Forge(ForgeArgs),
 }
@@ -87,7 +96,7 @@ struct ForgeCheckArgs {
     base_model: Option<String>,
 }
 
-pub async fn run(args: ImagesArgs, _paths: &MeaisPaths, json_output: bool) -> Result<()> {
+pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Result<()> {
     match args.command {
         ImagesCommand::Canvas {
             prompt,
@@ -100,6 +109,8 @@ pub async fn run(args: ImagesArgs, _paths: &MeaisPaths, json_output: bool) -> Re
             sampler,
             model_id,
             signed_provenance,
+            execute,
+            output,
         } => {
             let mut job = CanvasJobSpec::new(prompt);
             job.negative_prompt = negative_prompt;
@@ -114,9 +125,36 @@ pub async fn run(args: ImagesArgs, _paths: &MeaisPaths, json_output: bool) -> Re
             job.base_model_id = model_id;
             job.metadata = signed_provenance;
             job.output_format = OutputFormat::Webp;
+            if let Some(path) = &output {
+                job.parameters.insert(
+                    "output_path".into(),
+                    serde_json::to_value(path).context("serializing Canvas output path")?,
+                );
+            }
             job.validate()
                 .context("validating Canvas generation plan")?;
             let output_path = job.output_path("canvas-output");
+            if execute {
+                job.parameters
+                    .entry("output_path".into())
+                    .or_insert_with(|| {
+                        serde_json::to_value(&output_path).expect("Canvas output paths serialize")
+                    });
+                let result = execute_canvas(&job, paths).await?;
+                let result_path = output.unwrap_or(output_path);
+                let value = json!({
+                    "job": job,
+                    "output_path": result_path,
+                    "worker_output": result.output,
+                    "artifacts": result.artifacts,
+                });
+                return emit(
+                    json_output,
+                    "images canvas",
+                    value,
+                    format!("Canvas image: {}", result_path.display()),
+                );
+            }
             let human = format!(
                 "Canvas job: {}\nModel: {}\nPrompt: {}\nDimensions: {} × {}\nSteps: {} · CFG: {}\nSeed: {}\nSampler: {}\nSigned provenance: {}\nPlanned output: {}",
                 job.id,
@@ -308,5 +346,97 @@ fn display_check(value: Option<bool>) -> &'static str {
         Some(true) => "yes",
         Some(false) => "no",
         None => "not requested",
+    }
+}
+
+async fn execute_canvas(
+    job: &CanvasJobSpec,
+    paths: &MeaisPaths,
+) -> Result<meais_images::canvas::CanvasJobResult> {
+    let output_path = job
+        .parameters
+        .get("output_path")
+        .and_then(serde_json::Value::as_str)
+        .context("Canvas execution requires an output path")?;
+    let parent = std::path::Path::new(output_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating Canvas output directory {}", parent.display()))?;
+    }
+    let mut worker = super::python_worker_spec("images_worker.py");
+    worker.env.insert(
+        "MEAIS_MODELS_DIR".into(),
+        paths.models().to_string_lossy().into_owned(),
+    );
+    let bridge = CanvasWorkerBridge::new(
+        worker,
+        &job.base_model_id,
+        GpuLock::from_paths(paths),
+        Arc::new(
+            WorkerAgeEstimator::new(super::python_worker_spec("images_worker.py"))
+                .with_models_dir(paths.models().to_path_buf()),
+        ),
+    );
+    bridge
+        .run_job(job, None, CancellationToken::new())
+        .await
+        .context("executing Canvas generation through images_worker.py")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn canvas_execution_requires_explicit_flag() {
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "canvas",
+            "A watercolor landscape",
+            "--execute",
+            "--output",
+            "canvas.png",
+        ])
+        .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::Canvas {
+                execute, output, ..
+            },
+        }) = cli.command
+        else {
+            panic!("expected a canvas command");
+        };
+        assert!(execute);
+        assert_eq!(output.as_deref(), Some(std::path::Path::new("canvas.png")));
+    }
+
+    #[tokio::test]
+    async fn canvas_default_is_a_gpu_free_dry_run_plan() {
+        let cli =
+            crate::Cli::try_parse_from(["meais", "images", "canvas", "A watercolor landscape"])
+                .unwrap();
+        let crate::Command::Images(args) = cli.command else {
+            panic!("expected a canvas command");
+        };
+        let paths = MeaisPaths::from_home(std::env::temp_dir().join("unused-canvas-plan"));
+        run(args, &paths, true).await.unwrap();
+        assert!(!std::path::Path::new("canvas-output").exists());
+    }
+
+    #[test]
+    fn canvas_output_is_rejected_without_execute() {
+        crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "canvas",
+            "A watercolor landscape",
+            "--output",
+            "canvas.png",
+        ])
+        .unwrap_err();
     }
 }

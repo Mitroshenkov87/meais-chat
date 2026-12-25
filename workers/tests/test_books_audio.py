@@ -69,6 +69,45 @@ class BooksVoiceAudioTests(unittest.TestCase):
                 source.unlink()
 
 
+    def test_tts_token_cap_scales_with_text_and_respects_explicit_values(self):
+        self.assertEqual(books_worker._tts_max_new_tokens(""), 144)
+        self.assertEqual(books_worker._tts_max_new_tokens("x" * 100), 286)
+        self.assertEqual(books_worker._tts_max_new_tokens("x" * 300), 786)
+        self.assertLessEqual(books_worker._tts_max_new_tokens("x" * 300) / 12, 90)
+        self.assertEqual(books_worker._tts_max_new_tokens("x" * 10_000), 2048)
+
+        class RecordingTts:
+            def __init__(self):
+                self.kwargs = None
+
+            def generate(self, **kwargs):
+                self.kwargs = kwargs
+                return np.zeros(100, dtype=np.float32), 24_000
+
+        for data, expected in [({}, 286), ({"max_new_tokens": 512}, 512), ({"parameters": {"max_new_tokens": 4096}}, 2048)]:
+            with self.subTest(data=data):
+                model = RecordingTts()
+                books_worker._generate_with_references(model, data, "x" * 100, "English", [])
+                self.assertEqual(model.kwargs["max_new_tokens"], expected)
+
+    def test_trailing_silence_trimmer_preserves_speech_and_short_tail(self):
+        sr = 24_000
+        speech = np.full(sr, 0.2, dtype=np.float32)
+        for silence_seconds in (0.5, 1.5):
+            with self.subTest(unchanged_seconds=silence_seconds):
+                samples = np.concatenate([speech, np.zeros(int(sr * silence_seconds), dtype=np.float32)])
+                trimmed = books_worker._trim_trailing_silence(samples, sr)
+                self.assertEqual(len(trimmed), len(samples))
+
+        samples = np.concatenate([speech, np.zeros(sr * 200, dtype=np.float32)])
+        trimmed = books_worker._trim_trailing_silence(samples, sr)
+        self.assertEqual(len(trimmed), sr + int(sr * 0.25))
+        np.testing.assert_array_equal(trimmed[:sr], speech)
+        self.assertTrue(np.all(trimmed[sr:] == 0.0))
+
+        all_silence = books_worker._trim_trailing_silence(np.zeros(sr * 3, dtype=np.float32), sr)
+        self.assertEqual(len(all_silence), int(sr * 0.25))
+
     def test_condition_synth_samples_removes_dc_fades_edges_and_pads_tail(self):
         sr = 24_000
         raw = np.full(sr // 2, 0.35, dtype=np.float32) + 0.25 * np.sin(

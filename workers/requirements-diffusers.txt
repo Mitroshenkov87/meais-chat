@@ -8,3 +8,5 @@ torch<2.16
 transformers==5.27.1
 accelerate==1.16.0
 peft==0.22.0
+# MIT-licensed; provides default AdamW8bit optimizer for LoRA training on CUDA.
+bitsandbytes>=0.45.0,<0.52

@@ -247,6 +247,19 @@ impl ExportCommandSpec {
     }
 }
 
+pub(crate) fn ffmpeg_loudness_filter(loudness_target_lufs: f32, format: ExportFormat) -> String {
+    if matches!(format, ExportFormat::M4b | ExportFormat::Opus) {
+        // Leave headroom for lossy reconstruction and clamp inter-sample peaks
+        // before the encoder; loudnorm's -1.5 dBTP ceiling alone was exceeded
+        // by Opus in the live RTX 4090 export.
+        format!(
+            "loudnorm=I={loudness_target_lufs}:TP=-2.0:LRA=11,alimiter=limit=0.84:level=false:asc=true"
+        )
+    } else {
+        format!("loudnorm=I={loudness_target_lufs}:TP=-1.5:LRA=11")
+    }
+}
+
 pub fn ffmpeg_export_command(plan: &AssemblyPlan) -> Result<ExportCommandSpec> {
     if plan.items.is_empty() {
         return Err(BooksError::InvalidState(
@@ -301,11 +314,11 @@ pub fn ffmpeg_export_command(plan: &AssemblyPlan) -> Result<ExportCommandSpec> {
             spec.sample_rate
         ));
     }
+    let loudness = ffmpeg_loudness_filter(spec.loudness_target_lufs, spec.format);
     filters.push(format!(
-        "{}concat=n={}:v=0:a=1,loudnorm=I={}:TP=-1.5:LRA=11,aresample=48000[output]",
+        "{}concat=n={}:v=0:a=1,{loudness},aresample=48000[output]",
         input_labels.concat(),
         plan.items.len(),
-        spec.loudness_target_lufs
     ));
     args.extend([
         "-filter_complex".into(),

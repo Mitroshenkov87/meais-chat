@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use meais_chat_engine::{
-    ChatRequestMessage, ChatStore, ContextBudgeter, LlamaSidecar, SamplingParams, SamplingPreset,
-    SidecarConfig, StoredMessage, DEFAULT_MODEL_ID,
+    ChatEngineError, ChatRequestMessage, ChatStore, ContextBudgeter, LlamaSidecar, SamplingParams,
+    SamplingPreset, SidecarConfig, StoredMessage, DEFAULT_MODEL_ID,
 };
 use meais_core::MeaisPaths;
 use serde_json::json;
@@ -136,9 +136,18 @@ fn send(
         anyhow::bail!("chat text must not be empty");
     }
     let preset = parse_preset(preset)?;
-    let mut session = store
-        .load_session(session_id)
-        .context("loading chat session")?;
+    let mut session = match store.load_session(session_id) {
+        Ok(session) => session,
+        Err(ChatEngineError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            store
+                .create_session_with_id(session_id, "New chat", DEFAULT_MODEL_ID, None)
+                .and_then(|_| store.load_session(session_id))
+                .context("creating chat session")?
+        }
+        Err(error) => return Err(error).context("loading chat session"),
+    };
     let message = StoredMessage::new(
         meais_chat_engine::ChatRole::User,
         text.trim(),
@@ -215,5 +224,35 @@ fn parse_preset(value: &str) -> Result<SamplingPreset> {
         "drafting" => Ok(SamplingPreset::Drafting),
         "custom" => Ok(SamplingPreset::Custom),
         _ => anyhow::bail!("unknown sampling preset `{value}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn chat_send_creates_missing_session_with_requested_id() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "meais-chat-send-test-{}-{unique}",
+            std::process::id()
+        ));
+        let store = ChatStore::new(&MeaisPaths::from_home(&root));
+        let session_id = "e2e-session";
+
+        send(&store, session_id, "Hello", "balanced", true, true).unwrap();
+
+        let session = store.load_session(session_id).unwrap();
+        assert_eq!(session.metadata.id, session_id);
+        assert_eq!(session.metadata.model_id, DEFAULT_MODEL_ID);
+        assert_eq!(session.active_path().unwrap()[0].content, "Hello");
+        send(&store, session_id, "Again", "balanced", true, true).unwrap();
+        assert_eq!(store.load_session(session_id).unwrap().messages.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

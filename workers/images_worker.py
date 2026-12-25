@@ -437,6 +437,11 @@ def _apply_training_adapter(pipe, adapter_path, scale=1.0, load_file_fn=None):
 
 
 def _apply_loras(pipe, entries):
+    if hasattr(pipe, "unload_lora_weights"):
+        try:
+            pipe.unload_lora_weights()
+        except Exception:
+            pass
     names = []
     weights = []
     denoiser_prefix = _lora_denoiser_prefix(pipe)

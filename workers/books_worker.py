@@ -31,6 +31,41 @@ from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled,
 
 
 VOICE_DATASET_SUFFIXES = (".flac", ".opus", ".wav")
+TTS_CODEC_TOKENS_PER_SECOND = 12
+TTS_SPEECH_CHARACTERS_PER_SECOND = 12
+TTS_TOKEN_SAFETY_FACTOR = 2.5
+TTS_TOKEN_ALLOWANCE = 36
+TTS_MIN_NEW_TOKENS = 144  # 12 seconds at the 12 Hz codec rate.
+TTS_ABSOLUTE_MAX_NEW_TOKENS = 2048
+
+
+def _tts_max_new_tokens(text):
+    # At 12 codec tokens/s and roughly 12 spoken characters/s, the expected
+    # token count is close to the character count. Allow for slower speech and
+    # a short tail, but do not let a missed EOS turn into minutes of silence.
+    estimated = math.ceil(
+        len(text) / TTS_SPEECH_CHARACTERS_PER_SECOND
+        * TTS_CODEC_TOKENS_PER_SECOND
+        * TTS_TOKEN_SAFETY_FACTOR
+        + TTS_TOKEN_ALLOWANCE
+    )
+    return min(TTS_ABSOLUTE_MAX_NEW_TOKENS, max(TTS_MIN_NEW_TOKENS, estimated))
+
+
+def _trim_trailing_silence(samples, sample_rate, threshold_db=-50.0):
+    import numpy as np
+
+    samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(samples) == 0:
+        return samples
+    maximum_silence = int(sample_rate * 1.5)
+    non_silent = np.flatnonzero(np.abs(samples) > 10.0 ** (threshold_db / 20.0))
+    last_sound = int(non_silent[-1]) + 1 if len(non_silent) else 0
+    if len(samples) - last_sound <= maximum_silence:
+        return samples
+    # Preserve a natural short decay while removing runaway post-EOS silence.
+    end = min(len(samples), last_sound + max(1, int(sample_rate * 0.25)))
+    return samples[:end]
 
 
 def _default_tts_model(language=None):
@@ -68,6 +103,7 @@ def _condition_synth_samples(samples, sample_rate):
     samples = np.asarray(samples, dtype=np.float32).reshape(-1)
     if len(samples) == 0:
         return samples
+    samples = _trim_trailing_silence(samples, sample_rate)
     # Remove DC offset to prevent boundary clicks/pops.
     samples = samples - float(np.mean(samples))
     # Smooth raised-cosine fade-in (10 ms) and fade-out (25 ms) so speech never
@@ -357,7 +393,9 @@ def _generate_with_references(model, data, text, language, references, request_i
         elif key in data.get("parameters", {}):
             kwargs[key] = data["parameters"][key]
     if "max_new_tokens" not in kwargs:
-        kwargs["max_new_tokens"] = min(4096, max(1024, len(text) * 14))
+        kwargs["max_new_tokens"] = _tts_max_new_tokens(text)
+    else:
+        kwargs["max_new_tokens"] = min(int(kwargs["max_new_tokens"]), TTS_ABSOLUTE_MAX_NEW_TOKENS)
     seed = data.get("seed")
     if seed is not None:
         import torch

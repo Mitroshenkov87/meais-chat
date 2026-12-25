@@ -6,7 +6,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::audiobook::assembly::{AssemblyPlanner, AssemblySpec, ChapterMarker};
+use crate::audiobook::assembly::{
+    ffmpeg_loudness_filter, AssemblyPlanner, AssemblySpec, ChapterMarker,
+};
 use crate::audiobook::audio::{
     concat_buffers, normalize_loudness, read_audio, silence_ms, write_audio, write_flac,
     AudioBuffer,
@@ -339,12 +341,7 @@ fn run_ffmpeg(
         .args(["-f", "ffmetadata", "-i"])
         .arg(&metadata)
         .args(["-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1"]);
-    if options.use_loudnorm {
-        command.arg("-af").arg(format!(
-            "loudnorm=I={}:TP=-1.5:LRA=11",
-            options.loudness_target_lufs
-        ));
-    }
+    command.args(normalization_arguments(format, options));
     command.args(encoding_arguments(format, options));
     let result = command.arg(output).output();
     let _ = fs::remove_file(&temporary_audio);
@@ -365,6 +362,17 @@ fn run_ffmpeg(
         ));
     }
     Ok(())
+}
+
+fn normalization_arguments(format: ExportFormat, options: &ExportOptions) -> Vec<String> {
+    if options.use_loudnorm {
+        vec![
+            "-af".into(),
+            ffmpeg_loudness_filter(options.loudness_target_lufs, format),
+        ]
+    } else {
+        Vec::new()
+    }
 }
 
 fn encoding_arguments(format: ExportFormat, options: &ExportOptions) -> Vec<String> {
@@ -654,6 +662,65 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("input audio file"));
+    }
+
+    #[test]
+    fn lossy_export_loudness_filter_protects_true_peak_before_resampling() {
+        let options = ExportOptions::default();
+        for format in [ExportFormat::M4b, ExportFormat::Opus] {
+            let arguments = normalization_arguments(format, &options);
+            assert_eq!(arguments[0], "-af");
+            let filter = &arguments[1];
+            assert!(filter.starts_with("loudnorm=I=-16:TP=-2.0:LRA=11"));
+            assert!(filter.contains("alimiter=limit=0.84:level=false:asc=true"));
+            assert!(filter.find("loudnorm").unwrap() < filter.find("alimiter").unwrap());
+        }
+        assert!(normalization_arguments(
+            ExportFormat::Opus,
+            &ExportOptions {
+                use_loudnorm: false,
+                ..options
+            }
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn assembly_lossy_filter_orders_limiter_before_48_khz_resampling() {
+        for format in [ExportFormat::M4b, ExportFormat::Opus] {
+            let spec = AssemblySpec {
+                project_id: Uuid::nil(),
+                output_path: PathBuf::from(format!("book.{}", format.extension())),
+                format,
+                sample_rate: 48_000,
+                channels: 2,
+                loudness_target_lufs: -16.0,
+                paragraph_silence_ms: 850,
+                chapter_silence_ms: 1_800,
+                chapters: vec![ChapterAssembly {
+                    id: Uuid::nil(),
+                    title: "One".into(),
+                    index: 0,
+                    chapter_audio: None,
+                    paragraphs: vec![AudioSegmentRef::new("one.flac", 1_000, 24_000, 1)],
+                }],
+            };
+            let plan = AssemblyPlanner::plan(spec).unwrap();
+            let command = crate::audiobook::assembly::ffmpeg_export_command(&plan).unwrap();
+            let filter = &command.args[command
+                .args
+                .iter()
+                .position(|argument| argument == "-filter_complex")
+                .unwrap()
+                + 1];
+            let loudnorm = filter.find("loudnorm").unwrap();
+            let limiter = filter.find("alimiter").unwrap();
+            let resampling = filter.rfind("aresample=48000").unwrap();
+            assert!(loudnorm < limiter && limiter < resampling);
+            assert!(filter.contains("TP=-2.0"));
+            assert!(filter.contains("alimiter=limit=0.84:level=false:asc=true"));
+            assert!(command.args.windows(2).any(|pair| pair == ["-ar", "48000"]));
+        }
     }
 
     #[test]

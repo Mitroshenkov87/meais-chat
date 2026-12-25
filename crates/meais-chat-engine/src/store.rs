@@ -147,10 +147,27 @@ impl ChatStore {
         model_id: impl Into<String>,
         system_prompt: Option<String>,
     ) -> Result<SessionMetadata> {
+        self.create_session_with_id(Uuid::new_v4().to_string(), title, model_id, system_prompt)
+    }
+
+    pub fn create_session_with_id(
+        &self,
+        session_id: impl Into<String>,
+        title: impl Into<String>,
+        model_id: impl Into<String>,
+        system_prompt: Option<String>,
+    ) -> Result<SessionMetadata> {
+        let session_id = session_id.into();
+        let directory = self.session_dir(&session_id)?;
+        if directory.join(SESSION_FILE).is_file() {
+            return Err(ChatEngineError::Store(format!(
+                "session `{session_id}` already exists"
+            )));
+        }
         let now = Utc::now();
         let title = title.into();
         let metadata = SessionMetadata {
-            id: Uuid::new_v4().to_string(),
+            id: session_id,
             title: if title.trim().is_empty() {
                 "New chat".into()
             } else {
@@ -164,7 +181,6 @@ impl ChatStore {
             archived: false,
             tags: Vec::new(),
         };
-        let directory = self.session_dir(&metadata.id)?;
         fs::create_dir_all(&directory).map_err(|error| {
             ChatEngineError::io(format!("creating {}", directory.display()), error)
         })?;

@@ -309,9 +309,11 @@ class FakeFlowScheduler:
 
 
 class FakeCuda:
-    def __init__(self, total=12 * GIB):
+    def __init__(self, total=12 * GIB, timeline=None):
         self.total = total
+        self.timeline = timeline
         self.empty_calls = 0
+        self.sync_calls = 0
 
     def is_available(self):
         return True
@@ -319,8 +321,15 @@ class FakeCuda:
     def get_device_properties(self, _index):
         return types.SimpleNamespace(total_memory=self.total)
 
+    def synchronize(self):
+        self.sync_calls += 1
+        if self.timeline is not None:
+            self.timeline.append(("cuda.synchronize",))
+
     def empty_cache(self):
         self.empty_calls += 1
+        if self.timeline is not None:
+            self.timeline.append(("cuda.empty_cache",))
 
 
 class FakeGenerator:
@@ -336,8 +345,8 @@ class FakeTorch:
     float32 = "float32"
     device = staticmethod(lambda value: value)
 
-    def __init__(self, total=12 * GIB):
-        self.cuda = FakeCuda(total)
+    def __init__(self, total=12 * GIB, timeline=None):
+        self.cuda = FakeCuda(total, timeline=timeline)
         self.Generator = FakeGenerator
         self.optim = types.SimpleNamespace(AdamW=FakeOptimizer)
         self.no_grad = FakeNoGrad
@@ -981,19 +990,224 @@ class PinnedBufferPoolTests(unittest.TestCase):
             self.assertGreaterEqual(pool.reuse_count, 3)
         self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
 
-    def test_no_per_move_or_per_phase_empty_cache_only_explicit_flush(self):
+    def test_staged_offload_clears_cache_and_flush_cache_remains_explicit(self):
         pipe = FakePipeline()
         torch = FakeTorch()
         pool = stage.PinnedBufferPool()
         with stage.ModelStaging(pipe, torch, pool=pool) as parking:
-            pipe(prompt="one", callback_on_step_end=lambda: {})
-            pipe(prompt="two", callback_on_step_end=lambda: {})
             parking.stage("vae")
-            parking.offload("vae")
             self.assertEqual(torch.cuda.empty_calls, 0)
-            parking.flush_cache()
+            parking.offload("vae")
             self.assertEqual(torch.cuda.empty_calls, 1)
-        self.assertEqual(torch.cuda.empty_calls, 1)
+            parking.flush_cache()
+            self.assertEqual(torch.cuda.empty_calls, 2)
+        self.assertGreater(torch.cuda.empty_calls, 2)
+
+
+class StageByStageHardeningTests(unittest.TestCase):
+    def _record_moves(self, pipe, timeline):
+        for name, component in list(pipe.components.items()):
+            original_to = component.to
+
+            def wrapped_to(device, non_blocking=False, _orig=original_to, _name=name):
+                moved = _orig(device, non_blocking=non_blocking)
+                timeline.append(("move", _name, device))
+                return moved
+
+            component.to = wrapped_to
+
+    def _assert_sync_gc_cache_between(self, timeline, start, end):
+        window = timeline[start:end]
+        sync_positions = [i for i, event in enumerate(window) if event == ("cuda.synchronize",)]
+        cache_positions = [i for i, event in enumerate(window) if event == ("cuda.empty_cache",)]
+        self.assertTrue(sync_positions, f"missing synchronize in {window}")
+        self.assertTrue(cache_positions, f"missing empty_cache in {window}")
+        self.assertIn(("gc.collect",), window)
+        self.assertLess(sync_positions[0], cache_positions[0])
+
+    def test_generation_offloads_encoders_and_cache_before_denoiser_and_denoiser_before_vae(self):
+        pipe = FakePipeline()
+        timeline = []
+        torch = FakeTorch(timeline=timeline)
+        self._record_moves(pipe, timeline)
+
+        original_encode_prompt = pipe.encode_prompt
+        original_decode = pipe.vae.decode
+        original_transformer_forward = pipe.transformer.forward
+        decode_devices = []
+        encode_end_index = []
+
+        def tracked_encode(*args, **kwargs):
+            result = original_encode_prompt(*args, **kwargs)
+            encode_end_index.append(len(timeline))
+            timeline.append(("encode_prompt_done",))
+            return result
+
+        def tracked_decode(latent):
+            decode_devices.append(pipe.devices())
+            timeline.append(("vae_decode_start",))
+            return original_decode(latent)
+
+        def tracked_transformer_forward(*args, **kwargs):
+            timeline.append(("transformer_forward", pipe.transformer.device))
+            return original_transformer_forward(*args, **kwargs)
+
+        pipe.encode_prompt = tracked_encode
+        pipe.vae.decode = tracked_decode
+        pipe.transformer.forward = tracked_transformer_forward
+
+        original_gc = stage.gc.collect
+
+        def tracked_gc():
+            timeline.append(("gc.collect",))
+            return original_gc()
+
+        with mock.patch.object(stage.gc, "collect", side_effect=tracked_gc):
+            with stage.ModelStaging(pipe, torch) as parking:
+                pipe(prompt="hello", callback_on_step_end=lambda: {})
+                self.assertEqual(parking.staging_info()["mode"], "staged")
+
+        first_tr_cuda = next(i for i, e in enumerate(timeline) if e == ("move", "transformer", "cuda"))
+        te_cuda_moves = [i for i, e in enumerate(timeline[:first_tr_cuda]) if e in (("move", "text_encoder", "cuda"), ("move", "text_encoder_2", "cuda"))]
+        te_cpu_moves = [i for i, e in enumerate(timeline[:first_tr_cuda]) if e in (("move", "text_encoder", "cpu"), ("move", "text_encoder_2", "cpu"))]
+        first_tr_cpu = next(i for i, e in enumerate(timeline) if e == ("move", "transformer", "cpu"))
+        first_vae_cuda_after_tr = next(i for i, e in enumerate(timeline) if i > first_tr_cuda and e == ("move", "vae", "cuda"))
+        decode_start = next(i for i, e in enumerate(timeline) if e == ("vae_decode_start",))
+
+        self.assertTrue(te_cuda_moves and te_cpu_moves)
+        self.assertLess(max(te_cpu_moves), first_tr_cuda)
+        self.assertLess(encode_end_index[0], max(te_cpu_moves))
+        self._assert_sync_gc_cache_between(timeline, max(te_cpu_moves), first_tr_cuda)
+
+        self.assertLess(first_tr_cpu, first_vae_cuda_after_tr)
+        self.assertLess(first_tr_cpu, decode_start)
+        self._assert_sync_gc_cache_between(timeline, first_tr_cpu, first_vae_cuda_after_tr)
+
+        self.assertTrue(decode_devices)
+        for snapshot in decode_devices:
+            self.assertEqual(snapshot["transformer"], "cpu")
+            self.assertEqual(snapshot["text_encoder"], "cpu")
+            self.assertEqual(snapshot["text_encoder_2"], "cpu")
+            self.assertEqual(snapshot["vae"], "cuda")
+        for _index, event in enumerate(timeline):
+            if event[0] == "transformer_forward":
+                self.assertEqual(event[1], "cuda")
+        self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+        self.assertEqual(timeline[-1], ("cuda.empty_cache",))
+        self.assertEqual(timeline[-2], ("gc.collect",))
+        self.assertEqual(timeline[-3], ("cuda.synchronize",))
+
+    def test_cached_pipeline_reused_across_canvas_calls_does_not_keep_gpu_components(self):
+        pipe = FakePipeline()
+        torch = FakeTorch()
+        images_worker.unload_pipelines()
+        self.addCleanup(images_worker.unload_pipelines)
+        loader = type("Loader", (), {"from_pretrained": classmethod(lambda cls, *_a, **_kw: pipe)})
+        diffusers = types.SimpleNamespace(ZImagePipeline=loader, AutoPipelineForText2Image=None)
+        with mock.patch.dict(sys.modules, {"torch": torch, "diffusers": diffusers}), \
+                mock.patch.object(images_worker, "force_cpu", return_value=False), \
+                mock.patch.object(images_worker, "has_torch", return_value=True), \
+                mock.patch.object(images_worker, "has_cuda", return_value=True), \
+                mock.patch.object(images_worker, "has_package", return_value=True), \
+                mock.patch.object(images_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                mock.patch.object(images_worker, "resolve_model_dir", return_value=Path("model")), \
+                mock.patch.object(images_worker, "_prepare_canvas_images", return_value=(None, None, 1024, 1024)), \
+                mock.patch.object(images_worker, "runtime_info", return_value={}), \
+                mock.patch.object(images_worker, "emit_progress"):
+            first = images_worker._canvas_model_generate("req-1", {"prompt": "one"}, {}, "model")
+            self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+            second = images_worker._canvas_model_generate("req-2", {"prompt": "two"}, {}, "model")
+            self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+        self.assertEqual(first[3]["staging"]["mode"], "staged")
+        self.assertEqual(second[3]["staging"]["mode"], "staged")
+        self.assertEqual(len(images_worker._PIPELINE_CACHE), 1)
+        self.assertGreater(torch.cuda.empty_calls, 0)
+
+    def test_training_order_vae_encode_offload_encoders_then_transformer(self):
+        pipe = FakePipeline()
+        timeline = []
+        torch = FakeTorch(timeline=timeline)
+        self._record_moves(pipe, timeline)
+
+        original_vae_encode = pipe.vae.encode
+        original_encode_prompt = pipe.encode_prompt
+        original_transformer_forward = pipe.transformer.forward
+        step_devices = []
+
+        def tracked_vae_encode(*args, **kwargs):
+            timeline.append(("vae_encode_start",))
+            result = original_vae_encode(*args, **kwargs)
+            timeline.append(("vae_encode_end",))
+            return result
+
+        def tracked_encode_prompt(*args, **kwargs):
+            timeline.append(("encode_prompt_start",))
+            result = original_encode_prompt(*args, **kwargs)
+            timeline.append(("encode_prompt_end",))
+            return result
+
+        def tracked_forward(*args, **kwargs):
+            step_devices.append(pipe.devices())
+            timeline.append(("transformer_step",))
+            return original_transformer_forward(*args, **kwargs)
+
+        pipe.vae.encode = tracked_vae_encode
+        pipe.encode_prompt = tracked_encode_prompt
+        pipe.transformer.forward = tracked_forward
+
+        original_gc = stage.gc.collect
+
+        def tracked_gc():
+            timeline.append(("gc.collect",))
+            return original_gc()
+
+        with mock.patch.object(stage.gc, "collect", side_effect=tracked_gc):
+            TrainingStagingTests._run_training(self, pipe, torch, dataset_count=1)
+
+        vae_encode_end = next(i for i, e in enumerate(timeline) if e == ("vae_encode_end",))
+        vae_cpu = next(i for i, e in enumerate(timeline) if i > vae_encode_end and e == ("move", "vae", "cpu"))
+        first_te_cuda = next(i for i, e in enumerate(timeline) if i > vae_cpu and e in (("move", "text_encoder", "cuda"), ("move", "text_encoder_2", "cuda")))
+        encode_prompt_end = next(i for i, e in enumerate(timeline) if i > first_te_cuda and e == ("encode_prompt_end",))
+        first_tr_cuda = next(i for i, e in enumerate(timeline) if i > encode_prompt_end and e == ("move", "transformer", "cuda"))
+        te_cpu_moves = [
+            i for i, e in enumerate(timeline[:first_tr_cuda])
+            if i > encode_prompt_end and e in (("move", "text_encoder", "cpu"), ("move", "text_encoder_2", "cpu"))
+        ]
+
+        self.assertLess(vae_encode_end, vae_cpu)
+        self.assertLess(vae_cpu, first_te_cuda)
+        self._assert_sync_gc_cache_between(timeline, vae_cpu, first_te_cuda)
+        self.assertTrue(te_cpu_moves)
+        self._assert_sync_gc_cache_between(timeline, max(te_cpu_moves), first_tr_cuda)
+
+        first_step = next(i for i, e in enumerate(timeline) if e == ("transformer_step",))
+        self.assertLess(first_tr_cuda, first_step)
+        self.assertTrue(step_devices)
+        for snapshot in step_devices:
+            self.assertEqual(snapshot["vae"], "cpu")
+            self.assertEqual(snapshot["text_encoder"], "cpu")
+            self.assertEqual(snapshot["text_encoder_2"], "cpu")
+            self.assertEqual(snapshot["transformer"], "cuda")
+
+    def test_resident_mode_and_explicit_staging_override(self):
+        pipe = FakePipeline()
+        torch = FakeTorch()
+        with stage.ModelStaging(pipe, torch, mode="resident") as parking:
+            self.assertEqual(parking.staging_info()["mode"], "resident")
+            self.assertTrue(all(device == "cuda" for device in pipe.devices().values()))
+            self.assertEqual(torch.cuda.empty_calls, 0)
+        self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+        self.assertEqual(stage.select_staging_mode(16 * GIB, 4 * GIB), "staged")
+        self.assertEqual(stage.select_staging_mode(48 * GIB, 4 * GIB, override="resident"), "resident")
+
+    def test_requirements_diffusers_includes_bitsandbytes(self):
+        requirements = Path(__file__).resolve().parents[1] / "requirements-diffusers.txt"
+        lines = [line.strip() for line in requirements.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertIn("torch<2.16", lines)
+        bnb_lines = [line for line in lines if line.lower().startswith("bitsandbytes")]
+        self.assertEqual(len(bnb_lines), 1)
+        self.assertIn(">=0.45.0", bnb_lines[0])
+        self.assertIn("<0.52", bnb_lines[0])
 
 
 class TierTests(unittest.TestCase):

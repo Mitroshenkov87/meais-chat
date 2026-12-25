@@ -1011,6 +1011,77 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
                     images_worker._apply_loras(pipe, [{"model_id": str(weights_path)}])
                     pipe.load_lora_weights.assert_called_once_with(expected_state, adapter_name="lora_0")
 
+    def test_apply_loras_reloads_on_warm_pipeline_after_unload(self):
+        class FakePipe:
+            transformer = object()
+
+            def __init__(self):
+                self.loaded = set()
+                self.events = []
+
+            def load_lora_weights(self, state_dict, adapter_name=None, **_kwargs):
+                if adapter_name in self.loaded:
+                    raise ValueError(f"Adapter name {adapter_name} already in use in the model")
+                self.loaded.add(adapter_name)
+                self.events.append(("load", adapter_name))
+
+            def unload_lora_weights(self):
+                self.events.append(("unload",))
+                self.loaded.clear()
+
+            def set_adapters(self, names, adapter_weights=None):
+                self.events.append(("set_adapters", list(names), list(adapter_weights)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            weights_path = Path(tmp) / "lora.safetensors"
+            weights_path.write_bytes(b"weights")
+            pipe = FakePipe()
+            entries = [{"path": str(weights_path), "strength": 0.7}]
+            with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {})}):
+                self.assertEqual(images_worker._apply_loras(pipe, entries), ["lora_0"])
+                pipe.events.clear()
+                self.assertEqual(images_worker._apply_loras(pipe, entries), ["lora_0"])
+
+        self.assertEqual(pipe.loaded, {"lora_0"})
+        self.assertEqual(pipe.events[:2], [("unload",), ("load", "lora_0")])
+
+    def test_apply_loras_empty_or_none_entries_unloads_stale_adapters(self):
+        for empty in ([], None):
+            with self.subTest(entries=empty), tempfile.TemporaryDirectory() as tmp:
+                weights_path = Path(tmp) / "lora.safetensors"
+                weights_path.write_bytes(b"weights")
+                pipe = types.SimpleNamespace(
+                    transformer=object(),
+                    load_lora_weights=mock.Mock(),
+                    unload_lora_weights=mock.Mock(),
+                    set_adapters=mock.Mock(),
+                )
+                with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {})}):
+                    self.assertEqual(images_worker._apply_loras(pipe, [{"path": str(weights_path)}]), ["lora_0"])
+                    pipe.unload_lora_weights.reset_mock()
+                    pipe.set_adapters.reset_mock()
+                    self.assertEqual(images_worker._apply_loras(pipe, empty), [])
+                pipe.unload_lora_weights.assert_called_once_with()
+                pipe.set_adapters.assert_not_called()
+
+    def test_apply_loras_ignores_unload_errors(self):
+        def raise_unload():
+            raise ValueError("no adapters loaded")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            weights_path = Path(tmp) / "lora.safetensors"
+            weights_path.write_bytes(b"weights")
+            pipe = types.SimpleNamespace(
+                transformer=object(),
+                load_lora_weights=mock.Mock(),
+                unload_lora_weights=raise_unload,
+                set_adapters=mock.Mock(),
+            )
+            with mock.patch.dict(sys.modules, {"safetensors.torch": types.SimpleNamespace(load_file=lambda *_a, **_kw: {})}):
+                self.assertEqual(images_worker._apply_loras(pipe, [{"path": str(weights_path), "strength": 0.5}]), ["lora_0"])
+            pipe.load_lora_weights.assert_called_once()
+            pipe.set_adapters.assert_called_once_with(["lora_0"], adapter_weights=[0.5])
+
     def test_descriptor_is_not_written_or_overwritten_for_unrelated_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
             shared = Path(tmp) / "shared"

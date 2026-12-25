@@ -1,4 +1,5 @@
 import ctypes
+import gc
 import os
 import sys
 import threading
@@ -348,16 +349,33 @@ class ModelStaging:
         if self.mode == "resident" and self.generation:
             wanted = set(self.components)
         offloaded = self._gpu - wanted
+        released = False
         for name in list(offloaded):
-            self._move(name, "cpu")
+            released = self._move(name, "cpu") or released
+        if released and self.mode != "resident":
+            self._sync_and_clear_cache()
         for name in names:
             if name in wanted:
                 self._move(name, "cuda")
 
     def offload(self, *names):
         targets = set(names) if names else set(self._gpu)
+        released = False
         for name in list(targets):
-            self._move(name, "cpu")
+            released = self._move(name, "cpu") or released
+        if released and self.mode != "resident":
+            self._sync_and_clear_cache()
+
+    def _sync_and_clear_cache(self):
+        cuda = getattr(self.torch, "cuda", None)
+        synchronize = getattr(cuda, "synchronize", None)
+        if callable(synchronize):
+            try:
+                synchronize()
+            except (AttributeError, RuntimeError):
+                pass
+        gc.collect()
+        _empty_cache(self.torch)
 
     def flush_cache(self):
         self._release_all_leases()
@@ -398,16 +416,17 @@ class ModelStaging:
         for name in list(self.components):
             self._move(name, "cpu", force=True)
         self._release_all_leases()
+        self._sync_and_clear_cache()
         self._active = False
 
     def _move(self, name, device, force=False):
         component = self.components.get(name)
         if component is None:
-            return
+            return False
         if not force and device == "cuda" and name in self._gpu:
-            return
+            return False
         if not force and device == "cpu" and name not in self._gpu:
-            return
+            return False
         if device == "cuda":
             self._pin_component(name)
         moved = component.to(device, non_blocking=True)
@@ -423,6 +442,7 @@ class ModelStaging:
             self._release_leases(name)
             if self._active and not self._closing:
                 self._update_memory_info()
+        return True
 
     def pin_tensor(self, tensor, name):
         if not _cuda_available(self.torch):
@@ -527,13 +547,11 @@ class ModelStaging:
         if denoiser:
             component = self.components[denoiser]
             self._hook(component, "register_forward_pre_hook", lambda *_args: self._before_denoise(denoiser))
-            self._hook(component, "register_forward_hook", lambda *_args: self.prefetch("vae"))
         vae = self.components.get("vae")
         if vae is not None:
             self._wrap(vae, "encode", self._vae_encode)
             self._wrap(vae, "decode", self._vae_decode)
             self._hook(getattr(vae, "encoder", None), "register_forward_pre_hook", lambda *_args: self.stage("vae"))
-            self._hook(getattr(vae, "encoder", None), "register_forward_hook", lambda *_args: self.prefetch(denoiser_name(self.pipe)))
             self._hook(getattr(vae, "decoder", None), "register_forward_pre_hook", lambda *_args: self._before_decode())
             self._hook(getattr(vae, "decoder", None), "register_forward_hook", lambda *_args: self.offload("vae"))
 
@@ -543,22 +561,26 @@ class ModelStaging:
     def _encode_prompt(self, original, *args, **kwargs):
         names = tuple(text_encoder_names(self.pipe))
         self._before_encode(names)
-        self.prefetch(denoiser_name(self.pipe))
         try:
             return original(*args, **kwargs)
         finally:
             self.offload(*names)
+            denoiser = denoiser_name(self.pipe)
+            if denoiser and self.mode != "resident":
+                self.prefetch(denoiser)
 
     def _before_denoise(self, name):
         self.stage(name)
 
     def _vae_encode(self, original, *args, **kwargs):
         self.stage("vae")
-        self.prefetch(denoiser_name(self.pipe))
         try:
             return original(*args, **kwargs)
         finally:
             self.offload("vae")
+            denoiser = denoiser_name(self.pipe)
+            if denoiser and self.mode != "resident":
+                self.prefetch(denoiser)
 
     def _before_decode(self):
         self.stage("vae")

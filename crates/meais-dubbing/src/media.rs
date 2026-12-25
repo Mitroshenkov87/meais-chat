@@ -340,6 +340,74 @@ pub fn stem_mix_command(
     Ok(command)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MuxContainer {
+    mp4_family: bool,
+    faststart: bool,
+}
+
+impl MuxContainer {
+    fn for_output(output: &Path) -> Self {
+        let extension = output
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let mp4_family = matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "mp4" | "m4v" | "mov"
+        );
+        let faststart =
+            extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("m4v");
+        Self {
+            mp4_family,
+            faststart,
+        }
+    }
+}
+
+fn mux_codec_arguments(
+    container: MuxContainer,
+    dubbed_subtitle: Option<(usize, &str)>,
+) -> Vec<OsString> {
+    let mut arguments = if container.mp4_family {
+        // Transcode both the dub and original tracks. FLAC and some source codecs
+        // cannot be stream-copied into the MP4 family.
+        vec![
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-c:a:0".into(),
+            "aac".into(),
+            "-b:a:0".into(),
+            "192k".into(),
+            "-c:s".into(),
+            "mov_text".into(),
+        ]
+    } else {
+        vec![
+            "-c:a".into(),
+            "copy".into(),
+            "-c:a:0".into(),
+            "flac".into(),
+            "-c:s".into(),
+            "copy".into(),
+        ]
+    };
+    if let Some((index, subtitle_codec)) = dubbed_subtitle {
+        arguments.extend([
+            format!("-c:s:{index}").into(),
+            if container.mp4_family {
+                "mov_text"
+            } else {
+                subtitle_codec
+            }
+            .into(),
+        ]);
+    }
+    arguments
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mkv_mux_command(
     program: impl Into<PathBuf>,
@@ -361,6 +429,7 @@ pub fn mkv_mux_command(
     }
     let original_audio_count = probe.audio_streams.len();
     let dubbed_subtitle_index = probe.subtitle_streams.len();
+    let container = MuxContainer::for_output(output.as_ref());
     let duration = format!("{:.3}", probe.duration_ms as f64 / 1_000.0);
     let mut command = CommandSpec::new(program);
     command.argv = vec![
@@ -388,14 +457,12 @@ pub fn mkv_mux_command(
         "0".into(),
         "-c:v".into(),
         "copy".into(),
-        "-c:a".into(),
-        "copy".into(),
-        "-c:a:0".into(),
-        "flac".into(),
-        "-c:s".into(),
-        "copy".into(),
-        format!("-c:s:{dubbed_subtitle_index}").into(),
-        subtitle_format.ffmpeg_codec().into(),
+    ];
+    command.argv.extend(mux_codec_arguments(
+        container,
+        Some((dubbed_subtitle_index, subtitle_format.ffmpeg_codec())),
+    ));
+    command.argv.extend([
         "-metadata:s:a:0".into(),
         format!("language={}", target_language.as_str()).into(),
         "-metadata:s:a:0".into(),
@@ -406,7 +473,7 @@ pub fn mkv_mux_command(
         format!("language={}", target_language.as_str()).into(),
         format!("-metadata:s:s:{dubbed_subtitle_index}").into(),
         format!("title={dubbed_audio_title}").into(),
-    ];
+    ]);
     for index in 0..original_audio_count {
         let output_index = index + 1;
         command.argv.extend([
@@ -415,6 +482,11 @@ pub fn mkv_mux_command(
             format!("-disposition:a:{output_index}").into(),
             "0".into(),
         ]);
+    }
+    if container.faststart {
+        command
+            .argv
+            .extend(["-movflags".into(), "+faststart".into()]);
     }
     command.argv.extend([
         "-t".into(),
@@ -635,6 +707,7 @@ pub fn mux_dub_command(
         ));
     }
     let original_audio_count = probe.audio_streams.len();
+    let container = MuxContainer::for_output(output.as_ref());
     let duration = format!("{:.3}", probe.duration_ms as f64 / 1_000.0);
     let mut command = CommandSpec::new(program);
     command.argv = vec![
@@ -656,19 +729,16 @@ pub fn mux_dub_command(
         "0".into(),
         "-c:v".into(),
         "copy".into(),
-        "-c:a".into(),
-        "copy".into(),
-        "-c:a:0".into(),
-        "flac".into(),
-        "-c:s".into(),
-        "copy".into(),
+    ];
+    command.argv.extend(mux_codec_arguments(container, None));
+    command.argv.extend([
         "-metadata:s:a:0".into(),
         format!("language={}", target_language.as_str()).into(),
         "-metadata:s:a:0".into(),
         format!("title={title}").into(),
         "-disposition:a:0".into(),
         "default".into(),
-    ];
+    ]);
     for index in 0..original_audio_count {
         let output_index = index + 1;
         command.argv.extend([
@@ -677,6 +747,11 @@ pub fn mux_dub_command(
             format!("-disposition:a:{output_index}").into(),
             "0".into(),
         ]);
+    }
+    if container.faststart {
+        command
+            .argv
+            .extend(["-movflags".into(), "+faststart".into()]);
     }
     command.argv.extend([
         "-t".into(),
@@ -989,6 +1064,62 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "language=ru"));
         assert!(args.iter().any(|arg| arg == "title=Dubbed dialogue"));
         assert_eq!(args.last().map(AsRef::as_ref), Some("output.mkv"));
+    }
+
+    #[test]
+    fn mp4_muxing_uses_compatible_codecs_and_case_insensitive_faststart() {
+        for output in ["output.mp4", "output.MP4", "output.m4v"] {
+            let command = mkv_mux_command(
+                "ffmpeg",
+                "source.mkv",
+                "mix.wav",
+                "dubbed.srt",
+                output,
+                &probe(),
+                &LanguageCode::new("ru").expect("language"),
+                "Dubbed dialogue",
+                SubtitleFormat::Srt,
+            )
+            .expect("command");
+            let args: Vec<_> = command
+                .argv
+                .iter()
+                .map(|value| value.to_string_lossy())
+                .collect();
+            assert!(args.windows(2).any(|pair| pair == ["-c:a:0", "aac"]));
+            assert!(args.windows(2).any(|pair| pair == ["-b:a:0", "192k"]));
+            assert!(args.windows(2).any(|pair| pair == ["-c:a", "aac"]));
+            assert!(args.windows(2).any(|pair| pair == ["-b:a", "192k"]));
+            assert!(args.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
+            assert!(args.windows(2).any(|pair| pair == ["-c:s:1", "mov_text"]));
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["-movflags", "+faststart"]));
+            assert!(!args.iter().any(|argument| argument == "flac"));
+            assert!(!args.iter().any(|argument| argument == "subrip"));
+        }
+    }
+
+    #[test]
+    fn mov_muxing_uses_mov_text_without_faststart() {
+        let command = mux_dub_command(
+            "ffmpeg",
+            "source.mkv",
+            "dub.wav",
+            "output.mov",
+            &probe(),
+            &LanguageCode::new("ru").expect("language"),
+            "Dubbed dialogue",
+        )
+        .expect("mux");
+        let args: Vec<_> = command
+            .argv
+            .iter()
+            .map(|value| value.to_string_lossy())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["-c:a:0", "aac"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
+        assert!(!args.iter().any(|argument| argument == "-movflags"));
     }
 
     #[test]
