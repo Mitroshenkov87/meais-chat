@@ -989,12 +989,45 @@ def _lora_identity_metadata(config, data):
     return metadata
 
 
+def _build_lora_descriptor(checkpoint, metadata, existing=None, extra_metadata=None):
+    metadata = metadata if isinstance(metadata, dict) else {}
+    existing = existing if isinstance(existing, dict) else {}
+    model_id = checkpoint.parent.name if valid_model_id(checkpoint.parent.name) else checkpoint.stem
+    rating = str(metadata.get("meais.lora.content_rating") or "sfw").strip().lower()
+    if rating not in ("sfw", "nsfw"):
+        rating = "sfw"
+    old_tags = existing.get("tags") if isinstance(existing.get("tags"), list) else []
+    tags = [tag for tag in old_tags if isinstance(tag, str) and tag.lower() not in ("sfw", "nsfw")]
+    if rating not in tags:
+        tags.append(rating)
+    extra = {"content_rating": rating}
+    if extra_metadata:
+        extra.update(extra_metadata)
+    descriptor = dict(existing)
+    descriptor.update({
+        "schema": "meais-model/1",
+        "id": existing.get("id") or model_id,
+        "name": metadata.get("meais.lora.name") or existing.get("name") or model_id,
+        "version": existing.get("version") or "1",
+        "kind": "lora",
+        "license": existing.get("license") or {"spdx": "Apache-2.0"},
+        "files": [{"path": checkpoint.name}],
+        "tags": tags,
+        "metadata": dict(existing.get("metadata") or {}, **extra),
+    })
+    return descriptor
+
+
+def _write_descriptor_json(descriptor_path, descriptor):
+    descriptor_path.write_text(json.dumps(descriptor, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return descriptor_path
+
+
 def _write_lora_model_descriptor(checkpoint, metadata, force=False):
     checkpoint = Path(checkpoint)
     metadata = metadata if isinstance(metadata, dict) else {}
     parent = checkpoint.parent
     descriptor_path = parent / "meais-model.json"
-    model_id = parent.name if valid_model_id(parent.name) else checkpoint.stem
     existing = {}
     if descriptor_path.exists():
         try:
@@ -1026,27 +1059,61 @@ def _write_lora_model_descriptor(checkpoint, metadata, force=False):
                 return None
         except OSError:
             return None
-    rating = str(metadata.get("meais.lora.content_rating") or "sfw").strip().lower()
-    if rating not in ("sfw", "nsfw"):
-        rating = "sfw"
-    old_tags = existing.get("tags") if isinstance(existing.get("tags"), list) else []
-    tags = [tag for tag in old_tags if isinstance(tag, str) and tag.lower() not in ("sfw", "nsfw")]
-    if rating not in tags:
-        tags.append(rating)
-    descriptor = dict(existing) if existing else {}
-    descriptor.update({
-        "schema": "meais-model/1",
-        "id": existing.get("id") or model_id,
-        "name": metadata.get("meais.lora.name") or existing.get("name") or model_id,
-        "version": existing.get("version") or "1",
-        "kind": "lora",
-        "license": existing.get("license") or {"spdx": "Apache-2.0"},
-        "files": [{"path": checkpoint.name}],
-        "tags": tags,
-        "metadata": dict(existing.get("metadata") or {}, content_rating=rating),
-    })
-    descriptor_path.write_text(json.dumps(descriptor, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return descriptor_path
+    return _write_descriptor_json(
+        descriptor_path, _build_lora_descriptor(checkpoint, metadata, existing=existing)
+    )
+
+
+def _training_owns_directory_descriptor(descriptor_path, checkpoint):
+    if not descriptor_path.exists():
+        return True
+    try:
+        existing = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(existing, dict):
+        return False
+    files = existing.get("files")
+    listed = {item.get("path") for item in files if isinstance(item, dict)} if isinstance(files, list) else set()
+    if listed == {checkpoint.name}:
+        return True
+    nested = existing.get("metadata")
+    return isinstance(nested, dict) and nested.get("training_checkpoint") is True
+
+
+def _write_training_checkpoint_descriptors(checkpoint, metadata):
+    if not checkpoint.is_file():
+        return
+    sidecar_path = checkpoint.parent / f"{checkpoint.name}.meais-model.json"
+    existing_sidecar = {}
+    if sidecar_path.exists():
+        try:
+            loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        files = loaded.get("files") if isinstance(loaded, dict) else None
+        listed = {item.get("path") for item in files if isinstance(item, dict)} if isinstance(files, list) else set()
+        if isinstance(loaded, dict) and listed and listed != {checkpoint.name}:
+            write_sidecar = False
+        else:
+            write_sidecar = True
+            if isinstance(loaded, dict) and listed == {checkpoint.name}:
+                existing_sidecar = loaded
+    else:
+        write_sidecar = True
+    if write_sidecar:
+        _write_descriptor_json(
+            sidecar_path,
+            _build_lora_descriptor(checkpoint, metadata, existing=existing_sidecar),
+        )
+    main_path = checkpoint.parent / "meais-model.json"
+    if _training_owns_directory_descriptor(main_path, checkpoint):
+        _write_descriptor_json(
+            main_path,
+            _build_lora_descriptor(
+                checkpoint, metadata, extra_metadata={"training_checkpoint": True}
+            ),
+        )
 
 
 def _resolve_lora_target_modules(config, network):
@@ -1111,6 +1178,7 @@ def _save_lora_checkpoint(network, denoiser, pipe, checkpoint_path, metadata):
     metadata.setdefault("meais.lora.content_rating", "sfw")
     save_file(state, str(checkpoint_path), metadata=metadata)
     _write_lora_model_descriptor(checkpoint_path, metadata)
+    _write_training_checkpoint_descriptors(checkpoint_path, metadata)
     return checkpoint_path
 
 

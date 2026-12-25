@@ -712,5 +712,71 @@ class MergeAlphaPrecedenceRegressionTests(unittest.TestCase):
             self.assertTrue(torch.allclose(got_md, 3.0 * (direct_b @ direct_a), atol=3e-2, rtol=2e-2))
 
 
+@unittest.skipUnless(HAS_TORCH_ST, "torch and safetensors are required")
+class CheckpointDirectoryDescriptorRegressionTests(unittest.TestCase):
+    def _save_with_state(self, checkpoint, rating, steps):
+        from safetensors import safe_open
+        peft_module = types.SimpleNamespace(
+            get_peft_model_state_dict=lambda _network: {
+                "base_model.model.layers.0.to_q.lora_A.weight": torch.randn(2, 4),
+                "base_model.model.layers.0.to_q.lora_B.weight": torch.randn(4, 2),
+            }
+        )
+        metadata = {
+            "meais.lora.rank": "2",
+            "meais.lora.content_rating": rating,
+            "meais.lora.training_steps": str(steps),
+        }
+        with mock.patch.dict(sys.modules, {"peft": peft_module}):
+            images_worker._save_lora_checkpoint(
+                object(), "transformer", types.SimpleNamespace(transformer=object()), checkpoint, metadata
+            )
+        with safe_open(str(checkpoint), framework="pt", device="cpu") as handle:
+            self.assertEqual(handle.metadata()["meais.lora.content_rating"], rating)
+
+    def test_intermediate_then_final_leaves_final_descriptor_and_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            intermediate = out_dir / "final-step000300.safetensors"
+            final = out_dir / "final.safetensors"
+            self._save_with_state(intermediate, "sfw", 300)
+            self._save_with_state(final, "nsfw", 500)
+
+            main_desc = json.loads((out_dir / "meais-model.json").read_text(encoding="utf-8"))
+            self.assertEqual(main_desc["files"], [{"path": "final.safetensors"}])
+            self.assertEqual(main_desc["metadata"]["content_rating"], "nsfw")
+            self.assertIn("nsfw", main_desc["tags"])
+            self.assertNotIn("sfw", main_desc["tags"])
+
+            mid_sidecar_path = out_dir / "final-step000300.safetensors.meais-model.json"
+            self.assertTrue(mid_sidecar_path.is_file())
+            mid_desc = json.loads(mid_sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(mid_desc["files"], [{"path": "final-step000300.safetensors"}])
+            self.assertEqual(mid_desc["metadata"]["content_rating"], "sfw")
+            self.assertIn("sfw", mid_desc["tags"])
+
+    def test_preexisting_unrelated_descriptor_is_not_clobbered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "shared"
+            out_dir.mkdir()
+            unrelated = {"id": "other-model", "kind": "diffusion", "files": [{"path": "base.safetensors"}]}
+            (out_dir / "meais-model.json").write_text(json.dumps(unrelated), encoding="utf-8")
+            (out_dir / "base.safetensors").write_bytes(b"base")
+            intermediate = out_dir / "final-step000300.safetensors"
+            final = out_dir / "final.safetensors"
+            self._save_with_state(intermediate, "nsfw", 300)
+            self._save_with_state(final, "nsfw", 500)
+
+            still_unrelated = json.loads((out_dir / "meais-model.json").read_text(encoding="utf-8"))
+            self.assertEqual(still_unrelated, unrelated)
+            for ckpt in (intermediate, final):
+                sidecar_path = out_dir / f"{ckpt.name}.meais-model.json"
+                self.assertTrue(sidecar_path.is_file())
+                sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                self.assertEqual(sidecar["files"], [{"path": ckpt.name}])
+                self.assertEqual(sidecar["metadata"]["content_rating"], "nsfw")
+
+
 if __name__ == "__main__":
     unittest.main()
