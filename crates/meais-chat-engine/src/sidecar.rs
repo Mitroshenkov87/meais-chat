@@ -18,10 +18,10 @@ use tokio::{
 };
 
 use crate::{
-    config::{MoeOffloadMode, SidecarConfig},
+    config::{model_supports_thinking, MoeOffloadMode, SidecarConfig},
     error::{ChatEngineError, Result},
-    gguf_meta::block_and_experts,
-    vram_plan::{plan_server, vram_budget_gb, ServerPlan},
+    gguf_meta::{architecture_from_fields, block_and_experts_from_fields, read_planner_fields},
+    vram_plan::{plan_server, preflight_memory, vram_budget_gb, ServerPlan},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,13 +65,14 @@ pub fn llama_server_args(
 ) -> Vec<String> {
     // An unknown RAM amount uses the safe default: llama.cpp already defaults to mmap.
     // Runtime startup supplies a probe so automatic mode can avoid exhausting system RAM.
-    llama_server_args_with_ram(config, model_path, plan, None)
+    llama_server_args_with_ram(config, model_path, plan, None, None)
 }
 
 fn llama_server_args_with_ram(
     config: &SidecarConfig,
     model_path: &Path,
     plan: Option<&ServerPlan>,
+    launch_ctx_size: Option<u32>,
     available_ram_mb: Option<u64>,
 ) -> Vec<String> {
     let batch = config.batch_size_override.unwrap_or_else(|| {
@@ -97,9 +98,10 @@ fn llama_server_args_with_ram(
         "--port".into(),
         config.port.to_string(),
         "--ctx-size".into(),
-        config
-            .ctx_size_override
-            .unwrap_or_else(|| plan.map_or(config.ctx_size, |plan| plan.context))
+        launch_ctx_size
+            .or(config.ctx_size_override)
+            .or_else(|| plan.map(|plan| plan.context))
+            .unwrap_or(config.ctx_size)
             .to_string(),
         "--n-gpu-layers".into(),
         config.gpu_layers_override.map_or_else(
@@ -219,6 +221,13 @@ fn should_prefer_mmap(
     }
 }
 
+fn preflight_enabled(config: &SidecarConfig) -> bool {
+    config.memory_preflight
+        && !std::env::var("MEAIS_SKIP_MEMORY_PREFLIGHT").is_ok_and(|value| {
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+}
+
 pub fn model_weight_gb(model_path: &Path, fallback_vram_mb: u64) -> f64 {
     std::fs::metadata(model_path)
         .ok()
@@ -281,6 +290,7 @@ pub struct LlamaSidecar {
     active_model_id: Option<String>,
     last_error: Option<String>,
     server_plan: Option<ServerPlan>,
+    thinking_capable: bool,
 }
 
 impl LlamaSidecar {
@@ -298,6 +308,7 @@ impl LlamaSidecar {
             active_model_id: None,
             last_error: None,
             server_plan: None,
+            thinking_capable: false,
         }
     }
 
@@ -324,6 +335,10 @@ impl LlamaSidecar {
 
     pub fn server_plan(&self) -> Option<&ServerPlan> {
         self.server_plan.as_ref()
+    }
+
+    pub fn thinking_capable(&self) -> bool {
+        self.thinking_capable
     }
 
     pub fn base_url(&self) -> String {
@@ -376,6 +391,85 @@ impl LlamaSidecar {
             )));
         }
 
+        let vram = detect_vram_capacity(&self.config).await;
+        let weight_gb = model_weight_gb(&model_path, self.config.vram_estimate_mb);
+        let fields = read_planner_fields(&model_path).unwrap_or_default();
+        let (block_count, expert_count) = block_and_experts_from_fields(&fields);
+        self.thinking_capable = model_supports_thinking(
+            model_id,
+            &model_path.to_string_lossy(),
+            architecture_from_fields(&fields),
+        );
+        let mut plan =
+            resolve_server_plan(&self.config, weight_gb, vram, block_count, expert_count);
+        let ram = ram_probe();
+        let available_ram_mb = Some(ram.available_mb).filter(|available| *available > 0);
+        let mut launch_ctx_size = None;
+        if preflight_enabled(&self.config) {
+            let planned_context = self
+                .config
+                .ctx_size_override
+                .or_else(|| plan.as_ref().map(|plan| plan.context))
+                .unwrap_or(self.config.ctx_size);
+            let model_mib = (weight_gb * 1024.0).round() as u64;
+            if let Some(decision) = preflight_memory(
+                model_mib,
+                planned_context,
+                vram.map(|vram| (vram.free_gb * 1024.0).round() as u64),
+                available_ram_mb,
+            )? {
+                if decision.context < planned_context && self.config.ctx_size_override.is_none() {
+                    if let Some(plan) = &mut plan {
+                        plan.context = decision.context;
+                    } else {
+                        launch_ctx_size = Some(decision.context);
+                    }
+                    tracing::warn!(
+                        required_mib = decision.required_mib,
+                        available_mib = decision.available_mib,
+                        context = decision.context,
+                        "reduced chat context to fit the available RAM+VRAM"
+                    );
+                }
+            }
+        }
+        if let Some(plan) = &mut plan {
+            let manual_tensor_override = self
+                .config
+                .tensor_override
+                .as_deref()
+                .filter(|value| !value.trim().is_empty());
+            let automatic_tensor_override = (manual_tensor_override.is_none()
+                && self.config.moe_offload_mode == MoeOffloadMode::TensorOverride
+                && self.config.cpu_moe_override.unwrap_or(plan.n_cpu_moe) > 0)
+                .then_some("ffn_.*_exps=CPU");
+            let tensor_override = manual_tensor_override
+                .or(automatic_tensor_override)
+                .unwrap_or("");
+            let all_experts_on_cpu = tensor_override.contains("exps")
+                && tensor_override.to_ascii_lowercase().contains("cpu");
+            let cpu_layers = if tensor_override.is_empty() {
+                self.config.cpu_moe_override.unwrap_or(plan.n_cpu_moe)
+            } else {
+                0
+            };
+            plan.account_moe_ram(
+                (weight_gb * 1024.0).round() as u64,
+                cpu_layers,
+                all_experts_on_cpu,
+                available_ram_mb,
+                block_count,
+            );
+        }
+        if let Some(plan) = &plan {
+            tracing::info!(
+                model_id,
+                weight_gb,
+                ?plan,
+                "computed llama-server VRAM plan"
+            );
+        }
+
         self.reserve_vram(model_id).await?;
         let metadata = GpuLockMetadata::new(
             "meais-chat",
@@ -393,21 +487,13 @@ impl LlamaSidecar {
             .await?,
         );
 
-        let vram = detect_vram_capacity(&self.config).await;
-        let weight_gb = model_weight_gb(&model_path, self.config.vram_estimate_mb);
-        let (block_count, expert_count) = block_and_experts(&model_path);
-        let plan = resolve_server_plan(&self.config, weight_gb, vram, block_count, expert_count);
-        if let Some(plan) = &plan {
-            tracing::info!(
-                model_id,
-                weight_gb,
-                ?plan,
-                "computed llama-server VRAM plan"
-            );
-        }
-        let available_ram_mb = Some(ram_probe().available_mb).filter(|available| *available > 0);
-        let args =
-            llama_server_args_with_ram(&self.config, &model_path, plan.as_ref(), available_ram_mb);
+        let args = llama_server_args_with_ram(
+            &self.config,
+            &model_path,
+            plan.as_ref(),
+            launch_ctx_size,
+            available_ram_mb,
+        );
         self.server_plan = plan;
 
         let mut command = Command::new(&self.config.binary_path);
@@ -512,6 +598,7 @@ impl LlamaSidecar {
         self.active_model_id = None;
         self.last_error = None;
         self.server_plan = None;
+        self.thinking_capable = false;
 
         if let Some(error) = stop_error {
             return Err(ChatEngineError::io("stopping the local server", error));
@@ -572,6 +659,7 @@ fn is_gguf(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf_meta::block_and_experts;
     use meais_core::gpu_lock::GpuLock;
 
     struct TempHome(PathBuf);
@@ -654,11 +742,41 @@ mod tests {
         assert_eq!(sidecar.status(), SidecarStatus::Stopped);
     }
 
+    #[test]
+    fn preflight_can_be_explicitly_disabled() {
+        let config = SidecarConfig {
+            memory_preflight: false,
+            ..SidecarConfig::default()
+        };
+        assert!(!preflight_enabled(&config));
+    }
+
     fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter()
             .position(|arg| arg == flag)
             .and_then(|index| args.get(index + 1))
             .map(String::as_str)
+    }
+
+    #[test]
+    fn launch_context_override_does_not_mutate_config() {
+        let config = SidecarConfig {
+            ctx_size: 16_384,
+            ..SidecarConfig::default()
+        };
+        let args =
+            llama_server_args_with_ram(&config, Path::new("model.gguf"), None, Some(4_096), None);
+        assert_eq!(flag_value(&args, "--ctx-size"), Some("4096"));
+        assert_eq!(config.ctx_size, 16_384);
+
+        let config = SidecarConfig {
+            ctx_size_override: Some(16_384),
+            ..config
+        };
+        let args =
+            llama_server_args_with_ram(&config, Path::new("model.gguf"), None, Some(4_096), None);
+        assert_eq!(flag_value(&args, "--ctx-size"), Some("4096"));
+        assert_eq!(config.ctx_size_override, Some(16_384));
     }
 
     #[test]
@@ -681,6 +799,7 @@ mod tests {
             &config,
             Path::new("/models/rtx-2070.gguf"),
             Some(&plan),
+            None,
             Some(32 * 1024),
         );
         assert_eq!(flag_value(&args, "--flash-attn"), Some("on"));
@@ -931,15 +1050,15 @@ mod tests {
             ..SidecarConfig::default()
         };
         let model = Path::new("model.gguf");
-        let args = llama_server_args_with_ram(&config, model, None, Some(9000));
+        let args = llama_server_args_with_ram(&config, model, None, None, Some(9000));
         assert!(!args.iter().any(|arg| arg == "--load-mode"));
         assert!(!args.iter().any(|arg| arg == "dio"));
 
-        let args = llama_server_args_with_ram(&config, model, None, Some(9216));
+        let args = llama_server_args_with_ram(&config, model, None, None, Some(9216));
         assert_eq!(flag_value(&args, "--load-mode"), Some("mmap"));
 
         config.mmap = Some(false);
-        let args = llama_server_args_with_ram(&config, model, None, Some(64 * 1024));
+        let args = llama_server_args_with_ram(&config, model, None, None, Some(64 * 1024));
         assert!(!args.iter().any(|arg| arg == "--load-mode"));
         assert!(!args.iter().any(|arg| arg == "dio"));
     }
@@ -950,8 +1069,13 @@ mod tests {
             fit: true,
             ..SidecarConfig::default()
         };
-        let args =
-            llama_server_args_with_ram(&config, Path::new("model.gguf"), None, Some(64 * 1024));
+        let args = llama_server_args_with_ram(
+            &config,
+            Path::new("model.gguf"),
+            None,
+            None,
+            Some(64 * 1024),
+        );
         assert_eq!(flag_value(&args, "--n-gpu-layers"), Some("99"));
         assert_eq!(flag_value(&args, "--load-mode"), Some("mmap"));
         assert!(!args.iter().any(|arg| arg == "--fit"));

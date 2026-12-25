@@ -4,6 +4,22 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MODEL_ID: &str = "t-lite-it-2.1";
 
+/// Conservative detection for models whose templates expose a thinking switch.
+pub fn model_supports_thinking(model_id: &str, gguf_name: &str, architecture: &str) -> bool {
+    let normalized = [model_id, gguf_name, architecture]
+        .join(" ")
+        .to_ascii_lowercase()
+        .replace(['-', '_', '.', ' '], "");
+    // These instruct-only families have Qwen 3 architecture but no thinking template.
+    if normalized.contains("tlite")
+        || normalized.contains("instruct2507")
+        || normalized.contains("qwen34bwriter")
+    {
+        return false;
+    }
+    normalized.contains("qwq") || normalized.contains("deepseekr1") || normalized.contains("qwen3")
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MoeOffloadMode {
@@ -42,6 +58,8 @@ pub struct SidecarConfig {
     pub draft_model_path: Option<PathBuf>,
     pub draft_max: Option<u32>,
     pub fit: bool,
+    /// Can also be disabled for one launch with MEAIS_SKIP_MEMORY_PREFLIGHT=1.
+    pub memory_preflight: bool,
 }
 
 impl Default for SidecarConfig {
@@ -73,6 +91,7 @@ impl Default for SidecarConfig {
             draft_model_path: None,
             draft_max: None,
             fit: false,
+            memory_preflight: true,
         }
     }
 }
@@ -162,5 +181,40 @@ impl Default for SamplingParams {
             stop_tokens: Vec::new(),
             seed: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_thinking_detection_is_conservative() {
+        assert!(model_supports_thinking("huihui-qwen36-27b", "", ""));
+        assert!(model_supports_thinking("qwq-32b", "", ""));
+        assert!(model_supports_thinking("deepseek-r1-distill", "", ""));
+        assert!(model_supports_thinking("custom", "", "qwen3moe"));
+        assert!(model_supports_thinking("custom", "Qwen3.5-hybrid.gguf", ""));
+        assert!(!model_supports_thinking(
+            "t-lite-it-2.1",
+            "T-lite-it-2.1-Q5.gguf",
+            "qwen3"
+        ));
+        assert!(!model_supports_thinking(
+            "t-tech/T-lite-it-2.1",
+            "other-name.gguf",
+            "qwen3"
+        ));
+        assert!(!model_supports_thinking(
+            "qwen3-4b-writer",
+            "model.gguf",
+            "qwen3"
+        ));
+        assert!(!model_supports_thinking(
+            "gemma4-31b",
+            "gemma-4-31b.it.gguf",
+            "gemma4"
+        ));
+        assert!(!model_supports_thinking("llama3-instruct", "", "llama"));
     }
 }

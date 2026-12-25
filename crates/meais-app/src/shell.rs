@@ -59,6 +59,7 @@ struct ActiveChat {
 
 enum ChatEvent {
     Delta(String),
+    TokensPerSecond(f64),
     Finished(Result<String, String>),
 }
 
@@ -338,6 +339,7 @@ impl MeaisApp {
                     self.state.settings.language,
                     &mut self.state.right_panel,
                     &self.state.hardware,
+                    &self.state.chat,
                     self.state.active_tab,
                     self.state.images.lora_studio_tab,
                     &self.state.images,
@@ -830,15 +832,21 @@ impl MeaisApp {
             self.sidecar_op = None;
             match result {
                 Ok(sidecar) if stop_after_start => {
+                    self.state.chat.sidecar_stopped();
                     self.state.chat.sidecar_status = SidecarStatus::Stopped;
                     self.begin_sidecar_stop(sidecar);
                 }
                 Ok(sidecar) => {
                     self.state.chat.sidecar_status = SidecarStatus::Ready;
+                    self.state.chat.sidecar_started(
+                        sidecar.thinking_capable(),
+                        sidecar.server_plan().cloned(),
+                    );
                     self.sidecar = Some(sidecar);
                     self.state.success_toast("Model ready");
                 }
                 Err(error) => {
+                    self.state.chat.sidecar_stopped();
                     self.state.chat.sidecar_status = SidecarStatus::Failed;
                     self.state.chat.sidecar_error = Some(error.clone());
                     if self.state.chat.pending_send.take().is_some() {
@@ -853,6 +861,7 @@ impl MeaisApp {
         } else if let Some(result) = finished_stop {
             self.sidecar_op = None;
             self.sidecar = None;
+            self.state.chat.sidecar_stopped();
             self.state.chat.sidecar_status = SidecarStatus::Stopped;
             match result {
                 Ok(()) => self.state.toast("Model unloaded"),
@@ -904,6 +913,7 @@ impl MeaisApp {
                         if let Some(sidecar) = self.sidecar.take() {
                             self.begin_sidecar_stop(sidecar);
                         } else {
+                            self.state.chat.sidecar_stopped();
                             self.state.chat.sidecar_status = SidecarStatus::Stopped;
                             self.state.toast("Model unloaded");
                         }
@@ -963,17 +973,26 @@ impl MeaisApp {
                                     Duration::from_secs(30),
                                 ) => result.map_err(|error| error.to_string())?,
                             };
+                            let stream_started = Instant::now();
                             let mut stream = client
-                                .stream_chat_with_cancellation(
+                                .stream_chat_with_cancellation_and_reasoning(
                                     task_request.messages.clone(),
                                     task_request.sampling.clone(),
                                     task_request.cancellation.clone(),
+                                    task_request.reasoning_effort,
                                 )
                                 .await
                                 .map_err(|error| error.to_string())?;
                             let mut content = String::new();
                             while let Some(chunk) = stream.recv().await {
-                                let delta = chunk.map_err(|error| error.to_string())?.delta;
+                                let chunk = chunk.map_err(|error| error.to_string())?;
+                                if let Some(tokens_per_second) =
+                                    chunk.tokens_per_second(stream_started.elapsed())
+                                {
+                                    let _ =
+                                        sender.send(ChatEvent::TokensPerSecond(tokens_per_second));
+                                }
+                                let delta = chunk.delta;
                                 content.push_str(&delta);
                                 if sender.send(ChatEvent::Delta(delta)).is_err() {
                                     break;
@@ -998,6 +1017,9 @@ impl MeaisApp {
             loop {
                 match active.receiver.try_recv() {
                     Ok(ChatEvent::Delta(delta)) => self.state.chat.append_stream_delta(&delta),
+                    Ok(ChatEvent::TokensPerSecond(value)) => {
+                        self.state.chat.update_tokens_per_second(Some(value));
+                    }
                     Ok(ChatEvent::Finished(result)) => {
                         completed = Some(result);
                         break;
@@ -1029,6 +1051,9 @@ impl eframe::App for MeaisApp {
         self.handle_shortcuts(&ctx);
         self.process_control(&ctx);
         self.state.poll_cross_tab();
+        self.state
+            .chat
+            .poll_live_gpu(self.state.active_tab == StudioTab::Chat || self.state.chat.generating);
         self.process_chat();
         let background_busy = self.state.poll_background_tasks(&self.runtime);
         for notice in std::mem::take(&mut self.state.wizard.notices) {

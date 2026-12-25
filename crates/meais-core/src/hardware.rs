@@ -18,6 +18,13 @@ pub struct GpuInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceGpuStats {
+    pub used_vram_mb: u64,
+    pub total_vram_mb: u64,
+    pub temperature_c: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RamInfo {
     pub total_mb: u64,
     pub available_mb: u64,
@@ -40,8 +47,20 @@ impl HardwareProfile {
     }
 }
 
+fn nvidia_smi_command() -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new("nvidia-smi");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 pub fn gpu_probe() -> Result<Vec<GpuInfo>> {
-    let output = match Command::new("nvidia-smi")
+    let output = match nvidia_smi_command()
         .args([
             "--query-gpu=name,uuid,memory.total,memory.free,driver_version",
             "--format=csv,noheader,nounits",
@@ -68,6 +87,39 @@ pub fn gpu_probe() -> Result<Vec<GpuInfo>> {
         }
     }
     Ok(devices)
+}
+
+pub fn inference_gpu_probe() -> Result<Option<InferenceGpuStats>> {
+    let output = match nvidia_smi_command()
+        .args([
+            "--query-gpu=memory.used,memory.total,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(MeaisError::io("running nvidia-smi", error)),
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_inference_gpu_line)
+        .max_by_key(|gpu| gpu.total_vram_mb))
+}
+
+fn parse_inference_gpu_line(line: &str) -> Option<InferenceGpuStats> {
+    let fields: Vec<_> = line.split(',').map(str::trim).collect();
+    if fields.len() != 3 {
+        return None;
+    }
+    Some(InferenceGpuStats {
+        used_vram_mb: fields[0].parse().ok()?,
+        total_vram_mb: fields[1].parse().ok()?,
+        temperature_c: fields[2].parse().ok(),
+    })
 }
 
 pub fn ram_probe() -> RamInfo {
@@ -241,4 +293,28 @@ fn parse_gpu_line(line: &str) -> Option<GpuInfo> {
         free_vram_mb: fields[3].parse().ok()?,
         driver_version: Some(fields[4].into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_gpu_probe_uses_reported_memory_and_optional_temperature() {
+        assert_eq!(
+            parse_inference_gpu_line("12345, 24576, 67"),
+            Some(InferenceGpuStats {
+                used_vram_mb: 12_345,
+                total_vram_mb: 24_576,
+                temperature_c: Some(67),
+            })
+        );
+        assert_eq!(
+            parse_inference_gpu_line("12345, 24576, [N/A]")
+                .expect("valid memory row")
+                .temperature_c,
+            None
+        );
+        assert_eq!(parse_inference_gpu_line("malformed"), None);
+    }
 }

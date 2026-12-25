@@ -2,6 +2,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -58,11 +59,52 @@ pub struct ChatUsage {
     pub total_tokens: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Off,
+    #[default]
+    Low,
+    High,
+}
+
+impl ReasoningEffort {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "none",
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct GenerationTimings {
+    #[serde(default)]
+    pub predicted_per_second: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct StreamChunk {
     pub delta: String,
     pub finish_reason: Option<String>,
     pub usage: Option<ChatUsage>,
+    pub timings: Option<GenerationTimings>,
+}
+
+impl StreamChunk {
+    pub fn tokens_per_second(&self, elapsed: Duration) -> Option<f64> {
+        if let Some(rate) = self
+            .timings
+            .and_then(|timings| timings.predicted_per_second)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+        {
+            return Some(rate);
+        }
+        let tokens = self.usage.as_ref()?.completion_tokens;
+        let seconds = elapsed.as_secs_f64();
+        (tokens > 0 && seconds > 0.0).then_some(f64::from(tokens) / seconds)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +234,18 @@ impl LocalChatClient {
         sampling: SamplingParams,
         cancellation: CancellationToken,
     ) -> Result<mpsc::Receiver<Result<StreamChunk>>> {
-        let request = self.request(&messages, &sampling, true);
+        self.stream_chat_with_cancellation_and_reasoning(messages, sampling, cancellation, None)
+            .await
+    }
+
+    pub async fn stream_chat_with_cancellation_and_reasoning(
+        &self,
+        messages: Vec<ChatRequestMessage>,
+        sampling: SamplingParams,
+        cancellation: CancellationToken,
+        reasoning: Option<ReasoningEffort>,
+    ) -> Result<mpsc::Receiver<Result<StreamChunk>>> {
+        let request = self.request(&messages, &sampling, true, reasoning);
         let response = tokio::select! {
             _ = cancellation.cancelled() => return Err(ChatEngineError::Cancelled),
             response = self.http.post(self.endpoint()).json(&request).send() => response?,
@@ -232,7 +285,7 @@ impl LocalChatClient {
         sampling: SamplingParams,
         response_format: Option<Value>,
     ) -> Result<ChatCompletionResponse> {
-        let mut request = self.request(&messages, &sampling, false);
+        let mut request = self.request(&messages, &sampling, false, None);
         request.response_format = response_format;
         let response = self
             .http
@@ -256,6 +309,7 @@ impl LocalChatClient {
         messages: &'a [ChatRequestMessage],
         sampling: &'a SamplingParams,
         stream: bool,
+        reasoning: Option<ReasoningEffort>,
     ) -> LocalChatRequest<'a> {
         LocalChatRequest {
             model: &self.model_id,
@@ -269,6 +323,13 @@ impl LocalChatClient {
             stop: &sampling.stop_tokens,
             seed: sampling.seed,
             stream,
+            stream_options: stream.then_some(StreamOptions {
+                include_usage: true,
+            }),
+            chat_template_kwargs: reasoning.map(|effort| ChatTemplateKwargs {
+                enable_thinking: effort != ReasoningEffort::Off,
+            }),
+            reasoning_effort: reasoning.map(ReasoningEffort::as_str),
             response_format: None,
         }
     }
@@ -289,7 +350,23 @@ struct LocalChatRequest<'a> {
     seed: Option<u64>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<Value>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: bool,
 }
 
 async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
@@ -366,11 +443,12 @@ async fn process_event_line(
 
     let event: WireStreamEvent = serde_json::from_str(data)?;
     if event.choices.is_empty() {
-        if event.usage.is_some() {
+        if event.usage.is_some() || event.timings.is_some() {
             let chunk = StreamChunk {
                 delta: String::new(),
                 finish_reason: None,
                 usage: event.usage,
+                timings: event.timings,
             };
             if sender.send(Ok(chunk)).await.is_err() {
                 return Ok(false);
@@ -387,6 +465,7 @@ async fn process_event_line(
                 .unwrap_or_default(),
             finish_reason: choice.finish_reason,
             usage: event.usage.clone(),
+            timings: event.timings,
         };
         if sender.send(Ok(chunk)).await.is_err() {
             return Ok(false);
@@ -401,6 +480,8 @@ struct WireStreamEvent {
     choices: Vec<WireStreamChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
+    #[serde(default)]
+    timings: Option<GenerationTimings>,
 }
 
 #[derive(Deserialize)]
@@ -415,4 +496,69 @@ struct WireStreamChoice {
 struct WireStreamDelta {
     #[serde(default)]
     content: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_effort_uses_native_b11476_request_fields() {
+        let client = LocalChatClient::new("http://localhost:8080", "huihui-qwen36-27b");
+        let messages = vec![ChatRequestMessage::new(ChatRole::User, "Hello")];
+        let sampling = SamplingParams::default();
+        for (effort, expected, enable_thinking) in [
+            (ReasoningEffort::Off, "none", false),
+            (ReasoningEffort::Low, "low", true),
+            (ReasoningEffort::High, "high", true),
+        ] {
+            let body =
+                serde_json::to_value(client.request(&messages, &sampling, true, Some(effort)))
+                    .expect("request JSON");
+            assert_eq!(body["reasoning_effort"], expected);
+            assert_eq!(
+                body["chat_template_kwargs"]["enable_thinking"],
+                enable_thinking
+            );
+            assert_eq!(body["stream_options"]["include_usage"], true);
+        }
+
+        let body = serde_json::to_value(client.request(&messages, &sampling, false, None))
+            .expect("non-thinking request JSON");
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn streamed_rates_prefer_real_timings_then_reported_tokens() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        process_event_line(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":20,\"total_tokens\":24},\"timings\":{\"predicted_per_second\":12.5}}",
+            &sender,
+        )
+        .await
+        .expect("process usage chunk");
+        let chunk = receiver.recv().await.expect("usage chunk").expect("chunk");
+        assert_eq!(
+            chunk
+                .timings
+                .and_then(|timings| timings.predicted_per_second),
+            Some(12.5)
+        );
+        assert_eq!(chunk.tokens_per_second(Duration::from_secs(2)), Some(12.5));
+        assert_eq!(
+            chunk.usage.as_ref().map(|usage| usage.completion_tokens),
+            Some(20)
+        );
+        let fallback = StreamChunk {
+            timings: None,
+            ..chunk
+        };
+        assert_eq!(
+            fallback.tokens_per_second(Duration::from_secs(2)),
+            Some(10.0)
+        );
+        assert_eq!(fallback.tokens_per_second(Duration::ZERO), None);
+    }
 }

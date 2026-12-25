@@ -95,11 +95,15 @@ pub fn block_and_experts(path: impl AsRef<Path>) -> (usize, usize) {
     block_and_experts_from_fields(&fields)
 }
 
-pub fn block_and_experts_from_fields(fields: &BTreeMap<String, GgufValue>) -> (usize, usize) {
-    let architecture = match fields.get("general.architecture") {
+pub fn architecture_from_fields(fields: &BTreeMap<String, GgufValue>) -> &str {
+    match fields.get("general.architecture") {
         Some(GgufValue::String(value)) => value.as_str(),
         _ => "",
-    };
+    }
+}
+
+pub fn block_and_experts_from_fields(fields: &BTreeMap<String, GgufValue>) -> (usize, usize) {
+    let architecture = architecture_from_fields(fields);
     let block = fields
         .get(&format!("{architecture}.block_count"))
         .or_else(|| fields.get("block_count"))

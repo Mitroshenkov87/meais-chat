@@ -62,7 +62,15 @@ The target comes from the plan's reserved VRAM headroom. If fit is not enabled, 
 
 **Compatibility guard:** `--fit` and `--fit-target` exist in b11476, but older llama-server builds may reject them. Enable fit only when the installed server supports those options; this is why the feature is opt-in.
 
-## Operational behavior and prior art
+## Memory preflight and hybrid MoE accounting
+
+Before spawning a GGUF, the sidecar estimates model weights, runtime overhead, and planned KV memory, and compares their combined requirement with free VRAM plus usable available RAM. It fails with required and available MiB when even a 2,048-token context cannot fit, or reduces a larger planned context when possible. Missing VRAM or RAM statistics skip the hard check and context scaling entirely. Set `memory_preflight = false` or `MEAIS_SKIP_MEMORY_PREFLIGHT=1` to bypass this check.
+
+On 16/24 GB GPU tiers, actual MoE expert offload also records estimated VRAM, offloaded-expert RAM, and RAM pressure in `ServerPlan::moe_ram`. Dense models have no MoE RAM plan.
+
+## Per-turn thinking controls
+
+Thinking support is detected conservatively from model IDs, GGUF names, and architecture. Thinking-capable models can select Off, Low, or High per request without a sidecar restart. Requests use b11476's native `chat_template_kwargs.enable_thinking` and `reasoning_effort` fields and request streamed usage. The UI reports `timings.predicted_per_second` when available, or reported completion tokens over measured stream elapsed time.
 
 GPU locking, image/TTS exclusion, and idle GPU-lock release are unchanged.
 

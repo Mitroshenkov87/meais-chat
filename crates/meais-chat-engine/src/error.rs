@@ -1,3 +1,4 @@
+use crate::vram_plan::MemoryShortfall;
 use meais_core::MeaisError;
 use thiserror::Error;
 
@@ -27,6 +28,8 @@ pub enum ChatEngineError {
     Dispatch(String),
     #[error("local server returned HTTP {status}: {body}")]
     HttpStatus { status: u16, body: String },
+    #[error(transparent)]
+    InsufficientMemory(#[from] MemoryShortfall),
     #[error("chat request was cancelled")]
     Cancelled,
 }

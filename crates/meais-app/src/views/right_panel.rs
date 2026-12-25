@@ -1,4 +1,5 @@
 use egui::{CollapsingHeader, Frame, Label, RichText, ScrollArea, TextEdit};
+use meais_chat_engine::RamPressure;
 use meais_core::automode::{HardwareCapacity, FULL_PRECISION_TURBO_MODEL};
 use meais_core::mdl::InstalledModel;
 use tokio::runtime::Runtime;
@@ -8,8 +9,8 @@ use crate::icons::{icon_button_with_shortcut, OrbIcon};
 use crate::jobs::JobsState;
 use crate::shortcuts::ShortcutId;
 use crate::state::{
-    HardwareSnapshot, ImagesViewState, LoraStudioTab, RightPanelViewState, StudioTab,
-    VoiceTrainingState,
+    ChatViewState, HardwareSnapshot, ImagesViewState, LoraStudioTab, RightPanelViewState,
+    StudioTab, VoiceTrainingState,
 };
 use crate::theme::{
     pill, section_header, show_card, ELEVATED, ERROR, HONEY_HOVER, RADIUS_SMALL, SPACE_1, SPACE_2,
@@ -23,6 +24,7 @@ pub fn show(
     language: Language,
     state: &mut RightPanelViewState,
     hardware: &HardwareSnapshot,
+    chat: &ChatViewState,
     active_tab: StudioTab,
     lora_studio_tab: LoraStudioTab,
     images: &ImagesViewState,
@@ -56,7 +58,7 @@ pub fn show(
         .show(ui, |ui| {
             mode_controls(ui, language, state, nsfw_enabled);
             ui.add_space(SPACE_3);
-            hardware_summary(ui, language, hardware);
+            hardware_summary(ui, language, hardware, chat);
             if matches!(active_tab, StudioTab::CanvasStudio | StudioTab::LoraStudio) {
                 ui.add_space(SPACE_3);
                 automatic_summary(
@@ -126,7 +128,12 @@ fn mode_controls(
     });
 }
 
-fn hardware_summary(ui: &mut egui::Ui, language: Language, hardware: &HardwareSnapshot) {
+fn hardware_summary(
+    ui: &mut egui::Ui,
+    language: Language,
+    hardware: &HardwareSnapshot,
+    chat: &ChatViewState,
+) {
     show_card(ui, |ui| {
         section_header(ui, t(language, "Detected hardware"), None);
         if let Some(profile) = &hardware.profile {
@@ -148,7 +155,63 @@ fn hardware_summary(ui: &mut egui::Ui, language: Language, hardware: &HardwareSn
             ));
             ui.add_space(SPACE_1);
             pill(ui, message(language, capacity.tier().label()));
+            ui.add_space(SPACE_1);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(t(language, "Live inference")).strong());
+            if let Some(rate) = chat.tokens_per_second {
+                ui.label(format!("{rate:.1} tok/s"));
+            }
+        });
+        if let Some(gpu) = chat.live_gpu {
+            ui.label(format!(
+                "GPU: {} / {} MiB · {}: {}",
+                gpu.used_vram_mb,
+                gpu.total_vram_mb,
+                t(language, "Temperature"),
+                gpu.temperature_c
+                    .map(|temperature| format!("{temperature} °C"))
+                    .unwrap_or_else(|| t(language, "N/A").into())
+            ));
         } else {
+            ui.label(t(language, "CPU / N/A"));
+        }
+        if let Some(moe) = chat
+            .server_plan
+            .as_ref()
+            .and_then(|plan| plan.moe_ram.as_ref())
+        {
+            ui.label(format!(
+                "MoE VRAM / RAM: {} / {} MiB · {}: {} MiB",
+                moe.planned_vram_mib,
+                moe.planned_ram_mib,
+                t(language, "CPU experts"),
+                moe.offloaded_expert_mib
+            ));
+            let pressure = match moe.pressure {
+                RamPressure::Unknown => "RAM pressure unknown",
+                RamPressure::Tight => "RAM tight",
+                RamPressure::Balanced => "RAM balanced",
+                RamPressure::Comfortable => "RAM comfortable",
+            };
+            ui.label(
+                RichText::new(if moe.over_budget {
+                    t(
+                        language,
+                        "MoE RAM budget exceeded; use a smaller quant or context",
+                    )
+                } else {
+                    t(language, pressure)
+                })
+                .small()
+                .color(if moe.over_budget {
+                    ERROR
+                } else {
+                    TEXT_SECONDARY
+                }),
+            );
+        }
+        if hardware.profile.is_none() {
             ui.label(t(language, "CPU / low-memory fallback"));
             if let Some(error) = &hardware.error {
                 ui.add(Label::new(RichText::new(error).small().color(TEXT_SECONDARY)).wrap());

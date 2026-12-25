@@ -1,15 +1,22 @@
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use meais_chat_engine::model_supports_thinking;
 use meais_chat_engine::CancellationToken;
 use meais_chat_engine::ChatRequestMessage;
 use meais_chat_engine::ChatRole;
 use meais_chat_engine::ChatStore;
 use meais_chat_engine::ContextBudgeter;
+use meais_chat_engine::ReasoningEffort;
 use meais_chat_engine::SamplingParams;
 use meais_chat_engine::SamplingPreset;
+use meais_chat_engine::ServerPlan;
 use meais_chat_engine::SidecarConfig;
 use meais_chat_engine::SidecarStatus;
 use meais_chat_engine::StoredMessage;
 use meais_chat_engine::StoredSession;
 use meais_chat_engine::DEFAULT_MODEL_ID;
+use meais_core::hardware::{inference_gpu_probe, InferenceGpuStats};
 
 #[derive(Debug, Clone)]
 pub struct ChatSendRequest {
@@ -18,6 +25,7 @@ pub struct ChatSendRequest {
     pub model_id: String,
     pub messages: Vec<ChatRequestMessage>,
     pub sampling: SamplingParams,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub preset: SamplingPreset,
     pub cancellation: CancellationToken,
 }
@@ -37,6 +45,10 @@ pub struct ChatViewState {
     pub new_title: String,
     pub rename_title: String,
     pub sampling_preset: SamplingPreset,
+    pub reasoning_effort: ReasoningEffort,
+    pub tokens_per_second: Option<f64>,
+    pub live_gpu: Option<InferenceGpuStats>,
+    pub server_plan: Option<ServerPlan>,
     pub sidecar_config: SidecarConfig,
     pub sidecar_status: SidecarStatus,
     pub sidecar_error: Option<String>,
@@ -46,6 +58,9 @@ pub struct ChatViewState {
     pub pending_send: Option<ChatSendRequest>,
     pub pending_control: Option<ChatControl>,
     pub notice: Option<String>,
+    sidecar_thinking_capable: Option<bool>,
+    live_gpu_receiver: Option<Receiver<Option<InferenceGpuStats>>>,
+    last_live_gpu_poll: Option<Instant>,
 }
 
 impl ChatViewState {
@@ -64,6 +79,10 @@ impl ChatViewState {
             new_title: String::new(),
             rename_title: String::new(),
             sampling_preset: SamplingPreset::Balanced,
+            reasoning_effort: ReasoningEffort::Low,
+            tokens_per_second: None,
+            live_gpu: None,
+            server_plan: None,
             sidecar_config: SidecarConfig::default(),
             sidecar_status: SidecarStatus::Stopped,
             sidecar_error: None,
@@ -73,6 +92,9 @@ impl ChatViewState {
             pending_send: None,
             pending_control: None,
             notice: None,
+            sidecar_thinking_capable: None,
+            live_gpu_receiver: None,
+            last_live_gpu_poll: None,
         }
     }
 
@@ -141,6 +163,57 @@ impl ChatViewState {
         }
     }
 
+    pub fn sidecar_started(&mut self, thinking_capable: bool, plan: Option<ServerPlan>) {
+        self.sidecar_thinking_capable = Some(thinking_capable);
+        self.server_plan = plan;
+    }
+
+    pub fn sidecar_stopped(&mut self) {
+        self.sidecar_thinking_capable = None;
+        self.server_plan = None;
+        self.live_gpu = None;
+    }
+
+    pub fn thinking_capable(&self) -> bool {
+        if self.sidecar_status == SidecarStatus::Ready {
+            return self.sidecar_thinking_capable.unwrap_or(false);
+        }
+        self.session
+            .as_ref()
+            .is_some_and(|session| model_supports_thinking(&session.metadata.model_id, "", ""))
+    }
+
+    pub fn update_tokens_per_second(&mut self, value: Option<f64>) {
+        if value.is_some_and(|rate| rate.is_finite() && rate > 0.0) {
+            self.tokens_per_second = value;
+        }
+    }
+
+    /// nvidia-smi runs on a short-lived worker thread, at most once every four seconds.
+    pub fn poll_live_gpu(&mut self, active: bool) {
+        if let Some(receiver) = &self.live_gpu_receiver {
+            match receiver.try_recv() {
+                Ok(stats) => {
+                    self.live_gpu = stats;
+                    self.live_gpu_receiver = None;
+                }
+                Err(TryRecvError::Disconnected) => self.live_gpu_receiver = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let due = self
+            .last_live_gpu_poll
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(4));
+        if active && due && self.live_gpu_receiver.is_none() {
+            let (sender, receiver) = mpsc::channel();
+            self.live_gpu_receiver = Some(receiver);
+            self.last_live_gpu_poll = Some(Instant::now());
+            std::thread::spawn(move || {
+                let _ = sender.send(inference_gpu_probe().ok().flatten());
+            });
+        }
+    }
+
     pub fn active_messages(&self) -> Vec<StoredMessage> {
         self.session
             .as_ref()
@@ -188,6 +261,7 @@ impl ChatViewState {
         }
         let content = self.composer.trim().to_owned();
         self.streaming_text.clear();
+        self.tokens_per_second = None;
         if content.is_empty() {
             return;
         }
@@ -247,6 +321,7 @@ impl ChatViewState {
                     model_id: session.metadata.model_id,
                     messages: prompt.messages,
                     sampling,
+                    reasoning_effort: self.thinking_capable().then_some(self.reasoning_effort),
                     preset: self.sampling_preset,
                     cancellation,
                 });
@@ -320,5 +395,12 @@ mod tests {
         assert!(state.pending_send.is_some());
         assert!(state.generating);
         assert_eq!(state.active_messages().len(), 1);
+        assert_eq!(
+            state
+                .pending_send
+                .as_ref()
+                .and_then(|request| request.reasoning_effort),
+            None
+        );
     }
 }

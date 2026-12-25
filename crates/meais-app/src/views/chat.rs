@@ -1,7 +1,7 @@
 use egui::{ComboBox, RichText, ScrollArea, TextEdit};
 use meais_chat_engine::{
-    ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter, CrossTabCommand, SamplingParams,
-    SamplingPreset, SidecarStatus,
+    ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter, CrossTabCommand, ReasoningEffort,
+    SamplingParams, SamplingPreset, SidecarStatus,
 };
 
 use crate::i18n::{message, t, Language};
@@ -120,6 +120,27 @@ pub fn show(
                                 .color(TEXT_SECONDARY),
                             );
                         }
+                        if state.thinking_capable() {
+                            ui.label(RichText::new(tr("Reasoning")).small().color(TEXT_SECONDARY));
+                            ComboBox::from_id_salt("chat-reasoning-effort")
+                                .selected_text(message(
+                                    language,
+                                    &format!("{:?}", state.reasoning_effort),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for effort in [
+                                        ReasoningEffort::Off,
+                                        ReasoningEffort::Low,
+                                        ReasoningEffort::High,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut state.reasoning_effort,
+                                            effort,
+                                            message(language, &format!("{effort:?}")),
+                                        );
+                                    }
+                                });
+                        }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -164,6 +185,9 @@ pub fn show(
                     SidecarStatus::Stopped => TEXT_SECONDARY,
                 };
                 status_dot(ui, status_color, tr(model_status_key(state.sidecar_status)));
+                if let Some(rate) = state.tokens_per_second {
+                    pill(ui, format!("{rate:.1} tok/s"));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match state.sidecar_status {
                         SidecarStatus::Stopped | SidecarStatus::Failed => {
