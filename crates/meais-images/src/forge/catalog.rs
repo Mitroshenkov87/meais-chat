@@ -295,6 +295,17 @@ pub const Z_IMAGE_TURBO_NSFW_BASE_LORA_PRESET: CompactLoraPreset = CompactLoraPr
     default_scale: 1.0,
 };
 
+pub const ZIMAGE_TURBO_TRAINING_ADAPTER: CompactLoraPreset = CompactLoraPreset {
+    id: "zimage-turbo-training-adapter",
+    name: "Ostris Z-Image-Turbo training adapter (de-distilled, v2)",
+    source_repo: "ostris/zimage_turbo_training_adapter",
+    license: "Apache-2.0",
+    approximate_size_mb: 325,
+    rating: ContentRating::Sfw,
+    role: "training_adapter",
+    default_scale: 1.0,
+};
+
 pub const fn z_image_turbo_nsfw_base_lora_preset() -> CompactLoraPreset {
     Z_IMAGE_TURBO_NSFW_BASE_LORA_PRESET
 }
@@ -304,6 +315,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn turbo_training_adapter_is_distinct_and_apache_licensed() {
+        let preset = ZIMAGE_TURBO_TRAINING_ADAPTER;
+        assert_eq!(preset.id, "zimage-turbo-training-adapter");
+        assert_eq!(preset.source_repo, "ostris/zimage_turbo_training_adapter");
+        assert_eq!(preset.license, "Apache-2.0");
+        assert_eq!(preset.rating, ContentRating::Sfw);
+        assert_eq!(preset.role, "training_adapter");
+        assert_ne!(preset.id, Z_IMAGE_TURBO_NSFW_BASE_LORA_PRESET.id);
+    }
+
+    #[test]
+    fn new_descriptor_templates_are_pinned_and_validate() {
+        for descriptor in [
+            include_str!("../../../meais-core/assets/suite-index/descriptors/zimage-turbo-training-adapter/meais-model.json"),
+            include_str!("../../../meais-core/assets/suite-index/descriptors/z-image-turbo-nsfw-base-lora/meais-model.json"),
+        ] {
+            let descriptor: meais_core::mdl::SuiteModelDescriptor =
+                serde_json::from_str(descriptor).expect("descriptor JSON");
+            descriptor.validate().expect("valid descriptor");
+            assert!(descriptor
+                .files
+                .iter()
+                .all(|file| file.path.ends_with(".safetensors")));
+            for source in descriptor.mirrors {
+                assert_eq!(source.kind, meais_core::mdl::SuiteMirrorKind::Hf);
+                assert_eq!(source.revision.as_deref().map(str::len), Some(40));
+            }
+        }
+    }
 
     #[test]
     fn rating_checks_fields_in_precedence_order_and_defaults_to_sfw() {

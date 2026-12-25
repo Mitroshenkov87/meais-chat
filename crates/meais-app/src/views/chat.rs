@@ -367,7 +367,7 @@ pub fn show(
                             });
                         }
                     }
-                    if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dubbing")).clicked() {
+                    if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dub Studio")).clicked() {
                         if let Some(text) = handoff_text(state, &messages) {
                             commands.push(CrossTabCommand::SendToDubbingTranslate {
                                 text,

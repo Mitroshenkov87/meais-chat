@@ -492,7 +492,7 @@ fn viewport(
             if icon_text_button(ui, OrbIcon::Images, tr("Send to Canvas")).clicked() {
                 *action = Some(Action::Handoff(ViewerHandoffTarget::CanvasImages));
             }
-            if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dubbing")).clicked() {
+            if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dub Studio")).clicked() {
                 *action = Some(Action::Handoff(ViewerHandoffTarget::Dubbing));
             }
         });

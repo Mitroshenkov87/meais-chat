@@ -16,9 +16,10 @@ use meais_images::canvas::{
 };
 use meais_images::forge::lora_record::{verify_lora_file_hash, LoraRecord};
 use meais_images::forge::{
-    forge_validation_rows, scan_dataset, BaseModelKind, DatasetMode, LoraMergeConfig,
-    LoraMergeContentRating, LoraMergeInput, LoraTrainingConfig, LoraTrainingMode,
-    QualityGateConfig, ValidationRow, ValidationStatus,
+    forge_validation_rows, scan_dataset, AutoDatasetBridge, BaseModelKind, DatasetMode,
+    LoraMergeConfig, LoraMergeContentRating, LoraMergeInput, LoraTrainingConfig, LoraTrainingMode,
+    PrepareDatasetConfig, PrepareDatasetResponse, QualityGateConfig, ValidationRow,
+    ValidationStatus,
 };
 use meais_images::policy::{AdultContext, WorkerAgeEstimator, PLANNED_AGE_ESTIMATOR};
 use meais_images::CancellationToken;
@@ -81,6 +82,7 @@ enum ImagesCommand {
         llm_model: String,
     },
     TrainLora(TrainLoraArgs),
+    PrepareDataset(PrepareDatasetArgs),
     MergeLora(MergeLoraArgs),
     EnhancePrompt {
         prompt: String,
@@ -187,12 +189,76 @@ impl TrainLoraArgs {
         if let Some(checkpoint_every) = self.checkpoint_every {
             config.insert("checkpoint_every".into(), json!(checkpoint_every));
         }
+        if self.model_id == "z-image-turbo" || self.model_id.starts_with("z-image-turbo-") {
+            if let Some(adapter) = meais_images::forge::resolve_zimage_turbo_training_adapter(
+                crate::MeaisPaths::resolve()?.models(),
+            ) {
+                config.insert("training_adapter_path".into(), json!(adapter));
+            }
+        }
         Ok(WorkerRequest {
             operation: "forgecraft.forge.train_lora".into(),
             model_id: Some(self.model_id.clone()),
             input: json!({"config": config}),
             parameters: Default::default(),
         })
+    }
+}
+
+#[derive(Debug, Args)]
+struct PrepareDatasetArgs {
+    #[arg(long)]
+    input: PathBuf,
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long)]
+    trigger: String,
+    #[arg(long, default_value_t = 768, value_parser = parse_dataset_resolution)]
+    resolution: u32,
+    #[arg(long)]
+    nsfw: bool,
+    /// Execute images_worker.py; by default only validate and print the preparation plan.
+    #[arg(long)]
+    execute: bool,
+}
+
+impl PrepareDatasetArgs {
+    fn config(&self) -> Result<PrepareDatasetConfig> {
+        if !self.input.is_dir() {
+            anyhow::bail!(
+                "input photos directory must exist and be a directory: {}",
+                self.input.display()
+            );
+        }
+        let config = PrepareDatasetConfig {
+            input_dir: self.input.clone(),
+            output_dir: self.output.clone(),
+            trigger_token: self.trigger.trim().to_owned(),
+            resolution: self.resolution,
+            nsfw_enabled: self.nsfw,
+            blur_threshold: None,
+            dedup_threshold: None,
+            min_dimension: None,
+            captioner_model_path: None,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+impl PrepareDatasetArgs {
+    fn request(&self) -> anyhow::Result<WorkerRequest> {
+        self.config()?.worker_request().map_err(anyhow::Error::new)
+    }
+}
+
+fn parse_dataset_resolution(value: &str) -> std::result::Result<u32, String> {
+    match value {
+        "512" => Ok(512),
+        "768" => Ok(768),
+        "1024" => Ok(1024),
+        _ => Err("resolution must be 512, 768, or 1024".into()),
     }
 }
 
@@ -441,6 +507,37 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
                 )
             }
         }
+        ImagesCommand::PrepareDataset(args) => {
+            let config = args.config()?;
+            let request = config.worker_request()?;
+            let human = format!(
+                "Preparing dataset at {}\nInput: {}\nOutput: {}\nTrigger: {}\nNSFW enabled: {}\nExecute: {}",
+                config.resolution,
+                config.input_dir.display(),
+                config.output_dir.display(),
+                config.trigger_token,
+                config.nsfw_enabled,
+                args.execute
+            );
+            if args.execute {
+                let response = execute_prepare_dataset(config, paths).await?;
+                let human_result = format_prepare_dataset_summary(&response);
+                emit(
+                    json_output,
+                    "images prepare-dataset",
+                    serde_json::to_value(&response)
+                        .context("serializing prepared dataset report")?,
+                    human_result,
+                )
+            } else {
+                emit(
+                    json_output,
+                    "images prepare-dataset",
+                    json!({"request": request, "valid": true, "execute": false}),
+                    human,
+                )
+            }
+        }
         ImagesCommand::MergeLora(args) => {
             let request = args.request()?;
             let human = format!(
@@ -505,7 +602,7 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
             )
         }
         ImagesCommand::Forge(args) => match args.command {
-            Some(ForgeCommand::Check(check)) => check_forge(check, json_output),
+            Some(ForgeCommand::Check(check)) => check_forge(check, paths, json_output),
             None => verify_forge(
                 args.record
                     .ok_or_else(|| anyhow::anyhow!("a LoRA RECORD path or `check` is required"))?,
@@ -518,7 +615,7 @@ pub async fn run(args: ImagesArgs, paths: &MeaisPaths, json_output: bool) -> Res
     }
 }
 
-fn check_forge(args: ForgeCheckArgs, json_output: bool) -> Result<()> {
+fn check_forge(args: ForgeCheckArgs, paths: &MeaisPaths, json_output: bool) -> Result<()> {
     let mut config = LoraTrainingConfig::new(
         args.dataset.clone().unwrap_or_default(),
         args.output.clone().unwrap_or_default(),
@@ -537,6 +634,7 @@ fn check_forge(args: ForgeCheckArgs, json_output: bool) -> Result<()> {
         DatasetMode::Simple
     };
     config.model_age = args.model_age;
+    config.nsfw_enabled = args.nsfw;
     config.adult_context = if args.nsfw || config.mode == LoraTrainingMode::MakeUncensored {
         AdultContext::Sexual
     } else {
@@ -548,6 +646,7 @@ fn check_forge(args: ForgeCheckArgs, json_output: bool) -> Result<()> {
     if let Some(model) = args.base_model {
         config.base_model = BaseModelKind::custom(model).context("validating base model")?;
     }
+    meais_images::forge::apply_automatic_training_adapter(&mut config, paths.models());
 
     let (dataset, scan_error) = match scan_dataset(&config.dataset_root, config.dataset_mode) {
         Ok(dataset) => (Some(dataset), None),
@@ -727,6 +826,65 @@ async fn execute_train_lora(
         json_output,
     )
     .await
+}
+
+async fn execute_prepare_dataset(
+    config: PrepareDatasetConfig,
+    paths: &MeaisPaths,
+) -> Result<PrepareDatasetResponse> {
+    let mut spec = super::python_worker_spec("images_worker.py");
+    spec.env.insert(
+        "MEAIS_MODELS_DIR".into(),
+        paths.models().to_string_lossy().into_owned(),
+    );
+    let bridge = AutoDatasetBridge::new(spec, GpuLock::from_paths(paths));
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::unbounded_channel::<meais_core::worker::WorkerProgress>();
+    let printer = tokio::spawn(async move {
+        while let Some(progress) = progress_rx.recv().await {
+            eprintln!(
+                "{:.1}% {}",
+                progress.fraction * 100.0,
+                progress
+                    .message
+                    .as_deref()
+                    .or(progress.stage.as_deref())
+                    .unwrap_or("")
+            );
+        }
+    });
+    let result = bridge
+        .prepare_dataset(&config, Some(progress_tx), CancellationToken::new())
+        .await;
+    let _ = printer.await;
+    result.context("executing dataset preparation through images_worker.py")
+}
+
+fn format_prepare_dataset_summary(response: &PrepareDatasetResponse) -> String {
+    let rejected = &response.rejected_breakdown;
+    let mut summary = format!(
+        "Prepared dataset in {}\nScanned: {} · Accepted: {} · Rejected: {}\nRejected breakdown: blurry={} duplicate={} low_res={} corrupt={} outlier_face={}",
+        response.output_dir.display(),
+        response.total_scanned,
+        response.accepted_count,
+        response.rejected_count,
+        rejected.blurry,
+        rejected.duplicate,
+        rejected.low_res,
+        rejected.corrupt,
+        rejected.outlier_face,
+    );
+    if response.nsfw_enabled {
+        let clothing = &response.clothing_breakdown;
+        summary.push_str(&format!(
+            "\nClothing: clothed={} unclothed={} partial={} unknown={}",
+            clothing.clothed, clothing.unclothed, clothing.partial, clothing.unknown
+        ));
+    }
+    if !response.report_path.as_os_str().is_empty() {
+        summary.push_str(&format!("\nReport: {}", response.report_path.display()));
+    }
+    summary
 }
 
 async fn execute_merge_lora(
@@ -982,6 +1140,7 @@ mod tests {
         assert_eq!(config["base_lora_scale"], 1.0);
         assert!(config["nsfw_enabled"].as_bool() == Some(true));
         assert!(config.get("dataset_root").is_some());
+        assert!(config.get("training_adapter_path").is_none());
     }
 
     #[test]
@@ -1217,6 +1376,159 @@ mod tests {
         }
         .request()
         .is_err());
+    }
+
+    #[test]
+    fn prepare_dataset_defaults_and_exact_rpc_payload() {
+        let input = tempfile::tempdir().expect("temporary input directory");
+        let output = input.path().join("prepared");
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "prepare-dataset",
+            "--input",
+            input.path().to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--trigger",
+            "sks",
+        ])
+        .expect("prepare-dataset defaults parse");
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::PrepareDataset(args),
+        }) = &cli.command
+        else {
+            panic!("expected prepare-dataset command");
+        };
+        assert_eq!(args.resolution, 768);
+        assert!(!args.nsfw);
+        assert!(!args.execute);
+        let request = args.request().expect("valid preparation request");
+        assert_eq!(request.operation, "forgecraft.forge.prepare_dataset");
+        assert_eq!(
+            request.input,
+            json!({
+                "config": {
+                    "input_dir": input.path(),
+                    "output_dir": output,
+                    "trigger_token": "sks",
+                    "resolution": 768,
+                    "nsfw_enabled": false
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn prepare_dataset_flags_validation_and_dry_run() {
+        let input = tempfile::tempdir().expect("temporary input directory");
+        let missing_input = input.path().join("missing");
+        let output = input.path().join("prepared-out");
+        assert!(crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "prepare-dataset",
+            "--input",
+            input.path().to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--trigger",
+            "sks",
+            "--resolution",
+            "640",
+        ])
+        .is_err());
+
+        let invalid_trigger = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "prepare-dataset",
+            "--input",
+            input.path().to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--trigger",
+            "   ",
+        ])
+        .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::PrepareDataset(invalid_trigger),
+        }) = invalid_trigger.command
+        else {
+            panic!("expected prepare-dataset command");
+        };
+        assert!(invalid_trigger.request().is_err());
+
+        let missing = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "prepare-dataset",
+            "--input",
+            missing_input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--trigger",
+            "sks",
+        ])
+        .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::PrepareDataset(missing),
+        }) = missing.command
+        else {
+            panic!("expected prepare-dataset command");
+        };
+        assert!(missing.request().is_err());
+
+        let cli = crate::Cli::try_parse_from([
+            "meais",
+            "images",
+            "prepare-dataset",
+            "--input",
+            input.path().to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--trigger",
+            "sks",
+            "--resolution",
+            "1024",
+            "--nsfw",
+        ])
+        .unwrap();
+        let crate::Command::Images(ImagesArgs {
+            command: ImagesCommand::PrepareDataset(parsed),
+        }) = cli.command
+        else {
+            panic!("expected prepare-dataset command");
+        };
+        assert_eq!(parsed.resolution, 1024);
+        assert!(parsed.nsfw);
+        let request = parsed.request().expect("valid nsfw request");
+        assert_eq!(request.input["config"]["resolution"], 1024);
+        assert_eq!(request.input["config"]["nsfw_enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn prepare_dataset_default_run_is_a_gpu_free_dry_run() {
+        let input = tempfile::tempdir().expect("temporary input directory");
+        let output = input.path().join("prepared-dry-run");
+        let cli = crate::Cli::try_parse_from([
+            "meais".to_owned(),
+            "images".into(),
+            "prepare-dataset".into(),
+            "--input".into(),
+            input.path().to_string_lossy().into_owned(),
+            "--output".into(),
+            output.to_string_lossy().into_owned(),
+            "--trigger".into(),
+            "sks".into(),
+        ])
+        .expect("prepare-dataset flags parse");
+        let crate::Command::Images(args) = cli.command else {
+            panic!("expected images command");
+        };
+        let paths = MeaisPaths::from_home(input.path().join("unused-home"));
+        run(args, &paths, true).await.expect("dry run succeeds");
+        assert!(!output.exists());
     }
 
     #[tokio::test]

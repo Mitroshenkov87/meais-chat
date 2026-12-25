@@ -15,8 +15,8 @@ pub use app::{
 pub use books::{BooksMode, BooksViewState, DubbingViewState};
 pub use chat::{ChatControl, ChatSendRequest, ChatViewState};
 pub use forge::{
-    default_base_model_id, ImagesViewState, LoraMergeEntryState, LoraMergeState, ModelForgeTab,
-    VoiceTrainingState,
+    default_auto_dataset_output_dir, default_base_model_id, AutoDatasetState, ImagesViewState,
+    LoraMergeEntryState, LoraMergeState, ModelForgeTab, VoiceTrainingState,
 };
 pub use models::{AutomaticTask, ModelsViewState, RightPanelViewState};
 pub use viewer::ViewerViewState;

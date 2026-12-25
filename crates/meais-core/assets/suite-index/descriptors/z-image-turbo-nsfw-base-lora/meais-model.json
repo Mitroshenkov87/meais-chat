@@ -1,0 +1,36 @@
+{
+  "schema": "meais-model/1",
+  "id": "z-image-turbo-nsfw-base-lora",
+  "display_name": "Z-Image-Turbo Compact Base NSFW LoRA",
+  "task": "lora",
+  "license": "Apache-2.0",
+  "content_rating": "nsfw",
+  "nsfw": true,
+  "files": [
+    {
+      "path": "lora-nsfw1.safetensors",
+      "size": 621346936,
+      "sha256": "36320cddae030103ff72b43c2878cb6659079bb7b742b9e90a94b5f9d6b6d33d",
+      "sources": [
+        {
+          "kind": "hf",
+          "ref": "qqnyanddld/nsfw-z-image-lora",
+          "revision": "0e952ed5331c093eeb3092c4bbee8f970976ed28",
+          "path": "lora-nsfw1.safetensors"
+        }
+      ]
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "hf",
+      "ref": "qqnyanddld/nsfw-z-image-lora",
+      "revision": "0e952ed5331c093eeb3092c4bbee8f970976ed28"
+    }
+  ],
+  "tier": {
+    "min_vram_gib": 12.0,
+    "recommended_vram_gib": 16.0,
+    "gpu_min_cc": 8.9
+  }
+}

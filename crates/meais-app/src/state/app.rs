@@ -66,7 +66,7 @@ impl StudioTab {
                 Self::Books => "Books",
                 Self::CanvasStudio => "Canvas Studio",
                 Self::ModelForge => "LoRA Studio",
-                Self::Dubbing => "Dubbing",
+                Self::Dubbing => "Dub Studio",
                 Self::Viewer => "Viewer",
             },
         )
@@ -80,7 +80,7 @@ impl StudioTab {
                 Self::Books => "BookCraft · narration and drafting",
                 Self::CanvasStudio => "ForgeCraft · image generation",
                 Self::ModelForge => "LoRA Studio · image and voice adapters",
-                Self::Dubbing => "Dubbing · resumable local pipelines",
+                Self::Dubbing => "Dub Studio · resumable local pipelines",
                 Self::Viewer => "ViewCraft · inspection and restoration",
             },
         )
@@ -722,6 +722,7 @@ impl AppState {
     pub fn poll_background_tasks(&mut self, runtime: &tokio::runtime::Runtime) -> bool {
         let viewer_busy = self.viewer.poll_background();
         self.images.poll_dataset_scan();
+        self.images.poll_auto_dataset();
         self.voices.poll_scan();
         self.voices.poll_prepare();
         self.models.poll_verification(runtime);
@@ -729,6 +730,7 @@ impl AppState {
         self.wizard.poll_background(&mut self.jobs);
         viewer_busy
             || self.images.dataset_scanning
+            || self.images.auto_dataset_running()
             || self.voices.scanning
             || self.voices.preparing
             || self.models.verification_running()
@@ -836,7 +838,7 @@ impl DispatchTargetTitle for CrossTabDispatch {
         match self.target {
             meais_chat_engine::CrossTabTarget::Books => "BookCraft",
             meais_chat_engine::CrossTabTarget::Images => "ForgeCraft",
-            meais_chat_engine::CrossTabTarget::Dubbing => "Movie Dubber",
+            meais_chat_engine::CrossTabTarget::Dubbing => "Dub Studio",
             meais_chat_engine::CrossTabTarget::Viewer => "ViewCraft",
         }
     }
