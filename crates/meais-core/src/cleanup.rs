@@ -434,9 +434,12 @@ mod tests {
         fs::write(&active, b"partial").expect("active");
         fs::write(&recent, b"partial").expect("recent");
         fs::write(&user, b"user").expect("user file");
-        let report =
-            cleanup_partial_downloads(&models, &[active_destination.clone()], DEFAULT_ORPHAN_AGE)
-                .expect("partial cleanup");
+        let report = cleanup_partial_downloads(
+            &models,
+            std::slice::from_ref(&active_destination),
+            DEFAULT_ORPHAN_AGE,
+        )
+        .expect("partial cleanup");
         assert_eq!(report.files_removed, 0);
         assert!(active.exists());
         assert!(recent.exists());

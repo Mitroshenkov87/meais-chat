@@ -408,6 +408,11 @@ mod tests {
                 rank: 4,
                 training_seed: 7,
                 created_at: chrono::DateTime::from_timestamp(1, 0).unwrap(),
+                content_rating: if rating == "nsfw" {
+                    meais_images::forge::ContentRating::Nsfw
+                } else {
+                    meais_images::forge::ContentRating::Sfw
+                },
             })
             .expect("manifest"),
         )
