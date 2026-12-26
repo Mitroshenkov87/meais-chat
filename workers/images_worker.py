@@ -3,6 +3,7 @@ import gc
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -1291,11 +1292,43 @@ def _fit_training_image(image, side, crop_centering=None):
     return ImageOps.fit(image, (side, side), method=Image.Resampling.LANCZOS, centering=centering)
 
 
+def _dataset_prepared_resolution(config, data):
+    dataset = data.get("dataset") if isinstance(data, dict) else None
+    manifest_resolution = dataset.get("resolution") if isinstance(dataset, dict) else None
+    if isinstance(manifest_resolution, int) and not isinstance(manifest_resolution, bool) and manifest_resolution in (512, 768, 1024):
+        return manifest_resolution
+    roots = []
+    if isinstance(config, dict):
+        roots.append(config.get("dataset_root"))
+    if isinstance(data, dict):
+        roots.append(data.get("dataset_root"))
+        if isinstance(dataset, dict):
+            roots.append(dataset.get("root"))
+    for root in roots:
+        if not root or not isinstance(root, (str, os.PathLike)):
+            continue
+        report_path = Path(root) / "dataset_report.json"
+        try:
+            if not report_path.is_file():
+                continue
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        value = report.get("resolution") if isinstance(report, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool) and value in (512, 768, 1024):
+            return value
+    return None
+
+
 def _resolve_training_resolution(config, data=None):
-    raw = _lookup_option((config, data or {}), "resolution", default=512)
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw not in (512, 768, 1024):
-        raise InvalidRequest("resolution must be one of 512, 768, or 1024")
-    return raw
+    data = data if isinstance(data, dict) else {}
+    raw = _lookup_option((config, data), "resolution", default=None)
+    if raw is not None:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw not in (512, 768, 1024):
+            raise InvalidRequest("resolution must be one of 512, 768, or 1024")
+        return raw
+    report_resolution = _dataset_prepared_resolution(config, data)
+    return report_resolution if report_resolution is not None else 768
 
 
 def _resolve_checkpoint_every(config, data, steps):
@@ -1455,37 +1488,61 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                 _lookup_option((config, data), "deterministic_vae", "deterministic_latents", "vae_deterministic", default=True),
                 True,
             )
-            for index, path in enumerate(paths):
-                check_cancelled()
-                image = Image.open(path).convert("RGB")
-                image = _fit_training_image(image, side, _lookup_option((config, data), "crop_centering"))
-                array = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
-                parking.stage("vae")
-                pixels = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to("cuda", dtype=vae_dtype, non_blocking=True)
-                with torch.no_grad():
-                    latent_dist = pipe.vae.encode(pixels).latent_dist
-                    mode_fn = getattr(latent_dist, "mode", None)
-                    raw_latent = mode_fn() if deterministic_latents and callable(mode_fn) else latent_dist.sample()
-                    latent = _scale_encoded_latent(raw_latent, pipe.vae.config)
-                latent = _cache_training_tensors(parking, latent, f"latent {index + 1}")
+            latents = []
+            parking.stage("vae")
+            try:
+                for index, path in enumerate(paths):
+                    check_cancelled()
+                    image = Image.open(path).convert("RGB")
+                    image = _fit_training_image(image, side, _lookup_option((config, data), "crop_centering"))
+                    array = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
+                    pixels = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to("cuda", dtype=vae_dtype, non_blocking=True)
+                    with torch.no_grad():
+                        latent_dist = pipe.vae.encode(pixels).latent_dist
+                        mode_fn = getattr(latent_dist, "mode", None)
+                        raw_latent = mode_fn() if deterministic_latents and callable(mode_fn) else latent_dist.sample()
+                        latent = _scale_encoded_latent(raw_latent, pipe.vae.config)
+                    latents.append(_cache_training_tensors(parking, latent, f"latent {index + 1}"))
+                    fraction = _clamp_fraction(0.2 * (index + 1) / len(paths)) * 0.5
+                    emit_progress(request_id, fraction, "caching_latents", f"latent {index + 1}/{len(paths)}")
+            finally:
                 parking.offload("vae")
-                caption = _resolve_training_caption(path, trigger_word)
-                parking.stage(*encoders)
-                with torch.no_grad():
-                    prompt_kwargs = {"prompt": caption, "device": "cuda"}
-                    try:
-                        accepts_cfg = "do_classifier_free_guidance" in inspect.signature(pipe.encode_prompt).parameters
-                    except (TypeError, ValueError):
-                        accepts_cfg = False
-                    if accepts_cfg:
-                        prompt_kwargs["do_classifier_free_guidance"] = False
-                    encoded = pipe.encode_prompt(**prompt_kwargs)
-                    embeds = encoded[0] if isinstance(encoded, tuple) else encoded
-                embeds = _cache_training_tensors(parking, embeds, f"prompt embeddings {index + 1}")
+            parking.stage(*encoders)
+            try:
+                for index, path in enumerate(paths):
+                    check_cancelled()
+                    caption = _resolve_training_caption(path, trigger_word)
+                    with torch.no_grad():
+                        prompt_kwargs = {"prompt": caption, "device": "cuda"}
+                        try:
+                            accepts_cfg = "do_classifier_free_guidance" in inspect.signature(pipe.encode_prompt).parameters
+                        except (TypeError, ValueError):
+                            accepts_cfg = False
+                        if accepts_cfg:
+                            prompt_kwargs["do_classifier_free_guidance"] = False
+                        encoded = pipe.encode_prompt(**prompt_kwargs)
+                        embeds = encoded[0] if isinstance(encoded, tuple) else encoded
+                    embeds = _cache_training_tensors(parking, embeds, f"prompt embeddings {index + 1}")
+                    latent = latents[index]
+                    cached.add((latent, embeds), _tensor_tree_nbytes(latent) + _tensor_tree_nbytes(embeds))
+                    emit_progress(
+                        request_id,
+                        _clamp_fraction(0.1 + 0.1 * (index + 1) / len(paths)),
+                        "caching_latents",
+                        f"embeddings {index + 1}/{len(paths)}",
+                    )
+            finally:
                 parking.offload(*encoders)
-                cached.add((latent, embeds), _tensor_tree_nbytes(latent) + _tensor_tree_nbytes(embeds))
-                parking.prefetch(denoiser)
-                emit_progress(request_id, _clamp_fraction(0.2 * (index + 1) / len(paths)), "caching_latents", f"latent {index + 1}/{len(paths)}")
+            latents.clear()
+            if cached.evictions > 0:
+                logging.getLogger(__name__).warning(
+                    "latent RAM cache budget (%d bytes) exceeded during caching: "
+                    "evicted %d oldest cached items (%d retained); "
+                    "increase latent_cache_budget_mb to cache the full dataset",
+                    cached.budget_bytes,
+                    cached.evictions,
+                    len(cached),
+                )
             parking.offload()
             parking.stage(denoiser)
             input_dtype = next((parameter.dtype for parameter in network.parameters() if not parameter.requires_grad), torch.bfloat16)
@@ -1546,9 +1603,11 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                         group["lr"] = base_lr * lr_factor
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
-                final_loss = float(loss.detach()) * accumulation
-                emit_progress(request_id, _clamp_fraction(0.2 + 0.8 * (step + 1) / steps), "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
-                if checkpoint_every > 0 and (step + 1) % checkpoint_every == 0 and (step + 1) < steps:
+                is_checkpoint_step = checkpoint_every > 0 and (step + 1) % checkpoint_every == 0 and (step + 1) < steps
+                if (step + 1) == 1 or (step + 1) % 10 == 0 or is_checkpoint_step or (step + 1) == steps:
+                    final_loss = float(loss.detach()) * accumulation
+                    emit_progress(request_id, _clamp_fraction(0.2 + 0.8 * (step + 1) / steps), "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
+                if is_checkpoint_step:
                     intermediate_path = checkpoint.with_name(f"{checkpoint.stem}-step{step + 1:06d}{checkpoint.suffix}")
                     intermediate_metadata = metadata | {"meais.lora.training_steps": str(step + 1)}
                     _save_lora_checkpoint(network, denoiser, pipe, intermediate_path, intermediate_metadata)

@@ -122,6 +122,8 @@ struct TrainLoraArgs {
     base_lora_scale: f32,
     #[arg(long)]
     checkpoint_every: Option<u32>,
+    #[arg(long, value_parser = parse_dataset_resolution)]
+    resolution: Option<u32>,
     #[arg(long, default_value = meais_images::canvas::DEFAULT_BASE_MODEL_ID)]
     model_id: String,
     #[arg(long)]
@@ -188,6 +190,9 @@ impl TrainLoraArgs {
         }
         if let Some(checkpoint_every) = self.checkpoint_every {
             config.insert("checkpoint_every".into(), json!(checkpoint_every));
+        }
+        if let Some(resolution) = self.resolution {
+            config.insert("resolution".into(), json!(resolution));
         }
         if self.model_id == "z-image-turbo" || self.model_id.starts_with("z-image-turbo-") {
             if let Some(adapter) = meais_images::forge::resolve_zimage_turbo_training_adapter(
@@ -1141,6 +1146,52 @@ mod tests {
         assert!(config["nsfw_enabled"].as_bool() == Some(true));
         assert!(config.get("dataset_root").is_some());
         assert!(config.get("training_adapter_path").is_none());
+        assert_eq!(args.resolution, None);
+        assert!(config.get("resolution").is_none());
+    }
+
+    #[test]
+    fn train_lora_resolution_flag_is_optional_and_validated() {
+        let temp = tempfile::tempdir().expect("temporary dataset");
+        for resolution in [512u32, 768, 1024] {
+            let cli = crate::Cli::try_parse_from([
+                "meais".to_owned(),
+                "images".into(),
+                "train-lora".into(),
+                "--dataset".into(),
+                temp.path().to_string_lossy().into_owned(),
+                "--output".into(),
+                "adapter.safetensors".into(),
+                "--trigger".into(),
+                "sks".into(),
+                "--resolution".into(),
+                resolution.to_string(),
+            ])
+            .expect("resolution parses");
+            let crate::Command::Images(ImagesArgs {
+                command: ImagesCommand::TrainLora(args),
+            }) = cli.command
+            else {
+                panic!("expected train-lora command");
+            };
+            assert_eq!(args.resolution, Some(resolution));
+            let request = args.request().expect("valid training request");
+            assert_eq!(request.input["config"]["resolution"], resolution);
+        }
+        assert!(crate::Cli::try_parse_from([
+            "meais".to_owned(),
+            "images".into(),
+            "train-lora".into(),
+            "--dataset".into(),
+            temp.path().to_string_lossy().into_owned(),
+            "--output".into(),
+            "adapter.safetensors".into(),
+            "--trigger".into(),
+            "sks".into(),
+            "--resolution".into(),
+            "640".into(),
+        ])
+        .is_err());
     }
 
     #[test]
@@ -1347,6 +1398,7 @@ mod tests {
             base_lora: Some(base.clone()),
             base_lora_scale: 0.5,
             checkpoint_every: Some(100),
+            resolution: Some(1024),
             execute: false,
             model_id: meais_images::canvas::DEFAULT_BASE_MODEL_ID.into(),
             nsfw: true,
@@ -1359,6 +1411,7 @@ mod tests {
         assert_eq!(config["base_lora_path"], json!(base));
         assert_eq!(config["base_lora_scale"], 0.5);
         assert_eq!(config["checkpoint_every"], 100);
+        assert_eq!(config["resolution"], 1024);
         assert!(config["nsfw_enabled"].as_bool() == Some(true));
         assert!(TrainLoraArgs {
             dataset: directory.path().to_path_buf(),
@@ -1370,6 +1423,7 @@ mod tests {
             base_lora: None,
             base_lora_scale: 1.0,
             checkpoint_every: None,
+            resolution: None,
             execute: false,
             model_id: meais_images::canvas::DEFAULT_BASE_MODEL_ID.into(),
             nsfw: false,

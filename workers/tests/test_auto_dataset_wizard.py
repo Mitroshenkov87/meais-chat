@@ -372,7 +372,29 @@ class AutoDatasetWizardTests(unittest.TestCase):
 
 class TrainLoraResolutionAndAdapterTests(unittest.TestCase):
     def test_resolution_helper_and_train_lora_acceptance_without_gpu(self):
-        self.assertEqual(images_worker._resolve_training_resolution({}), 512)
+        self.assertEqual(images_worker._resolve_training_resolution({}), 768)
+        with tempfile.TemporaryDirectory() as tmp:
+            report_dir = Path(tmp)
+            (report_dir / "dataset_report.json").write_text(
+                json.dumps({"resolution": 1024}), encoding="utf-8"
+            )
+            self.assertEqual(
+                images_worker._resolve_training_resolution({}, {"dataset_root": str(report_dir)}),
+                1024,
+            )
+            self.assertEqual(
+                images_worker._resolve_training_resolution(
+                    {"resolution": 512}, {"dataset_root": str(report_dir)}
+                ),
+                512,
+            )
+            (report_dir / "dataset_report.json").write_text(
+                json.dumps({"resolution": 640}), encoding="utf-8"
+            )
+            self.assertEqual(
+                images_worker._resolve_training_resolution({}, {"dataset_root": str(report_dir)}),
+                768,
+            )
         for side in (512, 768, 1024):
             self.assertEqual(images_worker._resolve_training_resolution({"resolution": side}), side)
         for bad in (0, 640, 2048, True, "768", 768.5):

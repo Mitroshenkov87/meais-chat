@@ -45,8 +45,9 @@ pub use merge::{
     MERGE_LORA_OPERATION,
 };
 pub use training::{
-    AdultTestPrompts, BaseModelKind, ForgeTrainingBridge, LoraTrainingConfig, LoraTrainingMode,
-    SourceLoraInfo, TrainingJob, TrainingJobState, TrainingProgress, TrainingResult,
+    dataset_prepared_resolution, AdultTestPrompts, BaseModelKind, ForgeTrainingBridge,
+    LoraTrainingConfig, LoraTrainingMode, SourceLoraInfo, TrainingJob, TrainingJobState,
+    TrainingProgress, TrainingResult, DEFAULT_TRAINING_RESOLUTION, TRAINING_RESOLUTIONS,
 };
 pub use validation::{forge_validation_rows, ValidationRow, ValidationStatus};
 pub use zimage_training_adapter::{

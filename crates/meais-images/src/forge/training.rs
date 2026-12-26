@@ -22,6 +22,8 @@ use crate::policy::{evaluate_image, validate_declared_age, AdultContext, AgeEsti
 use crate::{CancellationToken, ImagesError, Result};
 
 pub const TRAINING_OPERATION: &str = "forgecraft.forge.train_lora";
+pub const TRAINING_RESOLUTIONS: [u32; 3] = [512, 768, 1024];
+pub const DEFAULT_TRAINING_RESOLUTION: u32 = 768;
 pub const PREVIEW_FORMAT: OutputFormat = OutputFormat::Webp;
 const SEXUAL_MIN_DATASET_IMAGES: usize = 20;
 
@@ -173,6 +175,8 @@ pub struct LoraTrainingConfig {
     pub source_lora: PathBuf,
     pub dataset_root: PathBuf,
     pub dataset_mode: DatasetMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<u32>,
     pub model_age: Option<u8>,
     pub base_model: BaseModelKind,
     pub output_directory: PathBuf,
@@ -213,6 +217,7 @@ impl Default for LoraTrainingConfig {
             source_lora: PathBuf::new(),
             dataset_root: PathBuf::new(),
             dataset_mode: DatasetMode::Simple,
+            resolution: None,
             model_age: None,
             base_model: BaseModelKind::ZImageTurboWithDeDistill,
             output_directory: PathBuf::new(),
@@ -241,6 +246,18 @@ impl Default for LoraTrainingConfig {
     }
 }
 
+pub fn dataset_prepared_resolution(dataset_root: &Path) -> Option<u32> {
+    if dataset_root.as_os_str().is_empty() {
+        return None;
+    }
+    let bytes = fs::read(dataset_root.join("dataset_report.json")).ok()?;
+    let report: Value = serde_json::from_slice(&bytes).ok()?;
+    let resolution = u32::try_from(report.get("resolution")?.as_u64()?).ok()?;
+    TRAINING_RESOLUTIONS
+        .contains(&resolution)
+        .then_some(resolution)
+}
+
 impl LoraTrainingConfig {
     pub fn new(dataset_root: impl Into<PathBuf>, output_directory: impl Into<PathBuf>) -> Self {
         Self {
@@ -252,6 +269,12 @@ impl LoraTrainingConfig {
 
     pub fn seed_display(&self) -> String {
         self.training_seed.to_string()
+    }
+
+    pub fn resolved_resolution(&self) -> u32 {
+        self.resolution
+            .or_else(|| dataset_prepared_resolution(&self.dataset_root))
+            .unwrap_or(DEFAULT_TRAINING_RESOLUTION)
     }
 
     fn effective_adult_context(&self) -> AdultContext {
@@ -359,6 +382,14 @@ impl LoraTrainingConfig {
                 return Err(ImagesError::invalid_input(
                     "training output",
                     "the output path must differ from the source LoRA",
+                ));
+            }
+        }
+        if let Some(resolution) = self.resolution {
+            if !TRAINING_RESOLUTIONS.contains(&resolution) {
+                return Err(ImagesError::invalid_input(
+                    "training resolution",
+                    "resolution must be 512, 768, or 1024",
                 ));
             }
         }
@@ -983,8 +1014,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        parse_training_result, BaseModelKind, ForgeTrainingBridge, LoraTrainingConfig,
-        LoraTrainingMode, TrainingProgress,
+        dataset_prepared_resolution, parse_training_result, BaseModelKind, ForgeTrainingBridge,
+        LoraTrainingConfig, LoraTrainingMode, TrainingProgress, DEFAULT_TRAINING_RESOLUTION,
     };
     use crate::forge::dataset::{DatasetEntry, DatasetManifest, DatasetMode, DATASET_SCHEMA};
     use crate::policy::{AdultContext, AgeEstimator, ImageAgeAssessment};
@@ -1090,6 +1121,57 @@ mod tests {
         assert!(!config.adult_test_prompts.nude.is_empty());
         assert_eq!(config.seed_display(), config.training_seed.to_string());
         config.validate().expect("valid defaults");
+    }
+
+    #[test]
+    fn resolution_serialization_validation_and_dataset_default() {
+        let directory = tempfile::tempdir().expect("temporary dataset directory");
+        let mut config = LoraTrainingConfig::new(directory.path(), "output");
+        assert_eq!(config.resolution, None);
+        assert_eq!(config.resolved_resolution(), DEFAULT_TRAINING_RESOLUTION);
+        let serialized = serde_json::to_value(&config).expect("serialize config");
+        assert!(serialized.get("resolution").is_none());
+        let request = config.worker_request().expect("worker request");
+        assert!(request.input.get("resolution").is_none());
+        let legacy: LoraTrainingConfig =
+            serde_json::from_str("{}").expect("legacy defaults without resolution");
+        assert_eq!(legacy.resolution, None);
+        assert_eq!(legacy.resolved_resolution(), 768);
+
+        for resolution in [512, 768, 1024] {
+            config.resolution = Some(resolution);
+            config.validate().expect("supported resolution validates");
+            let value = serde_json::to_value(&config).expect("serialize config");
+            assert_eq!(value["resolution"], resolution);
+            assert_eq!(
+                config.worker_request().expect("request").input["resolution"],
+                resolution
+            );
+            let round_trip: LoraTrainingConfig =
+                serde_json::from_value(value).expect("deserialize config");
+            assert_eq!(round_trip.resolution, Some(resolution));
+        }
+        for invalid in [0, 256, 640, 2048] {
+            config.resolution = Some(invalid);
+            assert!(config.validate().is_err(), "resolution {invalid} must fail");
+        }
+
+        config.resolution = None;
+        std::fs::write(
+            directory.path().join("dataset_report.json"),
+            r#"{"resolution": 1024}"#,
+        )
+        .expect("write dataset report");
+        assert_eq!(dataset_prepared_resolution(directory.path()), Some(1024));
+        assert_eq!(config.resolved_resolution(), 1024);
+
+        std::fs::write(
+            directory.path().join("dataset_report.json"),
+            r#"{"resolution": 640}"#,
+        )
+        .expect("write unsupported report resolution");
+        assert_eq!(dataset_prepared_resolution(directory.path()), None);
+        assert_eq!(config.resolved_resolution(), 768);
     }
 
     #[test]

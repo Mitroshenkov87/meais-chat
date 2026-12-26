@@ -194,7 +194,7 @@ The command scans a supplied dataset and prints pass, warning, pending, and fail
 
 Canvas accepts `--lora <PATH>` and `--lora-scale <FLOAT>` (default `1.0`), plus `--base-lora <PATH>` and `--base-lora-scale <FLOAT>`. The optional paths and scales appear in the printed plan and JSON worker request only when the corresponding LoRA is selected.
 
-`train-lora` validates and prints a request plan. For Z-Image-Turbo, GUI and live CLI execution automatically add the installed Ostris `zimage-turbo-training-adapter` file to `training_adapter_path`; a missing adapter is left unset and custom base models are respected.
+`train-lora` validates and prints a request plan. For Z-Image-Turbo, GUI and live CLI execution automatically add the installed Ostris `zimage-turbo-training-adapter` file to `training_adapter_path`; a missing adapter is left unset and custom base models are respected. Optional `--resolution` accepts `512`, `768`, or `1024`; when omitted, training uses `resolution` from `dataset_report.json` in the dataset root, or `768` if absent.
 
 ```sh
 meais images train-lora --dataset ./dataset --output ./adapter.safetensors --trigger sks

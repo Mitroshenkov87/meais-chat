@@ -19,6 +19,7 @@ use meais_images::canvas::CanvasJobSpec;
 use meais_images::canvas::LoraStackEntry;
 use meais_images::canvas::DEFAULT_BASE_MODEL_ID;
 use meais_images::canvas::{enhance_prompt_with_sidecar, PromptEnhanceRequest};
+use meais_images::forge::dataset_prepared_resolution;
 use meais_images::forge::discover_lora_library;
 use meais_images::forge::save_dataset_caption;
 use meais_images::forge::scan_dataset;
@@ -541,6 +542,7 @@ impl ImagesViewState {
             self.captions = None;
             self.dataset_scan_task = None;
             self.dataset_scanning = false;
+            self.training.resolution = dataset_prepared_resolution(&root);
         }
         self.training.dataset_root = root;
     }
@@ -658,6 +660,9 @@ impl ImagesViewState {
         self.auto_dataset.caption_errors = vec![None; report.items.len()];
         self.auto_dataset.error = None;
         self.set_lora_studio_dataset_root(report.output_dir.clone());
+        if meais_images::forge::TRAINING_RESOLUTIONS.contains(&report.resolution) {
+            self.training.resolution = Some(report.resolution);
+        }
         self.auto_dataset.notice = Some(format!(
             "Dataset ready: {} accepted, {} rejected; training dataset path updated",
             report.accepted_count, report.rejected_count
@@ -854,6 +859,9 @@ impl ImagesViewState {
     fn apply_dataset_scan(&mut self, result: Result<DatasetManifest, String>) {
         match result {
             Ok(dataset) => {
+                if self.training.resolution.is_none() {
+                    self.training.resolution = dataset_prepared_resolution(&dataset.root);
+                }
                 self.captions = Some(CaptionQueue::from_dataset(&dataset));
                 self.notice = Some(format!("Scanned {} dataset images", dataset.entries.len()));
                 self.dataset = Some(dataset);
@@ -1548,10 +1556,44 @@ mod tests {
             state.auto_dataset.report.as_ref().expect("report").items[0].caption,
             "sks edited portrait"
         );
+        assert_eq!(state.training.resolution, Some(768));
 
         state.auto_dataset.caption_drafts[0] = "   ".into();
         state.save_auto_dataset_caption(0);
         assert!(!state.auto_dataset.caption_saved[0]);
         assert!(state.auto_dataset.caption_errors[0].is_some());
+    }
+
+    #[test]
+    fn training_resolution_defaults_to_dataset_report_or_768() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let plain = temp.path().join("plain");
+        std::fs::create_dir(&plain).expect("plain dir");
+        let mut state = ImagesViewState::default();
+        assert_eq!(state.training.resolution, None);
+
+        state.set_lora_studio_dataset_root(plain.clone());
+        assert_eq!(state.training.resolution, None);
+        assert_eq!(state.training.resolved_resolution(), 768);
+        assert!(serde_json::to_value(&state.training)
+            .expect("serialize config")
+            .get("resolution")
+            .is_none());
+
+        let prepared = temp.path().join("prepared-1024");
+        std::fs::create_dir(&prepared).expect("prepared dir");
+        std::fs::write(
+            prepared.join("dataset_report.json"),
+            r#"{"resolution": 1024}"#,
+        )
+        .expect("write report");
+        state.set_lora_studio_dataset_root(prepared);
+        assert_eq!(state.training.resolution, Some(1024));
+        let worker = state.training.worker_request().expect("worker request");
+        assert_eq!(worker.input["resolution"], 1024);
+
+        state.training.resolution = Some(512);
+        state.set_lora_studio_dataset_root(plain);
+        assert_eq!(state.training.resolution, None);
     }
 }

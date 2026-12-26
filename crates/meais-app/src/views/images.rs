@@ -5,7 +5,7 @@ use meais_books::audiobook::voices::VoiceProfile;
 use meais_chat_engine::CrossTabCommand;
 use meais_core::MeaisPaths;
 use meais_images::canvas::{GenerationMode, OutputFormat};
-use meais_images::forge::{BaseModelKind, DatasetMode, LoraTrainingMode};
+use meais_images::forge::{BaseModelKind, DatasetMode, LoraTrainingMode, TRAINING_RESOLUTIONS};
 use meais_images::policy::AdultContext;
 use meais_images::QualityPreset;
 use meais_viewer::handoff::ViewerHandoff;
@@ -1107,6 +1107,19 @@ fn lora_studio(
                                 .range(1..=1024),
                         );
                         ui.add(DragValue::new(&mut state.training.training_seed).prefix("Seed "));
+                        ui.label(RichText::new(tr("Resolution")).color(TEXT_PRIMARY));
+                        let selected_resolution = state.training.resolved_resolution();
+                        ComboBox::from_id_salt("lora-studio-training-resolution")
+                            .selected_text(format!("{selected_resolution} × {selected_resolution}"))
+                            .show_ui(ui, |ui| {
+                                for resolution in TRAINING_RESOLUTIONS {
+                                    ui.selectable_value(
+                                        &mut state.training.resolution,
+                                        Some(resolution),
+                                        format!("{resolution} × {resolution}"),
+                                    );
+                                }
+                            });
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(tr("Dataset")).color(TEXT_PRIMARY));
