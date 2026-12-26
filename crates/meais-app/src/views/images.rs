@@ -455,10 +455,13 @@ fn canvas(
             canvas_lora_alias_editor(ui, language, state, &choices);
 
             if manual_settings {
-                CollapsingHeader::new(tr("Advanced"))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(tr("Base model")).color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new(tr("Advanced"))
+                        .small()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(SPACE_2);
+                ui.label(RichText::new(tr("Base model")).color(TEXT_PRIMARY));
                         ui.add(
                             TextEdit::singleline(&mut state.job.base_model_id)
                                 .desired_width(f32::INFINITY),
@@ -536,7 +539,6 @@ fn canvas(
                                 pill(ui, format!("{}: {}", tr("Precision"), precision));
                             }
                         });
-                    });
             }
 
             ui.add_space(SPACE_2);
@@ -580,14 +582,12 @@ fn canvas(
                         plan.seed
                     ),
                 );
-                CollapsingHeader::new(tr("Details")).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(plan.output_path("canvas-output").display().to_string())
-                            .monospace()
-                            .small()
-                            .color(TEXT_SECONDARY),
-                    );
-                });
+                ui.label(
+                    RichText::new(plan.output_path("canvas-output").display().to_string())
+                        .monospace()
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
             }
         });
         show_card(&mut columns[1], |ui| {
@@ -596,18 +596,16 @@ fn canvas(
                 tr("Output gallery"),
                 Some(tr("Existing Canvas outputs and handoffs")),
             );
-            CollapsingHeader::new(tr("Add output")).show(ui, |ui| {
-                crate::views::text_edit_row(
-                    ui,
-                    &mut state.gallery_input,
-                    tr("Generated image path"),
-                    |ui| {
-                        if icon_text_button(ui, OrbIcon::Add, tr("Add output")).clicked() {
-                            *action = Some(CanvasAction::Gallery);
-                        }
-                    },
-                );
-            });
+            crate::views::text_edit_row(
+                ui,
+                &mut state.gallery_input,
+                tr("Generated image path"),
+                |ui| {
+                    if icon_text_button(ui, OrbIcon::Add, tr("Add output")).clicked() {
+                        *action = Some(CanvasAction::Gallery);
+                    }
+                },
+            );
             let height = ui.available_height().max(200.0);
             ScrollArea::vertical()
                 .auto_shrink([false, false])

@@ -1,4 +1,4 @@
-use egui::{CollapsingHeader, Frame, Grid, Label, RichText, ScrollArea, Sense, Stroke, TextEdit};
+use egui::{Frame, Grid, Label, RichText, Sense, Stroke, TextEdit};
 use meais_core::automode::{HardwareCapacity, FULL_PRECISION_TURBO_MODEL};
 use meais_core::mdl::ModelDescriptor;
 use meais_core::MeaisPaths;
@@ -59,13 +59,11 @@ pub fn show(
         );
     });
     if expert_mode {
-        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
-            ui.label(
-                RichText::new(paths.models().display().to_string())
-                    .monospace()
-                    .color(TEXT_SECONDARY),
-            );
-        });
+        ui.label(
+            RichText::new(paths.models().display().to_string())
+                .monospace()
+                .color(TEXT_SECONDARY),
+        );
         crate::views::text_edit_row(
             ui,
             &mut state.catalog_path,
@@ -164,150 +162,143 @@ pub fn show(
     ui.add_space(SPACE_3);
     let entries = available_models(state);
     show_card(ui, |ui| {
-        ScrollArea::vertical()
-            .id_salt("model-manager-sections")
-            .auto_shrink([false, true])
-            .min_scrolled_height(520.0)
-            .max_height(680.0)
-            .show(ui, |ui| {
-                section_header(
-                    ui,
-                    tr("Available models"),
-                    Some(tr("Primary models, supporting tools, and LoRA adapters")),
-                );
-                if entries.is_empty() && state.trained_loras.entries.is_empty() && empty_state(
-                    ui,
-                    EmptyState::new(
-                        OrbIcon::Models,
-                        tr("No models installed"),
-                        tr("Load the signed catalog to discover models available for this workspace."),
-                    )
-                    .action(tr("Load catalog")),
-                ) {
-                    load_catalog = true;
+        if entries.is_empty()
+            && state.trained_loras.entries.is_empty()
+            && empty_state(
+                ui,
+                EmptyState::new(
+                    OrbIcon::Models,
+                    tr("No models installed"),
+                    tr("Load the signed catalog to discover models available for this workspace."),
+                )
+                .action(tr("Load catalog")),
+            )
+        {
+            load_catalog = true;
+        }
+        let options = AvailableModelViewOptions {
+            language,
+            expert_mode,
+            reduced_motion,
+            vram_gib,
+            selected: state.selected.as_deref(),
+        };
+        let [main, helper, bundled] = filtered_model_groups(state, &entries, nsfw_enabled);
+        for (group, title, subtitle) in [main, helper] {
+            ui.add_space(SPACE_3);
+            ui.separator();
+            ui.add_space(SPACE_2);
+            section_header(
+                ui,
+                &format!("{} · {}", tr(title), group.len()),
+                Some(tr(subtitle)),
+            );
+            for model in group {
+                match render_available_model(ui, model, jobs, &options) {
+                    Some(ModelCardAction::Select) => {
+                        select_model = Some(model.descriptor.id.clone());
+                    }
+                    Some(ModelCardAction::Download(id)) => download_model = Some(id),
+                    Some(ModelCardAction::CancelDownload(id)) => jobs.cancel_download(id),
+                    None => {}
                 }
-                let options = AvailableModelViewOptions {
-                    language,
-                    expert_mode,
-                    reduced_motion,
-                    vram_gib,
-                    selected: state.selected.as_deref(),
-                };
-                let [main, helper, bundled] =
-                    filtered_model_groups(state, &entries, nsfw_enabled);
-                for (group, title, subtitle) in [main, helper] {
-                    ui.add_space(SPACE_2);
-                    CollapsingHeader::new(format!("{} · {}", tr(title), group.len()))
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(tr(subtitle)).color(TEXT_SECONDARY).small());
-                            ui.add_space(SPACE_2);
-                            for model in group {
-                                match render_available_model(ui, model, jobs, &options) {
-                                    Some(ModelCardAction::Select) => {
-                                        select_model = Some(model.descriptor.id.clone());
-                                    }
-                                    Some(ModelCardAction::Download(id)) => download_model = Some(id),
-                                    Some(ModelCardAction::CancelDownload(id)) => jobs.cancel_download(id),
-                                    None => {}
-                                }
-                            }
-                        });
+            }
+        }
+        let (group, title, subtitle) = bundled;
+        ui.add_space(SPACE_3);
+        ui.separator();
+        ui.add_space(SPACE_2);
+        section_header(
+            ui,
+            &format!("{} · {}", tr(title), group.len()),
+            Some(tr(subtitle)),
+        );
+        for model in group {
+            match render_available_model(ui, model, jobs, &options) {
+                Some(ModelCardAction::Select) => {
+                    select_model = Some(model.descriptor.id.clone());
                 }
-                ui.add_space(SPACE_3);
-                section_header(ui, tr("LoRAs"), None);
-                let (group, title, subtitle) = bundled;
-                CollapsingHeader::new(format!("{} · {}", tr(title), group.len()))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(tr(subtitle)).color(TEXT_SECONDARY).small());
-                        ui.add_space(SPACE_2);
-                        for model in group {
-                            match render_available_model(ui, model, jobs, &options) {
-                                Some(ModelCardAction::Select) => {
-                                    select_model = Some(model.descriptor.id.clone());
-                                }
-                                Some(ModelCardAction::Download(id)) => download_model = Some(id),
-                                Some(ModelCardAction::CancelDownload(id)) => jobs.cancel_download(id),
-                                None => {}
-                            }
-                        }
-                    });
-                trained_lora_rows(ui, language, state, paths, nsfw_enabled);
-            });
+                Some(ModelCardAction::Download(id)) => download_model = Some(id),
+                Some(ModelCardAction::CancelDownload(id)) => jobs.cancel_download(id),
+                None => {}
+            }
+        }
+        trained_lora_rows(ui, language, state, paths, nsfw_enabled);
     });
 
+    ui.add_space(SPACE_3);
+    ui.separator();
+    ui.add_space(SPACE_2);
     show_card(ui, |ui| {
-        section_header(ui, tr("Model details"), None);
+        section_header(
+            ui,
+            tr("Model details"),
+            Some(tr(
+                "Selected installed model, license, and file verification",
+            )),
+        );
         if let Some(model) = state
             .installed
             .iter()
             .find(|model| Some(&model.descriptor.id) == state.selected.as_ref())
         {
-            ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .max_height(340.0)
-                .show(ui, |ui| {
-                    pill(ui, &model.descriptor.name);
-                    if expert_mode {
-                        ui.label(&model.descriptor.id);
-                    }
-                    if let Some(description) = &model.descriptor.description {
-                        ui.add(Label::new(RichText::new(description).color(TEXT_PRIMARY)).wrap());
-                    }
-                    if expert_mode {
-                        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
-                            ui.label(
-                                RichText::new(model.root.display().to_string())
-                                    .monospace()
-                                    .small(),
-                            );
-                            for file in &model.descriptor.files {
-                                ui.label(format!(
-                                    "{} · {} · {}: {}",
-                                    file.path,
-                                    format_bytes(file.size_bytes),
-                                    tr("required"),
-                                    if file.required { tr("yes") } else { tr("no") }
-                                ));
-                            }
-                        });
-                    }
+            pill(ui, &model.descriptor.name);
+            if expert_mode {
+                ui.label(&model.descriptor.id);
+            }
+            if let Some(description) = &model.descriptor.description {
+                ui.add(Label::new(RichText::new(description).color(TEXT_PRIMARY)).wrap());
+            }
+            if expert_mode {
+                ui.label(
+                    RichText::new(model.root.display().to_string())
+                        .monospace()
+                        .small(),
+                );
+                for file in &model.descriptor.files {
                     ui.label(format!(
-                        "{}: {}",
-                        tr("License"),
-                        model.descriptor.license.spdx
+                        "{} · {} · {}: {}",
+                        file.path,
+                        format_bytes(file.size_bytes),
+                        tr("required"),
+                        if file.required { tr("yes") } else { tr("no") }
                     ));
-                    let allowed = state.license_gate.allows(&model.descriptor.license.spdx);
-                    ui.colored_label(
-                        if allowed { SUCCESS } else { WARNING },
-                        format!(
-                            "{}: {}",
-                            tr("License gate"),
-                            if allowed {
-                                tr("allowed")
-                            } else {
-                                tr("review required")
-                            }
-                        ),
-                    );
-                    ui.label(format!(
-                        "{}: {}",
-                        tr("Views"),
-                        model
-                            .views
-                            .iter()
-                            .map(|view| view.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                    if icon_text_button(ui, OrbIcon::Check, tr("Verify model files")).clicked() {
-                        state.verify_requested = Some(model.descriptor.id.clone());
+                }
+            }
+            ui.label(format!(
+                "{}: {}",
+                tr("License"),
+                model.descriptor.license.spdx
+            ));
+            let allowed = state.license_gate.allows(&model.descriptor.license.spdx);
+            ui.colored_label(
+                if allowed { SUCCESS } else { WARNING },
+                format!(
+                    "{}: {}",
+                    tr("License gate"),
+                    if allowed {
+                        tr("allowed")
+                    } else {
+                        tr("review required")
                     }
-                    if let Some(result) = state.verification.get(&model.descriptor.id) {
-                        ui.label(message(language, result));
-                    }
-                });
+                ),
+            );
+            ui.label(format!(
+                "{}: {}",
+                tr("Views"),
+                model
+                    .views
+                    .iter()
+                    .map(|view| view.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if icon_text_button(ui, OrbIcon::Check, tr("Verify model files")).clicked() {
+                state.verify_requested = Some(model.descriptor.id.clone());
+            }
+            if let Some(result) = state.verification.get(&model.descriptor.id) {
+                ui.label(message(language, result));
+            }
         } else {
             ui.label(
                 RichText::new(tr("Select an installed model to inspect it")).color(TEXT_SECONDARY),
@@ -749,10 +740,25 @@ fn trained_lora_rows(
     nsfw_enabled: bool,
 ) {
     let tr = |text| t(language, text);
+    let filter = state.filter.trim().to_ascii_lowercase();
+    let entries = state
+        .trained_loras
+        .entries
+        .iter()
+        .filter(|entry| {
+            (nsfw_enabled || !entry.nsfw)
+                && (filter.is_empty()
+                    || entry.name.to_ascii_lowercase().contains(&filter)
+                    || entry.notes.to_ascii_lowercase().contains(&filter))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     ui.add_space(SPACE_3);
+    ui.separator();
+    ui.add_space(SPACE_2);
     section_header(
         ui,
-        tr("User / Individual LoRAs"),
+        &format!("{} · {}", tr("User / Individual LoRAs"), entries.len()),
         Some(tr(
             "Trained and merged image or voice LoRAs, ready to export",
         )),
@@ -766,16 +772,8 @@ fn trained_lora_rows(
         );
         return;
     }
-    let filter = state.filter.trim().to_ascii_lowercase();
     let mut delete = None;
-    for entry in state.trained_loras.entries.clone() {
-        if (entry.nsfw && !nsfw_enabled)
-            || (!filter.is_empty()
-                && !entry.name.to_ascii_lowercase().contains(&filter)
-                && !entry.notes.to_ascii_lowercase().contains(&filter))
-        {
-            continue;
-        }
+    for entry in entries {
         show_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&entry.name).strong().color(TEXT_PRIMARY));

@@ -530,6 +530,7 @@ fn send_progress(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(target_os = "linux")]
     use std::path::Path;
     use std::time::Duration;
 

@@ -905,7 +905,7 @@ mod tests {
     use super::{select_reference_clip, sha256_file, DubbingPipeline, DEFAULT_CHECKPOINT_FILE};
     use crate::{
         config::{DubbingJobConfig, LanguageCode},
-        segments::{AlignedSegment, DiarizedTranscript, ReferenceClip, SpeakerId, SpeakerProfile},
+        segments::{DiarizedTranscript, ReferenceClip, SpeakerId, SpeakerProfile},
         state::{DubbingJobState, PipelineStage},
         translate::DubbingTranslator,
         worker::DubbingWorkerBridge,
@@ -913,8 +913,11 @@ mod tests {
     };
 
     #[cfg(unix)]
+    use crate::segments::AlignedSegment;
+    #[cfg(unix)]
     use crate::state::{StageArtifacts, PIPELINE_STAGES};
 
+    #[cfg(unix)]
     fn aligned(id: Uuid, start_ms: u64, end_ms: u64) -> AlignedSegment {
         AlignedSegment {
             source_segment_id: id,

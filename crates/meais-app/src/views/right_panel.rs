@@ -1,4 +1,4 @@
-use egui::{CollapsingHeader, Frame, Label, RichText, ScrollArea, TextEdit};
+use egui::{Frame, Label, RichText, ScrollArea, TextEdit};
 use meais_chat_engine::RamPressure;
 use meais_core::automode::{HardwareCapacity, FULL_PRECISION_TURBO_MODEL};
 use meais_core::mdl::InstalledModel;
@@ -389,90 +389,78 @@ fn model_sources(
             .as_ref()
             .map(|catalog| catalog.models.len())
             .unwrap_or(0);
-        CollapsingHeader::new(format!("{} · {count}", t(language, "Our models")))
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut state.our_models_filter)
-                        .hint_text(t(language, "Filter our models"))
-                        .desired_width(f32::INFINITY),
+        section_header(
+            ui,
+            &format!("{} · {count}", t(language, "Our models")),
+            None,
+        );
+        ui.add_space(SPACE_2);
+        ui.add(
+            TextEdit::singleline(&mut state.our_models_filter)
+                .hint_text(t(language, "Filter our models"))
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(SPACE_1);
+        if let Some(error) = &state.catalog_error {
+            ui.add(Label::new(RichText::new(error).small().color(ERROR)).wrap());
+        }
+        if let Some(catalog) = &state.catalog {
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} · {}",
+                    t(language, "Verified snapshot"),
+                    catalog.serial,
+                    t(language, "works offline")
+                ))
+                .small()
+                .color(TEXT_SECONDARY),
+            );
+            let query = state.our_models_filter.trim().to_ascii_lowercase();
+            let vram_gib = hardware
+                .profile
+                .as_ref()
+                .map(HardwareCapacity::from_profile)
+                .map(|capacity| capacity.total_vram_gib)
+                .unwrap_or(0.0);
+            for model in catalog.models.iter().filter(|model| {
+                model.descriptor.id != FULL_PRECISION_TURBO_MODEL
+                    && (query.is_empty()
+                        || model
+                            .descriptor
+                            .display_name
+                            .to_ascii_lowercase()
+                            .contains(&query)
+                        || model.descriptor.id.to_ascii_lowercase().contains(&query)
+                        || model.descriptor.task.to_ascii_lowercase().contains(&query))
+            }) {
+                let download = jobs
+                    .downloads
+                    .values()
+                    .find(|download| download.job.model_id == model.descriptor.id);
+                let action = model_card(
+                    ui,
+                    language,
+                    ModelCardData {
+                        name: &model.descriptor.display_name,
+                        id: &model.descriptor.id,
+                        detail: &model.descriptor.task,
+                        size_bytes: model.descriptor.size_bytes(),
+                        fit: model.descriptor.fit(vram_gib),
+                        installed: installed
+                            .iter()
+                            .any(|installed| installed.descriptor.id == model.descriptor.id),
+                        selected: false,
+                        reduced_motion,
+                        download,
+                        downloadable: false,
+                    },
                 );
-                ui.add_space(SPACE_1);
-                if let Some(error) = &state.catalog_error {
-                    ui.add(Label::new(RichText::new(error).small().color(ERROR)).wrap());
+                if let Some(ModelCardAction::CancelDownload(id)) = action {
+                    jobs.cancel_download(id);
                 }
-                if let Some(catalog) = &state.catalog {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {} · {}",
-                            t(language, "Verified snapshot"),
-                            catalog.serial,
-                            t(language, "works offline")
-                        ))
-                        .small()
-                        .color(TEXT_SECONDARY),
-                    );
-                    let query = state.our_models_filter.trim().to_ascii_lowercase();
-                    let vram_gib = hardware
-                        .profile
-                        .as_ref()
-                        .map(HardwareCapacity::from_profile)
-                        .map(|capacity| capacity.total_vram_gib)
-                        .unwrap_or(0.0);
-                    ScrollArea::vertical()
-                        .id_salt("our-models-list")
-                        .max_height(400.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for model in catalog.models.iter().filter(|model| {
-                                model.descriptor.id != FULL_PRECISION_TURBO_MODEL
-                                    && (query.is_empty()
-                                        || model
-                                            .descriptor
-                                            .display_name
-                                            .to_ascii_lowercase()
-                                            .contains(&query)
-                                        || model
-                                            .descriptor
-                                            .id
-                                            .to_ascii_lowercase()
-                                            .contains(&query)
-                                        || model
-                                            .descriptor
-                                            .task
-                                            .to_ascii_lowercase()
-                                            .contains(&query))
-                            }) {
-                                let download = jobs
-                                    .downloads
-                                    .values()
-                                    .find(|download| download.job.model_id == model.descriptor.id);
-                                let action = model_card(
-                                    ui,
-                                    language,
-                                    ModelCardData {
-                                        name: &model.descriptor.display_name,
-                                        id: &model.descriptor.id,
-                                        detail: &model.descriptor.task,
-                                        size_bytes: model.descriptor.size_bytes(),
-                                        fit: model.descriptor.fit(vram_gib),
-                                        installed: installed.iter().any(|installed| {
-                                            installed.descriptor.id == model.descriptor.id
-                                        }),
-                                        selected: false,
-                                        reduced_motion,
-                                        download,
-                                        downloadable: false,
-                                    },
-                                );
-                                if let Some(ModelCardAction::CancelDownload(id)) = action {
-                                    jobs.cancel_download(id);
-                                }
-                                ui.add_space(SPACE_2);
-                            }
-                        });
-                }
-            });
+                ui.add_space(SPACE_2);
+            }
+        }
     });
     ui.add_space(SPACE_2);
     show_card(ui, |ui| {
