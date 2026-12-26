@@ -1386,7 +1386,9 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
     raw_trigger_word = config.get("trigger_word") or data.get("trigger_word")
     trigger_word = raw_trigger_word.strip() if isinstance(raw_trigger_word, str) else ""
     base_lora_path = _resolve_base_lora_path(config, data)
-    content_rating = _resolve_training_content_rating(config, data, base_lora_path=base_lora_path)
+    content_rating = _resolve_training_content_rating(
+        config, data, base_lora_path=base_lora_path, source_lora=source_lora, mode=mode
+    )
     base_lora_scale = float(config.get("base_lora_scale", data.get("base_lora_scale", 1.0)))
     explicit_adapter = bool(_explicit_training_adapter_value(config, data))
     training_adapter_path = _resolve_training_adapter_path(config, data)
@@ -1684,7 +1686,11 @@ def train_lora(request_id, data, parameters=None):
     base_id = base.get("model_id") if isinstance(base, dict) else base
     model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-bf16-16gb")
     mode, source_lora = _validate_training_request(config, data, model_id, checkpoint)
-    content_rating = _resolve_training_content_rating(config, data)
+    base_lora_path = _resolve_base_lora_path(config, data)
+    content_rating = _resolve_training_content_rating(
+        config, data, base_lora_path=base_lora_path, source_lora=source_lora, mode=mode
+    )
+    config["content_rating"] = content_rating
     real_loss = _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode, source_lora)
     staging_info = None
     if isinstance(real_loss, tuple):
@@ -1859,9 +1865,11 @@ def _lora_is_nsfw(path):
     except (OSError, ValueError, TypeError):
         return False
     if candidate.is_file() and candidate.suffix.lower() == ".safetensors":
-        meta_rating = _safetensors_metadata_only(candidate).get("meais.lora.content_rating")
-        if isinstance(meta_rating, str) and meta_rating.strip().lower() == "nsfw":
-            return True
+        safetensors_meta = _safetensors_metadata_only(candidate)
+        for key in ("meais.lora.content_rating", "content_rating"):
+            meta_rating = safetensors_meta.get(key)
+            if isinstance(meta_rating, str) and meta_rating.strip().lower() == "nsfw":
+                return True
     sidecars = (
         Path(str(candidate) + ".meais-model.json"),
         Path(str(candidate) + ".lora.json"),
@@ -1892,7 +1900,7 @@ def _validate_content_rating(value):
     return value.strip().lower()
 
 
-def _resolve_training_content_rating(config, data, base_lora_path=None):
+def _resolve_training_content_rating(config, data, base_lora_path=None, source_lora=None, mode=None):
     config = config if isinstance(config, dict) else {}
     data = data if isinstance(data, dict) else {}
     rating = _validate_content_rating(_lookup_option((config, data), "content_rating", default="auto"))
@@ -1901,7 +1909,7 @@ def _resolve_training_content_rating(config, data, base_lora_path=None):
         raw_base = _lookup_option((config, data), "base_lora_path", "base_lora", default=None)
         if isinstance(raw_base, str) and raw_base:
             base_path = Path(raw_base).expanduser()
-    base_is_nsfw = base_path is not None and _lora_is_nsfw(base_path)
+    base_is_nsfw = base_path is not None and _lora_reference_is_nsfw(base_path)
     raw_nsfw_enabled = _lookup_option((config, data), "nsfw_enabled", default=None)
     explicit_nsfw_off = raw_nsfw_enabled is False or (
         isinstance(raw_nsfw_enabled, str)
@@ -1909,9 +1917,32 @@ def _resolve_training_content_rating(config, data, base_lora_path=None):
     )
     if base_is_nsfw and explicit_nsfw_off:
         raise DomainError("NSFW base LoRA requires NSFW mode, but nsfw_enabled is explicitly false")
-    if rating == "auto":
-        return "nsfw" if base_is_nsfw else "sfw"
-    return rating
+
+    nsfw_enabled = _as_bool(raw_nsfw_enabled, False)
+    raw_adult_context = _lookup_option((config, data), "adult_context", default="")
+    adult_context_nsfw = isinstance(raw_adult_context, str) and raw_adult_context.strip().lower() not in (
+        "", "general", "sfw", "none", "normal", "non_adult", "non-adult",
+    )
+    resolved_mode = mode if mode is not None else _lookup_option((config, data), "mode", default=None)
+    raw_source = source_lora if source_lora is not None else _lookup_option(
+        (config, data), "source_lora", default=None
+    )
+    source_is_nsfw = False
+    if raw_source:
+        try:
+            source_is_nsfw = _lora_reference_is_nsfw(raw_source)
+        except (OSError, ValueError, TypeError):
+            source_is_nsfw = False
+
+    is_nsfw = (
+        rating == "nsfw"
+        or nsfw_enabled
+        or adult_context_nsfw
+        or resolved_mode == "make_uncensored"
+        or base_is_nsfw
+        or source_is_nsfw
+    )
+    return "nsfw" if is_nsfw else "sfw"
 
 
 def _model_descriptor_marks_nsfw(model_dir):
@@ -2267,10 +2298,80 @@ def _dataset_emit_progress(request_id, fraction, stage, message=None):
         pass
 
 
+DEFAULT_DATASET_BLUR_THRESHOLD = 80.0
+
+
 def _laplacian_variance(image):
     import numpy as np
 
     gray = np.asarray(image.convert("L"), dtype=np.float32)
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    laplacian = (
+        -4.0 * gray[1:-1, 1:-1]
+        + gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+    )
+    return float(np.var(laplacian))
+
+
+def _subject_sharpness_score(image):
+    """Subject-aware sharpness score (Laplacian variance of subject-region patches).
+
+    Portraits with a sharp face/upper body on a blurred bokeh background have low
+    whole-frame Laplacian variance, so rejection must use the subject patches around
+    the crop focus (0.5, 0.25). Images are downscaled to at most 1024px on the long
+    side for resolution-stable scoring, split into a 4x4 grid of overlapping 40%
+    patches (20% stride), weighted toward the center/upper-center subject anchor,
+    and aggregated as the mean of the top 3 weighted patch scores.
+    """
+    import numpy as np
+    from PIL import Image
+
+    gray_image = image.convert("L")
+    width, height = gray_image.size
+    if max(width, height) > 1024:
+        scale = 1024.0 / max(width, height)
+        gray_image = gray_image.resize(
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+    gray = np.asarray(gray_image, dtype=np.float32)
+    height, width = gray.shape
+    if height < 3 or width < 3:
+        return 0.0
+    patch_w = max(3, int(round(width * 0.4)))
+    patch_h = max(3, int(round(height * 0.4)))
+    patch_w = min(width, patch_w)
+    patch_h = min(height, patch_h)
+    weighted_scores = []
+    for row in range(4):
+        for col in range(4):
+            x1 = min(width, int(round(col * 0.2 * width)) + patch_w)
+            y1 = min(height, int(round(row * 0.2 * height)) + patch_h)
+            x0 = max(0, x1 - patch_w)
+            y0 = max(0, y1 - patch_h)
+            cx = (x0 + x1) / (2.0 * width)
+            cy = (y0 + y1) / (2.0 * height)
+            distance = ((cx - 0.5) / 0.28) ** 2 + ((cy - 0.28) / 0.30) ** 2
+            if distance <= 1.0:
+                weight = 1.0
+            elif distance <= 2.2:
+                weight = 0.55
+            else:
+                weight = 0.25
+            score = _laplacian_variance_patch(gray[y0:y1, x0:x1])
+            weighted_scores.append(score * weight)
+    weighted_scores.sort(reverse=True)
+    top = weighted_scores[:3]
+    return float(sum(top) / len(top))
+
+
+def _laplacian_variance_patch(gray):
+    import numpy as np
+
     if gray.shape[0] < 3 or gray.shape[1] < 3:
         return 0.0
     laplacian = (
@@ -2575,6 +2676,13 @@ def _unique_output_stem(source_path, output_dir, used_stems):
 
 
 def prepare_dataset(request_id, data, parameters=None):
+    """Filter and caption dataset images.
+
+    Each item's `blur_score` is the subject-aware sharpness score from
+    `_subject_sharpness_score` (not whole-frame Laplacian variance). A
+    `blur_threshold <= 0` disables blur rejection entirely; `deduplicate: false`
+    disables duplicate rejection (deduplication is enabled by default).
+    """
     from PIL import Image, ImageOps
 
     if not isinstance(data, dict):
@@ -2596,12 +2704,13 @@ def prepare_dataset(request_id, data, parameters=None):
     trigger_token = trigger_token.strip()
     nsfw_enabled = _as_bool(config.get("nsfw_enabled"), False)
 
-    blur_threshold_raw = config.get("blur_threshold", 80.0)
+    blur_threshold_raw = config.get("blur_threshold", DEFAULT_DATASET_BLUR_THRESHOLD)
     if isinstance(blur_threshold_raw, bool) or not isinstance(blur_threshold_raw, (int, float)):
         raise InvalidRequest("blur_threshold must be a number")
     blur_threshold = float(blur_threshold_raw)
     if not math.isfinite(blur_threshold):
         raise InvalidRequest("blur_threshold must be finite")
+    deduplicate = _as_bool(_lookup_option((config, data), "deduplicate", default=True), True)
 
     dedup_threshold = config.get("dedup_threshold", 6)
     if isinstance(dedup_threshold, bool) or not isinstance(dedup_threshold, int) or dedup_threshold < 0:
@@ -2648,14 +2757,14 @@ def prepare_dataset(request_id, data, parameters=None):
             reason = "low_res"
         if reason is None:
             try:
-                blur_score = _laplacian_variance(image)
+                blur_score = _subject_sharpness_score(image)
             except Exception:
                 reason = "corrupt"
-        if reason is None and blur_score < blur_threshold:
+        if reason is None and blur_threshold > 0 and blur_score < blur_threshold:
             reason = "blurry"
 
         digest = None
-        if reason is None:
+        if reason is None and deduplicate:
             digest = _dhash64(image)
             if any(_hamming_distance(digest, accepted) <= dedup_threshold for accepted in accepted_hashes):
                 reason = "duplicate"
@@ -2698,7 +2807,8 @@ def prepare_dataset(request_id, data, parameters=None):
         fitted.save(target_image, format="PNG")
         target_caption.write_text(caption, encoding="utf-8")
 
-        accepted_hashes.append(digest)
+        if deduplicate and digest is not None:
+            accepted_hashes.append(digest)
         clothing_breakdown[clothing_state] += 1
         items.append({
             "source_path": str(source_path),

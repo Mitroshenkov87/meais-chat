@@ -120,7 +120,7 @@ class NsfwDetectionAndPolicyTests(unittest.TestCase):
                 images_worker._resolve_training_content_rating(
                     {"content_rating": "sfw", "nsfw_enabled": True}, {"base_lora_path": str(nsfw_base)}
                 ),
-                "sfw",
+                "nsfw",
             )
             with self.assertRaisesRegex(DomainError, "NSFW base LoRA requires NSFW mode"):
                 images_worker._resolve_training_content_rating(

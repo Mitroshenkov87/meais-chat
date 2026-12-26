@@ -43,6 +43,8 @@ pub struct PrepareDatasetConfig {
     pub resolution: u32,
     #[serde(default)]
     pub nsfw_enabled: bool,
+    /// Subject-region Laplacian threshold (default 80.0 in the worker).
+    /// `Some(0.0)` disables blur rejection completely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blur_threshold: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +175,8 @@ pub struct PrepareDatasetItem {
     pub status: String,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Subject-aware sharpness score (top subject-region patch Laplacian variance),
+    /// not whole-frame variance.
     #[serde(default)]
     pub blur_score: Option<f32>,
     #[serde(default)]

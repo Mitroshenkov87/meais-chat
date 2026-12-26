@@ -50,7 +50,7 @@ impl LoraManifest {
             rank: config.rank,
             training_seed: config.training_seed,
             created_at: Utc::now(),
-            content_rating: config.content_rating,
+            content_rating: config.resolved_content_rating(),
         }
     }
 
@@ -549,5 +549,34 @@ mod tests {
         LoraManifest::write_for_config(&lib_config).expect("lib manifest");
         let entries = discover_lora_library(&models_dir, &[]);
         assert!(entries.iter().any(|entry| entry.name == "Lib LoRA"));
+    }
+
+    #[test]
+    fn manifest_rating_follows_nsfw_signals_over_explicit_sfw() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut config = LoraTrainingConfig::new(
+            directory.path().join("dataset"),
+            directory.path().join("out"),
+        );
+        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Sfw);
+
+        config.nsfw_enabled = true;
+        config.content_rating = ContentRating::Sfw;
+        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
+
+        config.nsfw_enabled = false;
+        config.adult_context = crate::policy::AdultContext::Sexual;
+        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
+
+        config.adult_context = crate::policy::AdultContext::General;
+        config.mode = crate::forge::LoraTrainingMode::MakeUncensored;
+        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
+
+        config.mode = crate::forge::LoraTrainingMode::Continue;
+        let source = directory.path().join("source.safetensors");
+        fs::write(&source, b"weights").expect("source weights");
+        write_lora_rating_sidecar(&source, ContentRating::Nsfw, "Source").expect("source sidecar");
+        config.source_lora = source;
+        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
     }
 }

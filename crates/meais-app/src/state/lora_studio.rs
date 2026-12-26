@@ -147,12 +147,16 @@ pub type PromptImprovementTask = BackgroundTask<(
     bool,
 )>;
 
+pub const DEFAULT_DATASET_BLUR_THRESHOLD: f32 = 80.0;
+
 #[derive(Debug)]
 pub struct AutoDatasetState {
     pub input_dir: PathBuf,
     pub output_dir: PathBuf,
     pub trigger_token: String,
     pub resolution: u32,
+    pub blur_filter_enabled: bool,
+    pub blur_threshold: f32,
     pub report: Option<PrepareDatasetResponse>,
     pub caption_drafts: Vec<String>,
     pub caption_saved: Vec<bool>,
@@ -171,6 +175,8 @@ impl Default for AutoDatasetState {
             output_dir: PathBuf::new(),
             trigger_token: String::new(),
             resolution: DEFAULT_PREPARE_RESOLUTION,
+            blur_filter_enabled: true,
+            blur_threshold: DEFAULT_DATASET_BLUR_THRESHOLD,
             report: None,
             caption_drafts: Vec::new(),
             caption_saved: Vec::new(),
@@ -494,14 +500,7 @@ impl ImagesViewState {
             }
             self.training.content_rating = meais_images::forge::ContentRating::Sfw;
         } else {
-            self.training.content_rating = if self.training.base_lora_path.is_some()
-                || self.training.adult_context.is_sexual()
-                || self.training.mode == LoraTrainingMode::MakeUncensored
-            {
-                meais_images::forge::ContentRating::Nsfw
-            } else {
-                meais_images::forge::ContentRating::Sfw
-            };
+            self.training.content_rating = meais_images::forge::ContentRating::Nsfw;
         }
     }
 
@@ -732,10 +731,12 @@ impl ImagesViewState {
         } else {
             self.auto_dataset.trigger_token = Self::derive_trigger_token(&self.lora_name);
             self.auto_dataset.resolution = DEFAULT_PREPARE_RESOLUTION;
+            self.auto_dataset.blur_filter_enabled = true;
+            self.auto_dataset.blur_threshold = DEFAULT_DATASET_BLUR_THRESHOLD;
         }
     }
 
-    pub fn start_personal_lora_training(
+    pub fn start_individual_lora_training(
         &mut self,
         paths: &MeaisPaths,
         runtime: &tokio::runtime::Runtime,
@@ -766,7 +767,7 @@ impl ImagesViewState {
         None
     }
 
-    pub fn poll_personal_lora_training(&mut self, paths: &MeaisPaths) -> Option<TrainingJob> {
+    pub fn poll_individual_lora_training(&mut self, paths: &MeaisPaths) -> Option<TrainingJob> {
         self.poll_auto_dataset();
         self.poll_dataset_scan();
         if self.train_after_prepare {
@@ -826,7 +827,11 @@ impl ImagesViewState {
             trigger_token: self.auto_dataset.trigger_token.trim().to_owned(),
             resolution: self.auto_dataset.resolution,
             nsfw_enabled: self.training.nsfw_enabled,
-            blur_threshold: None,
+            blur_threshold: Some(if self.auto_dataset.blur_filter_enabled {
+                self.auto_dataset.blur_threshold.max(0.0)
+            } else {
+                0.0
+            }),
             dedup_threshold: None,
             min_dimension: None,
             captioner_model_path: None,
@@ -1208,6 +1213,7 @@ impl ImagesViewState {
 
     fn prepare_training_job_inner(&mut self, paths: Option<&MeaisPaths>) -> Option<TrainingJob> {
         self.set_nsfw_enabled(self.training.nsfw_enabled);
+        self.training.content_rating = self.training.resolved_content_rating();
         self.sync_lora_studio_identity();
         if !self.training.nsfw_enabled && self.training.adult_context != AdultContext::General {
             self.validation_attempted = true;
@@ -2181,5 +2187,70 @@ mod tests {
         };
         state.cleanup_managed_prepared_dataset();
         assert!(user_named_folder.is_dir());
+    }
+
+    #[test]
+    fn expert_blur_filter_controls_dataset_config_and_normal_mode_resets_defaults() {
+        let raw = tempfile::tempdir().expect("raw dir");
+        let mut state = ImagesViewState {
+            lora_name: "Anna LoRA".into(),
+            ..Default::default()
+        };
+        state.set_auto_dataset_input_dir(raw.path().to_path_buf());
+        state.auto_dataset.trigger_token = "sks_person".into();
+
+        let default_config = state.build_auto_dataset_config().expect("default config");
+        assert_eq!(default_config.blur_threshold, Some(80.0));
+
+        state.auto_dataset.blur_filter_enabled = false;
+        let disabled_config = state.build_auto_dataset_config().expect("disabled config");
+        assert_eq!(disabled_config.blur_threshold, Some(0.0));
+        disabled_config.validate().expect("zero threshold disables blur");
+
+        state.auto_dataset.blur_filter_enabled = true;
+        state.auto_dataset.blur_threshold = 35.0;
+        let custom_config = state.build_auto_dataset_config().expect("custom config");
+        assert_eq!(custom_config.blur_threshold, Some(35.0));
+
+        let managed = std::env::temp_dir().join("meais-prepared-dataset-blur-test");
+        state.auto_dataset.blur_filter_enabled = false;
+        state.configure_managed_preparation(raw.path().to_path_buf(), managed, false);
+        assert!(state.auto_dataset.blur_filter_enabled);
+        assert_eq!(state.auto_dataset.blur_threshold, 80.0);
+    }
+
+    #[test]
+    fn nsfw_enabled_general_context_tags_training_config_and_manifest_nsfw() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = MeaisPaths::from_home(temp.path().join("home"));
+        let dataset = temp.path().join("dataset");
+        std::fs::create_dir_all(&dataset).expect("dataset dir");
+
+        let mut state = ImagesViewState {
+            lora_name: "General NSFW Portrait".into(),
+            ..Default::default()
+        };
+        state.set_nsfw_enabled(true);
+        assert_eq!(state.training.content_rating, meais_images::forge::ContentRating::Nsfw);
+        state.training.dataset_root = dataset;
+        state.training.adult_context = meais_images::policy::AdultContext::General;
+        state.training.content_rating = meais_images::forge::ContentRating::Sfw;
+
+        let job = state
+            .prepare_training_job_in_library(&paths)
+            .expect("valid NSFW general-context job");
+        assert_eq!(
+            job.config.content_rating,
+            meais_images::forge::ContentRating::Nsfw
+        );
+        let manifest = meais_images::forge::LoraManifest::read_for_lora(
+            job.config.resolved_output_path(),
+        )
+        .expect("manifest");
+        assert_eq!(manifest.content_rating, meais_images::forge::ContentRating::Nsfw);
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Language::Russian, "Individual LoRA"),
+            "Индивидуальная LoRA"
+        );
     }
 }
