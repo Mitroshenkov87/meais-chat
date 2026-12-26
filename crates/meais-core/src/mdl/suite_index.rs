@@ -47,6 +47,8 @@ const BUNDLED_DESCRIPTORS: &[(&str, &str)] = &[
     ("z-image-turbo", include_str!("../../assets/suite-index/descriptors/z-image-turbo/meais-model.json")),
     ("z-image-turbo-bf16", include_str!("../../assets/suite-index/descriptors/z-image-turbo-bf16/meais-model.json")),
     ("z-image-turbo-bf16-16gb", include_str!("../../assets/suite-index/descriptors/z-image-turbo-bf16-16gb/meais-model.json")),
+    ("z-image-turbo-nsfw-base-lora", include_str!("../../assets/suite-index/descriptors/z-image-turbo-nsfw-base-lora/meais-model.json")),
+    ("zimage-turbo-training-adapter", include_str!("../../assets/suite-index/descriptors/zimage-turbo-training-adapter/meais-model.json")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,21 +492,30 @@ mod tests {
     };
 
     #[test]
-    fn bundled_snapshot_verifies_all_thirty_descriptors() {
+    fn bundled_snapshot_verifies_all_thirty_four_descriptors() {
         let catalog = SuiteCatalog::bundled().expect("bundled suite catalog");
-        assert_eq!(catalog.serial, 17);
-        assert_eq!(catalog.models.len(), 32);
+        assert_eq!(catalog.serial, 18);
+        assert_eq!(BUNDLED_DESCRIPTORS.len(), 34);
+        assert_eq!(catalog.models.len(), 34);
         assert!(catalog
             .model("mirror-qwen3-tts-12hz-1.7b-ru-stress-cf")
             .is_some());
         assert!(catalog.model("mirror-ruaccent-accentuator").is_some());
         assert!(catalog.model("z-image").is_some());
         assert!(catalog.model("mirror-qwen3-tts-12hz-1.7b-base").is_some());
+        assert!(catalog.model("zimage-turbo-training-adapter").is_some());
+        assert!(catalog.model("z-image-turbo-nsfw-base-lora").is_some());
+        for (id, _) in BUNDLED_DESCRIPTORS {
+            assert!(
+                catalog.model(id).is_some(),
+                "missing bundled descriptor {id}"
+            );
+        }
     }
 
     #[test]
     fn tampered_index_fails_signature_verification() {
-        let tampered = BUNDLED_INDEX.replace("\"serial\": 17", "\"serial\": 18");
+        let tampered = BUNDLED_INDEX.replace("\"serial\": 18", "\"serial\": 19");
         assert_ne!(tampered, BUNDLED_INDEX);
         let result = SuiteCatalog::from_signed_parts(
             tampered.as_bytes(),

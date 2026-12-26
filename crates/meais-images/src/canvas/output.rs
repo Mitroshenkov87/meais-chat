@@ -224,7 +224,7 @@ impl AdultOutputRouter {
     }
 
     pub fn adult_directory(&self) -> PathBuf {
-        self.downloads_dir.join("MEAIS").join("ForgeCraft-18+")
+        self.downloads_dir.join("MEAIS").join("MEAIS-Images-18+")
     }
 
     pub fn route(&self, file_name: &str) -> Result<PathBuf> {
@@ -389,7 +389,7 @@ mod tests {
             .expect("adult route");
         assert_eq!(
             adult,
-            std::path::Path::new("/local/Downloads/MEAIS/ForgeCraft-18+/a.webp")
+            std::path::Path::new("/local/Downloads/MEAIS/MEAIS-Images-18+/a.webp")
         );
         let general = router
             .route_for_context(

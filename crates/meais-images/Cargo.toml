@@ -1,6 +1,6 @@
 [package]
 name = "meais-images"
-description = "ForgeCraft canvas generation, editing, and LoRA training for MEAIS Chat"
+description = "MEAIS Chat canvas generation, editing, and LoRA training"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
