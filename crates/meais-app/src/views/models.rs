@@ -6,7 +6,7 @@ use meais_core::MeaisPaths;
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
-use crate::state::{HardwareSnapshot, ModelsViewState};
+use crate::state::{BackgroundTask, HardwareSnapshot, ModelsViewState};
 use crate::theme::{
     pill, section_header, show_card, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
     WARNING,
@@ -26,6 +26,7 @@ pub fn show(
     hardware: &HardwareSnapshot,
     reduced_motion: bool,
     expert_mode: bool,
+    nsfw_enabled: bool,
 ) {
     let tr = |text| t(language, text);
     let mut refresh = false;
@@ -381,6 +382,8 @@ pub fn show(
         });
     });
 
+    trained_lora_rows(ui, language, state, paths, nsfw_enabled);
+
     let mut unmatched_downloads = jobs.downloads.values().filter(|download| {
         !state
             .installed
@@ -451,6 +454,7 @@ pub fn show_with_p2p(
     app: &mut crate::state::AppState,
     reduced_motion: bool,
     expert_mode: bool,
+    _runtime: &tokio::runtime::Runtime,
 ) {
     crate::views::p2p::show(ui, app);
     ui.add_space(SPACE_3);
@@ -464,7 +468,125 @@ pub fn show_with_p2p(
         &app.hardware,
         reduced_motion,
         expert_mode,
+        app.settings.nsfw_enabled,
     );
+    app.models.poll_trained_lora_task();
+    if app.models.trained_lora_task.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    } else if let Some(id) = app.models.trained_lora_export.clone() {
+        let entry = app
+            .models
+            .trained_loras
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned();
+        let destination = entry.and_then(|entry| match entry.kind {
+            crate::state::TrainedLoraKind::Image => {
+                crate::views::native_save_file(&entry.source, t(language, "Export trained LoRA"))
+                    .map(|path| (entry, path))
+            }
+            crate::state::TrainedLoraKind::Voice => {
+                let initial = app.paths.home().to_path_buf();
+                crate::views::native_pick_folder(&initial).map(|path| {
+                    let export_dir = path.join(format!("{}-voice-lora", entry.name));
+                    (entry, export_dir)
+                })
+            }
+        });
+        app.models.trained_lora_export = None;
+        if let Some((entry, destination)) = destination {
+            let library = app.models.trained_loras.clone();
+            app.models.trained_lora_task = Some(BackgroundTask::spawn(move || {
+                library
+                    .export(&entry.id, &destination)
+                    .map(|output| format!("Exported trained LoRA to {}", output.display()))
+            }));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+fn trained_lora_rows(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut ModelsViewState,
+    paths: &MeaisPaths,
+    nsfw_enabled: bool,
+) {
+    let tr = |text| t(language, text);
+    ui.add_space(SPACE_3);
+    section_header(
+        ui,
+        tr("Trained LoRAs"),
+        Some(tr("Managed image and voice adapters, ready to export")),
+    );
+    if let Some(error) = &state.trained_loras.last_error {
+        ui.colored_label(crate::theme::ERROR, message(language, error));
+    }
+    if state.trained_loras.entries.is_empty() {
+        ui.label(
+            RichText::new(tr("Train an Image or Voice LoRA to see it here.")).color(TEXT_SECONDARY),
+        );
+        return;
+    }
+    let filter = state.filter.trim().to_ascii_lowercase();
+    let mut delete = None;
+    for entry in state.trained_loras.entries.clone() {
+        if !filter.is_empty()
+            && !entry.name.to_ascii_lowercase().contains(&filter)
+            && !entry.notes.to_ascii_lowercase().contains(&filter)
+        {
+            continue;
+        }
+        show_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&entry.name).strong().color(TEXT_PRIMARY));
+                pill(ui, tr(entry.kind.label()));
+                pill(ui, tr(if entry.nsfw { "NSFW" } else { "SFW" }));
+                pill(ui, format_bytes(entry.size_bytes));
+                ui.label(format!("{}: {}", tr("Created"), entry.created_at));
+            });
+            if !entry.notes.is_empty() {
+                ui.label(&entry.notes);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if icon_text_button(ui, OrbIcon::Save, tr("Export")).clicked() {
+                    state.trained_lora_export = Some(entry.id.clone());
+                }
+                if icon_text_button(ui, OrbIcon::Delete, tr("Delete")).clicked() {
+                    state.trained_lora_delete = Some(entry.id.clone());
+                }
+            });
+            if state.trained_lora_delete.as_deref() == Some(&entry.id) {
+                ui.colored_label(
+                    crate::theme::WARNING,
+                    tr("Delete this trained LoRA from the managed library? This cannot be undone."),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if icon_text_button(ui, OrbIcon::Delete, tr("Confirm delete")).clicked() {
+                        delete = Some(entry.id.clone());
+                    }
+                    if icon_text_button(ui, OrbIcon::Close, tr("Cancel")).clicked() {
+                        state.trained_lora_delete = None;
+                    }
+                });
+            }
+        });
+    }
+    if let Some(id) = delete {
+        match state.trained_loras.delete(paths, &id) {
+            Ok(()) => {
+                state.trained_loras.refresh(paths, nsfw_enabled);
+                state.trained_lora_delete = None;
+                state.refresh(paths);
+                state.notice = Some("Trained LoRA deleted".into());
+            }
+            Err(error) => state.notice = Some(error),
+        }
+    }
 }
 
 fn download_for<'a>(

@@ -1,4 +1,5 @@
 pub mod automode;
+pub mod cleanup;
 pub mod error;
 pub mod export;
 pub mod gpu_lock;

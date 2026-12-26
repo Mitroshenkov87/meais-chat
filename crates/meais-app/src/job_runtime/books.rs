@@ -343,6 +343,20 @@ impl JobRuntime {
             }
         }
         if finished || disconnected {
+            if let Some(source) = (!state.books.source_path.trim().is_empty())
+                .then(|| PathBuf::from(state.books.source_path.trim()))
+            {
+                let root = source.parent().unwrap_or_else(|| Path::new("."));
+                let paths = state
+                    .books
+                    .narration_queue
+                    .jobs()
+                    .map(|job| job.request.output_path.clone())
+                    .collect::<Vec<_>>();
+                if let Err(error) = cleanup_intermediate_files(root, &paths, &history_outputs) {
+                    state.error_toast(format!("Books temporary-file cleanup failed: {error}"));
+                }
+            }
             record_history(
                 state,
                 "books",

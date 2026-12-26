@@ -160,6 +160,10 @@ pub fn native_pick_folder(initial: &std::path::Path) -> Option<PathBuf> {
     platform_pick_folder(initial)
 }
 
+pub fn native_save_file(initial: &std::path::Path, title: &str) -> Option<PathBuf> {
+    platform_save_file(initial, title)
+}
+
 pub fn native_pick_file(initial: &std::path::Path, title: &str) -> Option<PathBuf> {
     platform_pick_file(initial, title)
 }
@@ -193,6 +197,26 @@ fn platform_pick_folder(initial: &std::path::Path) -> Option<PathBuf> {
     }
     let mut kdialog = std::process::Command::new("kdialog");
     kdialog.arg("--getexistingdirectory").arg(initial);
+    dialog_output(kdialog).flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn platform_save_file(initial: &std::path::Path, title: &str) -> Option<PathBuf> {
+    let mut zenity = std::process::Command::new("zenity");
+    zenity
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+        ])
+        .arg(title)
+        .arg(format!("--filename={}", initial.display()));
+    if let Some(result) = dialog_output(zenity) {
+        return result;
+    }
+    let mut kdialog = std::process::Command::new("kdialog");
+    kdialog.arg("--getsavefilename").arg(initial);
     dialog_output(kdialog).flatten()
 }
 
@@ -237,6 +261,15 @@ fn platform_pick_folder(initial: &std::path::Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
+fn platform_save_file(initial: &std::path::Path, title: &str) -> Option<PathBuf> {
+    let title = title.replace('\'', "''");
+    let path = initial.to_string_lossy().replace('\'', "''");
+    powershell_dialog(&format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '{title}'; $d.FileName = '{path}'; $d.OverwritePrompt = $true; if ($d.ShowDialog() -eq 'OK') {{ [Console]::WriteLine($d.FileName) }}"
+    ))
+}
+
+#[cfg(target_os = "windows")]
 fn platform_pick_file(initial: &std::path::Path, title: &str) -> Option<PathBuf> {
     let title = title.replace('\'', "''");
     let path = initial.to_string_lossy().replace('\'', "''");
@@ -254,6 +287,25 @@ fn platform_pick_folder(initial: &std::path::Path) -> Option<PathBuf> {
     let script = format!(
         "POSIX path of (choose folder default location (POSIX file \"{}\"))",
         initial.to_string_lossy().replace('"', "")
+    );
+    dialog_output({
+        let mut command = std::process::Command::new("osascript");
+        command.args(["-e", &script]);
+        command
+    })
+    .flatten()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_save_file(initial: &std::path::Path, title: &str) -> Option<PathBuf> {
+    let name = initial
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace('"', "");
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"{}\" default name \"{name}\")",
+        title.replace('"', "")
     );
     dialog_output({
         let mut command = std::process::Command::new("osascript");
@@ -285,6 +337,12 @@ fn platform_pick_file(initial: &std::path::Path, title: &str) -> Option<PathBuf>
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn platform_pick_folder(initial: &std::path::Path) -> Option<PathBuf> {
     let _ = initial;
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn platform_save_file(initial: &std::path::Path, title: &str) -> Option<PathBuf> {
+    let _ = (initial, title);
     None
 }
 
@@ -419,6 +477,7 @@ mod smoke_tests {
                                 &state.hardware,
                                 true,
                                 expert_mode,
+                                state.settings.nsfw_enabled,
                             ),
                             _ => super::job_log::show(ui, &mut state),
                         });

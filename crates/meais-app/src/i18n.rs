@@ -79,6 +79,54 @@ fn dynamic_message(english: &str) -> Option<String> {
         return Some(format!("Не удалось загрузить модель: {error}"));
     }
     if let Some(error) = english.strip_prefix("Model unload failed: ") {
+        return Some(format!("Ошибка выгрузки модели: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Invalid seed: ") {
+        return Some(format!("Некорректное начальное число: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Signature verification failed: ") {
+        return Some(format!("Ошибка проверки подписи: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Unable to save job history: ") {
+        return Some(format!("Не удалось сохранить журнал задач: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Checksum mismatch: ") {
+        return Some(format!("Контрольная сумма не совпадает: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Verification failed: ") {
+        return Some(format!("Ошибка проверки: {error}"));
+    }
+    if let Some((name, path)) = english.split_once(" trained LoRA exported to ") {
+        return Some(format!("Обученная LoRA {name} экспортирована в {path}"));
+    }
+    if let Some(name) = english.strip_suffix(" trained LoRA removed from library") {
+        return Some(format!("Обученная LoRA {name} удалена из библиотеки"));
+    }
+    if let Some(error) = english.strip_prefix("Export failed: ") {
+        return Some(format!("Ошибка экспорта: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Delete failed: ") {
+        return Some(format!("Ошибка удаления: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Library scan failed: ") {
+        return Some(format!("Ошибка сканирования библиотеки: {error}"));
+    }
+    if english == "Refusing to delete a LoRA outside its managed library" {
+        return Some("Удаление LoRA вне управляемой библиотеки запрещено".to_owned());
+    }
+    if english == "This trained LoRA is no longer in the library" {
+        return Some("Этой обученной LoRA больше нет в библиотеке".to_owned());
+    }
+    if let Some(error) = english.strip_prefix("Session restore failed: ") {
+        return Some(format!("Не удалось восстановить сессию: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Final autosave failed: ") {
+        return Some(format!("Ошибка финального автосохранения: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Model load failed: ") {
+        return Some(format!("Не удалось загрузить модель: {error}"));
+    }
+    if let Some(error) = english.strip_prefix("Model unload failed: ") {
         return Some(format!("Не удалось выгрузить модель: {error}"));
     }
     if let Some(error) = english.strip_prefix("Invalid seed: ") {
@@ -607,6 +655,26 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Create a Plotweaver project first", "Сначала создайте проект Plotweaver"),
     ("MDL catalog, installation, integrity, and license gates", "Каталог MDL, установка, целостность и лицензии"),
     ("Refresh", "Обновить"),
+    ("Installed model library", "Установленные модели"),
+    ("Trained LoRAs", "Обученные LoRA"),
+    ("Managed image and voice adapters, ready to export", "Управляемые адаптеры Image и Voice, готовые к экспорту"),
+    ("Train an Image or Voice LoRA to see it here.", "Обучите Image или Voice LoRA, чтобы она появилась здесь."),
+    ("Export trained LoRA", "Экспортировать обученную LoRA"),
+    ("Export Image LoRA", "Экспорт Image LoRA"),
+    ("The native save dialog is unavailable. Please use a supported desktop environment.", "Системный диалог сохранения недоступен. Используйте поддерживаемое окружение рабочего стола."),
+    ("Export", "Экспорт"),
+    ("Confirm delete", "Подтвердить удаление"),
+    ("Delete this trained LoRA from the managed library? This cannot be undone.", "Удалить эту обученную LoRA из управляемой библиотеки? Это действие нельзя отменить."),
+    ("Created", "Создана"),
+    ("Image", "Image"),
+    ("Select Delete again to confirm", "Нажмите Delete ещё раз для подтверждения"),
+    ("Library scan failed: {error}", "Ошибка сканирования библиотеки: {error}"),
+    ("Library entry disappeared before the operation.", "Запись библиотеки исчезла до выполнения операции."),
+    ("Exported {name} to {path}", "Адаптер {name} экспортирован в {path}"),
+    ("Export failed: {error}", "Ошибка экспорта: {error}"),
+    ("Deleted {name} from the model library.", "Адаптер {name} удалён из библиотеки моделей."),
+    ("Delete failed: {error}", "Ошибка удаления: {error}"),
+    ("Voice adapters are saved to the managed Voice LoRA library. Export them from Model Manager.", "Адаптеры Voice сохраняются в управляемой библиотеке Voice LoRA. Экспортируйте их из Model Manager."),
     ("Signed catalog index.json", "Подписанный каталог index.json"),
     ("Verify + load catalog", "Проверить и загрузить каталог"),
     ("Filter models by name, ID, or kind", "Фильтр моделей по имени, ID или типу"),

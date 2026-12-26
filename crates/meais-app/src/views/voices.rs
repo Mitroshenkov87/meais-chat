@@ -99,6 +99,13 @@ pub fn show(
             }
         });
         ui.add_space(SPACE_2);
+        ui.label(
+            RichText::new(tr(
+                "Voice adapters are saved to the managed Voice LoRA library. Export them from Model Manager.",
+            ))
+            .small()
+            .color(TEXT_SECONDARY),
+        );
         if manual_settings {
             CollapsingHeader::new(tr("Advanced"))
                 .default_open(true)
@@ -350,9 +357,7 @@ pub fn show(
         }
         Some(Action::DryRun) => state.dry_run(),
         Some(Action::StartTraining) => {
-            if let Err(error) =
-                jobs.start_voice(state.config.clone(), paths.state().join("voice-training"))
-            {
+            if let Err(error) = jobs.start_voice(state.config.clone(), paths) {
                 state.error = Some(error);
             }
         }

@@ -15,6 +15,12 @@ pub fn cleanup_intermediate_audio(state: &DubbingJobState) -> Result<usize> {
             "intermediate audio cannot be cleaned before export completes".into(),
         ));
     }
+    cleanup_intermediate_audio_after_job(state)
+}
+
+/// Terminal GUI jobs also clean generated stems and chunks on cancellation or failure.
+/// The candidate list is still exclusively derived from this job's checkpoint.
+pub fn cleanup_intermediate_audio_after_job(state: &DubbingJobState) -> Result<usize> {
     let config = &state.config;
     let work_dir = fs::canonicalize(&config.work_dir).map_err(|error| {
         DubbingError::io(format!("resolving {}", config.work_dir.display()), error)
@@ -123,12 +129,16 @@ pub fn cleanup_intermediate_audio(state: &DubbingJobState) -> Result<usize> {
 
 fn is_intermediate_audio(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("flac")
+        extension.eq_ignore_ascii_case("wav")
+            || extension.eq_ignore_ascii_case("flac")
+            || extension.eq_ignore_ascii_case("pcm")
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use uuid::Uuid;
 
     use super::cleanup_intermediate_audio;
@@ -268,5 +278,37 @@ mod tests {
         state.current_stage = PipelineStage::Completed;
         assert_eq!(cleanup_intermediate_audio(&state).expect("cleanup"), 0);
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn cancelled_job_cleans_recorded_pcm_and_preserves_user_audio() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let work = directory.path().join("work");
+        std::fs::create_dir_all(work.join("separation")).expect("separation directory");
+        let input = directory.path().join("source.pcm");
+        std::fs::write(&input, b"source").expect("input");
+        let stem = work.join("separation/vocals.pcm");
+        std::fs::write(&stem, b"stem").expect("stem");
+        let output = directory.path().join("dubbed.mkv");
+        let config = DubbingJobConfig::new(
+            &input,
+            &output,
+            &work,
+            LanguageCode::new("ru").expect("language"),
+        );
+        let mut state = DubbingJobState::new(config).expect("new state");
+        let record = state
+            .stages
+            .iter_mut()
+            .find(|record| record.stage == PipelineStage::StemSeparation)
+            .expect("separation record");
+        record.artifacts.vocals = Some(PathBuf::from("separation/vocals.pcm"));
+        record.status = StageStatus::Failed;
+        assert_eq!(
+            crate::cleanup::cleanup_intermediate_audio_after_job(&state).expect("terminal cleanup"),
+            1
+        );
+        assert!(!stem.exists());
+        assert!(input.exists());
     }
 }

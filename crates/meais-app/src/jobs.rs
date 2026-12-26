@@ -14,6 +14,7 @@ use meais_core::job_history::{
     JobHistoryEntry, JobHistoryStatus, JobHistoryStore, JOB_HISTORY_LIMIT,
 };
 use meais_core::mdl::{DownloadJob, DownloadQueue};
+use meais_core::MeaisPaths;
 use meais_images::canvas::CanvasJobSpec;
 use meais_images::forge::TrainingJob;
 use meais_images::CancellationToken as ImagesCancellationToken;
@@ -234,6 +235,10 @@ pub struct JobsState {
     pub(crate) pending_downloads: Vec<DownloadJob>,
 }
 
+pub fn managed_voice_lora_output_dir(paths: &MeaisPaths, voice_id: &str) -> PathBuf {
+    paths.models().join(format!("voice-training-{voice_id}"))
+}
+
 impl Default for JobsState {
     fn default() -> Self {
         Self {
@@ -393,7 +398,7 @@ impl JobsState {
     pub fn start_voice(
         &mut self,
         config: VoiceTrainingConfig,
-        output_root: PathBuf,
+        output_root: &MeaisPaths,
     ) -> Result<(), String> {
         if self
             .voice
@@ -418,7 +423,7 @@ impl JobsState {
         ));
         self.voice.pending = Some(VoiceJobRequest {
             config,
-            output_dir: output_root.join(id),
+            output_dir: managed_voice_lora_output_dir(output_root, &id),
             cancellation,
         });
         Ok(())
@@ -913,17 +918,40 @@ mod tests {
     }
 
     #[test]
-    fn voice_start_uses_the_validated_configuration_and_worker_cancellation() {
+    fn voice_training_saves_directly_to_mdl_backed_library() {
+        let home = tempfile::tempdir().expect("home");
+        let paths = meais_core::MeaisPaths::from_home(home.path());
         let mut jobs = JobsState::default();
         let config = VoiceTrainingConfig {
             voice_name: "Narrator".into(),
             dataset_dir: "dataset".into(),
             ..VoiceTrainingConfig::default()
         };
-        jobs.start_voice(config, PathBuf::from("state/voices"))
-            .expect("voice request");
+        jobs.start_voice(config, &paths).expect("voice request");
+        let request = jobs.voice.pending.expect("pending request");
+        assert!(request.output_dir.starts_with(paths.models()));
+        assert!(!request
+            .output_dir
+            .starts_with(paths.state().join("voice-training")));
+        assert_eq!(
+            meais_books::audiobook::voice_training::adapter_dir(&request.output_dir),
+            request.output_dir
+        );
+    }
+
+    #[test]
+    fn voice_start_uses_the_validated_configuration_and_worker_cancellation() {
+        let home = tempfile::tempdir().expect("home");
+        let paths = meais_core::MeaisPaths::from_home(home.path());
+        let mut jobs = JobsState::default();
+        let config = VoiceTrainingConfig {
+            voice_name: "Narrator".into(),
+            dataset_dir: "dataset".into(),
+            ..VoiceTrainingConfig::default()
+        };
+        jobs.start_voice(config, &paths).expect("voice request");
         let request = jobs.voice.pending.as_ref().expect("pending request");
-        assert_eq!(request.output_dir, PathBuf::from("state/voices/narrator"));
+        assert!(request.output_dir.starts_with(paths.models()));
         jobs.cancel_voice();
         assert!(jobs
             .voice

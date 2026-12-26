@@ -92,6 +92,16 @@ fn mode_controls(
     state: &mut RightPanelViewState,
     nsfw_enabled: &mut bool,
 ) {
+    mode_controls_observed(ui, language, state, nsfw_enabled, |_| {});
+}
+
+fn mode_controls_observed(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut RightPanelViewState,
+    nsfw_enabled: &mut bool,
+    observe: impl FnOnce(&egui::Response),
+) {
     show_card(ui, |ui| {
         let mut expert = state.manual_settings;
         if ui
@@ -101,10 +111,11 @@ fn mode_controls(
             state.set_manual_settings(expert);
         }
         ui.add_space(SPACE_2);
-        ui.checkbox(
+        let nsfw_checkbox = ui.checkbox(
             nsfw_enabled,
             t(language, "NSFW mode (Images & LoRA Studio)"),
         );
+        observe(&nsfw_checkbox);
         ui.label(
             RichText::new(t(
                 language,
@@ -550,5 +561,63 @@ fn hf_pipeline_tag(active_tab: StudioTab, lora_studio_tab: LoraStudioTab) -> Opt
         StudioTab::LoraStudio => Some("text-to-image"),
         StudioTab::Chat | StudioTab::Books => Some("text-generation"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{CentralPanel, PointerButton, Pos2, RawInput, Vec2};
+
+    #[test]
+    fn nsfw_toggle_is_visible_and_independent_of_expert_mode() {
+        for expert in [false, true] {
+            for initial_nsfw in [false, true] {
+                let mut state = RightPanelViewState::default();
+                state.set_manual_settings(expert);
+                let mut nsfw = initial_nsfw;
+                let ctx = egui::Context::default();
+                let mut frame = |input: RawInput, nsfw: &mut bool| {
+                    let mut response = None;
+                    let mut output = ctx.run_ui(input, |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            mode_controls_observed(
+                                ui,
+                                Language::English,
+                                &mut state,
+                                nsfw,
+                                |checkbox| response = Some(checkbox.clone()),
+                            );
+                        });
+                    });
+                    output.textures_delta.clear();
+                    response.expect("controls must render in normal and expert modes")
+                };
+
+                let rect = frame(RawInput::default(), &mut nsfw).rect;
+                let pos = rect.center();
+                for press in [true, false] {
+                    let input = RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(800.0, 600.0),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed: press,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    frame(input, &mut nsfw);
+                }
+                assert_eq!(nsfw, !initial_nsfw, "expert_mode={expert}");
+                assert_eq!(state.manual_settings, expert);
+            }
+        }
     }
 }
