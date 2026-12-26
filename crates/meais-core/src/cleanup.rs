@@ -304,7 +304,7 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x0200_0000);
+            options.write(true).custom_flags(0x0200_0000);
         }
         let file = options.open(path).expect("open directory");
         file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
