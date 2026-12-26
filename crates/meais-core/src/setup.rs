@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,7 @@ use crate::persistence::{
     backup_path, read_json_with_backup, remove_with_backup, write_json_atomically,
     write_json_with_backup,
 };
+use crate::sd_cli::SdCliBackend;
 use crate::MeaisPaths;
 
 pub const SETUP_MARKER_SCHEMA: &str = "meais-setup-wizard/1";
@@ -184,6 +185,79 @@ pub fn recommend_for_vram(total_vram_mb: u64, total_ram_mb: u64) -> SetupRecomme
     }
 }
 
+pub fn runtime_backend_choice(
+    has_nvidia: bool,
+    has_any_gpu: bool,
+    os: &str,
+    arch: &str,
+) -> SdCliBackend {
+    if has_nvidia && matches!(os, "windows" | "linux") && arch == "x86_64" {
+        SdCliBackend::Cuda12
+    } else if !has_any_gpu || os == "macos" {
+        SdCliBackend::Cpu
+    } else {
+        SdCliBackend::Vulkan
+    }
+}
+
+pub fn sd_cli_backend_choice(
+    has_nvidia: bool,
+    has_any_gpu: bool,
+    os: &str,
+    arch: &str,
+) -> SdCliBackend {
+    if has_nvidia && os == "windows" && arch == "x86_64" {
+        SdCliBackend::Cuda12
+    } else if has_any_gpu || os == "macos" {
+        SdCliBackend::Vulkan
+    } else {
+        SdCliBackend::Cpu
+    }
+}
+
+fn profile_gpu_flags(profile: Option<&HardwareProfile>) -> (bool, bool) {
+    let has_any_gpu = profile.is_some_and(|profile| !profile.gpus.is_empty());
+    let has_nvidia = profile.is_some_and(|profile| {
+        profile
+            .gpus
+            .iter()
+            .any(|gpu| gpu.vendor.eq_ignore_ascii_case("nvidia"))
+    });
+    (has_nvidia, has_any_gpu)
+}
+
+pub fn runtime_backend_for_profile(profile: Option<&HardwareProfile>) -> SdCliBackend {
+    let (has_nvidia, has_any_gpu) = profile_gpu_flags(profile);
+    runtime_backend_choice(
+        has_nvidia,
+        has_any_gpu,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub fn sd_cli_backend_for_profile(profile: Option<&HardwareProfile>) -> SdCliBackend {
+    let (has_nvidia, has_any_gpu) = profile_gpu_flags(profile);
+    sd_cli_backend_choice(
+        has_nvidia,
+        has_any_gpu,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub fn sd_cli_backend_candidates(profile: Option<&HardwareProfile>) -> Vec<SdCliBackend> {
+    match sd_cli_backend_for_profile(profile) {
+        SdCliBackend::Cuda12 => vec![
+            SdCliBackend::Cuda12,
+            SdCliBackend::Vulkan,
+            SdCliBackend::Cpu,
+        ],
+        SdCliBackend::Vulkan => vec![SdCliBackend::Vulkan, SdCliBackend::Cpu],
+        SdCliBackend::Cpu => vec![SdCliBackend::Cpu],
+    }
+}
+
 pub fn recommendation_for_profile(profile: Option<&HardwareProfile>) -> SetupRecommendation {
     let vram_mb = profile
         .and_then(|profile| profile.gpus.iter().map(|gpu| gpu.total_vram_mb).max())
@@ -301,7 +375,7 @@ pub fn model_download_plan(
     })
 }
 
-fn outside_tokio_runtime<T>(action: impl FnOnce() -> T + Send + 'static) -> T
+pub(crate) fn outside_tokio_runtime<T>(action: impl FnOnce() -> T + Send + 'static) -> T
 where
     T: Send + 'static,
 {
@@ -365,31 +439,74 @@ pub fn catalog_model_download_plan(
     model_id: &str,
     purpose: &str,
 ) -> Result<SetupModelPlan, String> {
+    let paths = paths.clone();
+    let model_id = model_id.to_owned();
+    let purpose = purpose.to_owned();
+    outside_tokio_runtime(move || {
+        let mut resolver = SuiteSourceResolver::new();
+        catalog_model_download_plan_with(&paths, &model_id, &purpose, |descriptor, file| {
+            resolver.resolve_file(descriptor, file)
+        })
+    })
+}
+
+/// Build the full default set with one injected resolver. The resolver is the
+/// only metadata network boundary; tests supply deterministic offline results.
+pub(crate) fn full_model_download_plan_with<F>(
+    paths: &MeaisPaths,
+    recommendation: &SetupRecommendation,
+    mut resolve: F,
+) -> crate::full_setup::FullModelPlan
+where
+    F: FnMut(&SuiteModelDescriptor, &SuiteModelFile) -> Result<String, String>,
+{
+    crate::full_setup::full_model_plan_with(
+        recommendation,
+        |id, purpose| {
+            catalog_model_download_plan_with(paths, id, purpose, &mut resolve).unwrap_or_else(
+                |error| SetupModelPlan {
+                    id: id.into(),
+                    purpose: purpose.into(),
+                    installed: false,
+                    size_bytes: None,
+                    download_available: false,
+                    download_error: Some(error),
+                    files: Vec::new(),
+                },
+            )
+        },
+        crate::full_setup::unavailable_full_model_entry,
+    )
+}
+
+pub(crate) fn catalog_model_download_plan_with<F>(
+    paths: &MeaisPaths,
+    model_id: &str,
+    purpose: &str,
+    mut resolve: F,
+) -> Result<SetupModelPlan, String>
+where
+    F: FnMut(&SuiteModelDescriptor, &SuiteModelFile) -> Result<String, String>,
+{
     if model_id == FULL_PRECISION_TURBO_MODEL {
         return Err(format!(
             "The full-precision {FULL_PRECISION_TURBO_MODEL} package is not available for download; use {TURBO_16GB_MODEL} instead"
         ));
     }
-    let paths = paths.clone();
-    let model_id = model_id.to_owned();
-    let purpose = purpose.to_owned();
-    outside_tokio_runtime(move || {
-        let catalog = SuiteCatalog::bundled().map_err(|error| error.to_string())?;
-        let descriptor = image_download_descriptor(&catalog, &model_id)?;
-        let installed = ModelStore::new(paths.models())
-            .list_installed()
-            .unwrap_or_default()
-            .iter()
-            .any(|model| model.descriptor.id == model_id);
-        let mut resolver = SuiteSourceResolver::new();
-        Ok(suite_model_plan_with(
-            &paths,
-            &descriptor,
-            &purpose,
-            installed,
-            |descriptor, file| resolver.resolve_file(descriptor, file),
-        ))
-    })
+    let catalog = SuiteCatalog::bundled().map_err(|error| error.to_string())?;
+    let descriptor = image_download_descriptor(&catalog, model_id)?;
+    let installed = ModelStore::new(paths.models())
+        .list_installed()
+        .unwrap_or_default()
+        .iter()
+        .any(|model| model.descriptor.id == model_id);
+    Ok(suite_model_plan_with(
+        paths,
+        &descriptor,
+        purpose,
+        installed,
+        |descriptor, file| resolve(descriptor, file),
+    ))
 }
 
 fn suite_model_plan_with<F>(
@@ -459,6 +576,95 @@ pub fn finalize_model_if_ready(paths: &MeaisPaths, model_id: &str) -> io::Result
         &model_descriptor,
     )?;
     Ok(true)
+}
+
+pub const MANAGED_RUNTIME_STATE_SCHEMA: &str = "meais-managed-runtimes/1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedRuntimeRecord {
+    pub managed: bool,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedRuntimeState {
+    pub schema: String,
+    pub components: BTreeMap<String, ManagedRuntimeRecord>,
+}
+
+impl Default for ManagedRuntimeState {
+    fn default() -> Self {
+        Self {
+            schema: MANAGED_RUNTIME_STATE_SCHEMA.into(),
+            components: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedRuntimeStore {
+    path: PathBuf,
+}
+
+impl ManagedRuntimeStore {
+    pub fn new(paths: &MeaisPaths) -> Self {
+        Self::from_path(paths.runtime().join("managed-runtimes.json"))
+    }
+
+    pub fn from_tools(tools: &Path) -> Self {
+        let home = tools.parent().unwrap_or(tools);
+        Self::from_path(home.join("runtime").join("managed-runtimes.json"))
+    }
+
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load(&self) -> io::Result<ManagedRuntimeState> {
+        match read_json_with_backup::<ManagedRuntimeState>(&self.path) {
+            Ok(recovered) if recovered.value.schema == MANAGED_RUNTIME_STATE_SCHEMA => {
+                Ok(recovered.value)
+            }
+            Ok(recovered) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported managed runtime schema `{}`",
+                    recovered.value.schema
+                ),
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(ManagedRuntimeState::default())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn record(
+        &self,
+        component: &str,
+        path: PathBuf,
+        backend: Option<String>,
+        details: BTreeMap<String, String>,
+    ) -> io::Result<ManagedRuntimeRecord> {
+        let mut state = self.load()?;
+        let record = ManagedRuntimeRecord {
+            managed: true,
+            path,
+            backend,
+            details,
+        };
+        state.components.insert(component.into(), record.clone());
+        write_json_with_backup(&self.path, &state)?;
+        Ok(record)
+    }
 }
 
 pub fn runtime_descriptor(descriptor: &SuiteModelDescriptor) -> ModelDescriptor {
@@ -673,6 +879,95 @@ mod tests {
         assert_eq!(store.load().expect("empty after reset"), None);
         assert!(!store.backup_path().exists());
         store.reset().expect("idempotent reset");
+    }
+
+    #[test]
+    fn backend_choices_follow_os_arch_and_vendor_without_fp32() {
+        assert_eq!(
+            runtime_backend_choice(true, true, "windows", "x86_64"),
+            SdCliBackend::Cuda12
+        );
+        assert_eq!(
+            runtime_backend_choice(true, true, "linux", "x86_64"),
+            SdCliBackend::Cuda12
+        );
+        assert_eq!(
+            sd_cli_backend_choice(true, true, "linux", "x86_64"),
+            SdCliBackend::Vulkan
+        );
+        assert_eq!(
+            sd_cli_backend_choice(true, true, "windows", "x86_64"),
+            SdCliBackend::Cuda12
+        );
+        assert_eq!(
+            runtime_backend_choice(false, true, "linux", "x86_64"),
+            SdCliBackend::Vulkan
+        );
+        assert_eq!(
+            runtime_backend_choice(false, false, "windows", "x86_64"),
+            SdCliBackend::Cpu
+        );
+        assert_eq!(
+            runtime_backend_choice(false, true, "macos", "aarch64"),
+            SdCliBackend::Cpu
+        );
+        assert_eq!(
+            runtime_backend_choice(true, true, "macos", "aarch64"),
+            SdCliBackend::Cpu
+        );
+        let nvidia = HardwareProfile {
+            gpus: vec![crate::hardware::GpuInfo {
+                name: "GPU".into(),
+                vendor: "NVIDIA".into(),
+                device_id: None,
+                total_vram_mb: 24 * 1024,
+                free_vram_mb: 20 * 1024,
+                driver_version: None,
+            }],
+            ram: crate::hardware::RamInfo {
+                total_mb: 64 * 1024,
+                available_mb: 32 * 1024,
+            },
+            probed_at: Utc::now(),
+        };
+        assert_eq!(
+            sd_cli_backend_candidates(Some(&nvidia)),
+            if cfg!(all(windows, target_arch = "x86_64")) {
+                vec![
+                    SdCliBackend::Cuda12,
+                    SdCliBackend::Vulkan,
+                    SdCliBackend::Cpu,
+                ]
+            } else {
+                vec![SdCliBackend::Vulkan, SdCliBackend::Cpu]
+            }
+        );
+        assert_eq!(sd_cli_backend_candidates(None), vec![SdCliBackend::Cpu]);
+    }
+
+    #[test]
+    fn managed_runtime_store_persists_and_validates_schema() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = MeaisPaths::from_home(directory.path());
+        let store = ManagedRuntimeStore::new(&paths);
+        assert!(store.load().expect("empty state").components.is_empty());
+        let recorded = store
+            .record(
+                "llama-server",
+                paths.tools().join("llama-cpp/llama-server"),
+                Some("cpu".into()),
+                BTreeMap::from([("release".into(), "b13721".into())]),
+            )
+            .expect("record");
+        assert!(recorded.managed);
+        let reloaded = ManagedRuntimeStore::new(&paths)
+            .load()
+            .expect("reload state");
+        assert_eq!(reloaded.schema, MANAGED_RUNTIME_STATE_SCHEMA);
+        assert_eq!(reloaded.components["llama-server"], recorded);
+        std::fs::write(store.path(), r#"{"schema":"other/1","components":{}}"#)
+            .expect("overwrite schema");
+        assert!(store.load().is_err());
     }
 
     #[test]

@@ -451,7 +451,22 @@ pub struct LlamaSidecar {
 }
 
 impl LlamaSidecar {
-    pub fn new(paths: MeaisPaths, config: SidecarConfig) -> Self {
+    pub fn new(paths: MeaisPaths, mut config: SidecarConfig) -> Self {
+        let bare_server = config.binary_path.components().count() == 1
+            && matches!(
+                config
+                    .binary_path
+                    .file_name()
+                    .and_then(|name| name.to_str()),
+                Some("llama-server" | "llama-server.exe")
+            );
+        if bare_server {
+            if let Some(managed) =
+                meais_core::llama_server::discover_managed_llama_server(&paths.tools())
+            {
+                config.binary_path = managed;
+            }
+        }
         let model_store = ModelStore::new(paths.models());
         Self {
             paths,
@@ -847,6 +862,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn default_bare_binary_path_uses_managed_llama_server_when_installed() {
+        let home = TempHome(std::env::temp_dir().join(format!(
+            "meais-sidecar-managed-test-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&home.0).expect("create temp home");
+        let paths = MeaisPaths::from_home(home.0.join("data"));
+        let managed_dir = meais_core::llama_server::managed_llama_server_dir(&paths.tools());
+        std::fs::create_dir_all(&managed_dir).expect("managed llama dir");
+        let managed = managed_dir.join(meais_core::llama_server::llama_server_program());
+        std::fs::write(&managed, b"fixture binary").expect("managed binary");
+
+        let sidecar = LlamaSidecar::new(paths.clone(), SidecarConfig::default());
+        assert_eq!(sidecar.config.binary_path, managed);
+
+        let custom = PathBuf::from("/custom/llama-server");
+        let custom_config = SidecarConfig {
+            binary_path: custom.clone(),
+            ..SidecarConfig::default()
+        };
+        let custom_sidecar = LlamaSidecar::new(paths, custom_config);
+        assert_eq!(custom_sidecar.config.binary_path, custom);
     }
 
     #[tokio::test]

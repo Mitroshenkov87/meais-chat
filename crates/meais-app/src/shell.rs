@@ -773,6 +773,17 @@ impl MeaisApp {
                 WizardUiAction::Example(example) => {
                     self.state.open_wizard_example(example).map(|()| None)
                 }
+                WizardUiAction::RetryRuntime(component, worker) => {
+                    self.state.wizard.retry_runtime_component(
+                        component,
+                        worker,
+                        &self.state.paths,
+                        &mut self.state.jobs,
+                        &self.runtime,
+                        self.state.hardware.profile.as_ref(),
+                    );
+                    Ok(None)
+                }
             };
             match result {
                 Ok(Some(message)) => self.state.success_toast(message),
@@ -1080,6 +1091,24 @@ impl eframe::App for MeaisApp {
             }
         }
         self.job_runtime.poll(&mut self.state, &self.runtime);
+        if self.state.wizard.begin_automatic_provisioning() {
+            self.state.wizard.start_automatic_runtime_setup(
+                &self.state.paths,
+                &mut self.state.jobs,
+                &self.runtime,
+                self.state.hardware.profile.as_ref(),
+            );
+            self.state
+                .wizard
+                .queue_missing_full_models(&mut self.state.jobs);
+        }
+        if matches!(self.state.overlay, Some(Overlay::SetupWizard))
+            || self.state.wizard.should_show()
+        {
+            self.state
+                .wizard
+                .sync_runtime_components(&self.state.paths, &self.state.jobs);
+        }
         self.state.apply_automatic_mode();
         if self.last_status_refresh.elapsed() >= Duration::from_secs(2) {
             self.state.gpu_lock = crate::state::GpuLockSnapshot::read(&self.state.paths);

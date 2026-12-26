@@ -81,10 +81,14 @@ At startup, a session left by an unclean shutdown is restored automatically with
 ## First-run setup
 
 ```bash
+meais setup [--dry-run] [--json]
+meais setup install [--dry-run] [--json]
 meais setup status [--json]
 meais setup plan [--json]
 meais setup reset [--json]
 meais setup sd-cli [--backend vulkan|cpu|cuda12] [--force]
+meais setup llama-server [--backend cpu|vulkan|cuda12] [--force] [--json]
+meais models venvs [--worker images|tts|dubbing] [--force] [--json]
 meais gui action open-setup-wizard
 meais gui action wizard-next
 meais gui action wizard-back
@@ -95,13 +99,24 @@ meais gui action wizard-download-ffmpeg
 meais gui action wizard-example <chat|books|canvas|lora-studio|dub-studio|viewer>
 ```
 
-The wizard opens automatically when `<data>/setup/wizard.json` is absent. Skip and Finish persist `skipped` and `completed` outcomes respectively; Theme & Settings can reopen the wizard without deleting that marker. `setup reset` removes the marker and its backup so the next GUI launch counts as a first run. All three `setup` subcommands work without a running GUI.
+The wizard opens automatically when `<data>/setup/wizard.json` is absent. Skip and Finish persist `skipped` and `completed` outcomes respectively; Theme & Settings can reopen the wizard without deleting that marker. `setup reset` removes the marker and its backup so the next GUI launch counts as a first run. `setup status`, `setup reset`, `setup plan`, `setup sd-cli`, and `setup llama-server` work without a running GUI.
 
-`setup plan` probes NVIDIA hardware through `nvidia-smi`, reports GPU names and VRAM when available, and falls back to CPU-only recommendations when no GPU is detected or probing fails. It performs no downloads and includes the managed sd-cli installation or planned release asset. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. Tiers below 24 GB select the optimized `z-image-turbo-bf16-16gb` FP8 preset. Systems with at least 23,000 MB of VRAM and at least 60,000 MB of total system RAM select `z-image-turbo-bf16`, combining the BF16 transformer with the FP8 text encoder; the RAM cutoff allows the usual reporting gap on 64 GB machines. Systems with 24 GB VRAM but less total RAM also select the FP8 preset to avoid paging during staging. Image downloads also include the scheduler, tokenizer, VAE, and pipeline metadata from the Turbo mirror's `main` branch. Chat and Dub Studio retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
+Bare `meais setup` and `meais setup install` run the full managed runtime and model setup:
 
-The Downloads step lists the recommended models, known package sizes, installation state, and ffmpeg. A model Download action queues each verified catalog file as a separate resumable background job with SHA-256 verification. The ffmpeg action uses the pinned ffmpeg installer. Both appear in the job progress UI and persisted Job log, and both are cancellable. Merely opening the wizard, changing steps, or requesting a plan never queues a download. Skip remains available during transfers.
+- **sd-cli**: installed into `<data>/tools/` for the hardware-selected backend (Windows NVIDIA uses `cuda12` with `vulkan` and `cpu` fallbacks; other GPU systems use `vulkan` then `cpu`; CPU-only systems use `cpu`).
+- **ffmpeg/ffprobe**: installed through the existing pinned installer when either binary is missing.
+- **llama-server**: the official prebuilt `llama.cpp` release `b13721` archive for Windows, Linux, or macOS matching the runtime backend (CUDA 12, Vulkan, or CPU) is downloaded into `<data>/tools/llama-cpp/`. Both the archive byte size and SHA-256 are verified before safe archive extraction, and a managed install marker and `<data>/runtime/managed-runtimes.json` record are written. A failed Vulkan install falls back to CPU. `meais setup llama-server` installs it directly (`--backend` overrides hardware detection; `--force` reinstalls), and Chat's sidecar automatically launches the managed binary when its configured binary path is the bare `llama-server` default. Python venv and runtime state are also recorded in `managed-runtimes.json`.
+- **Python worker environments**: managed venvs are created in `<data>/venvs/images`, `<data>/venvs/tts`, and `<data>/venvs/dubbing` and populated from `workers/requirements-diffusers.txt`, `workers/requirements-qwen-tts.txt`, and `workers/requirements-dubbing.txt` respectively. PyTorch `<2.16` and Torchaudio `<2.16` are installed first from the PyTorch `cu128` index for CUDA or the CPU index for CPU/Vulkan on Windows/Linux (default PyPI wheels on macOS). Dubbing additionally uses `uv` with `workers/overrides-qwen-tts.txt` so `qwen-tts` and `qwen-asr` resolve compatible `transformers` versions. Existing venv interpreters are skipped unless `--force` is passed; Books reuses the `tts` venv via worker-role fallback. `meais models venvs [--worker <name>] [--force]` runs or repairs these environments directly and emits per-worker `ready` or `failed` outcomes. SoX remains an external runtime prerequisite for Qwen TTS audio encoding.
 
-The signed bundled catalog currently supplies verified file sources for the recommended Z-Image packages. Default chat and dubbing IDs without bundled source metadata are still listed with their installed state, but must be installed through Model Manager. The plan marks these entries `download_available: false`.
+Every missing model in the shared full plan is downloaded through the verified `DownloadQueue` with SHA-256 verification, resume support, and P2P fallback, followed by catalog finalization. Failures are isolated so later components and models are still attempted. `--dry-run` prints the shared plan without starting downloads. JSON and human summaries distinguish `installed-now`, `already-installed`, `failed`, `unavailable`, and `not-managed`; a failed managed runtime or failed model download makes the command exit non-zero, whereas explicitly unavailable entries (missing Python for worker venvs or the unavailable `mirror-tiger-dnr` model) are reported as `unavailable` without failing the remaining setup.
+
+The first-run GUI wizard starts the same managed runtime installs — including `llama-server` and the worker virtual environments — and automatically queues every missing downloadable model from the full plan in background jobs. It shows per-component and per-model progress, localized statuses, and per-component Retry buttons. On Windows its existing verified Python installer starts when Python is missing, and managed venv creation waits until a working Python interpreter is available. On non-Windows systems without Python, Python and the venv steps are marked skipped/unavailable with package-manager guidance and do not block other installers. Skipping setup closes the wizard and prevents automatic queueing on subsequent launches.
+
+`setup plan` and `install --dry-run` do not probe hardware or start downloads; they use the CPU-only fallback recommendation (remote catalog metadata is still resolved to build verified download URLs). `setup plan` includes the managed sd-cli and llama-server release asset details, worker venv paths, and the ordered full runtime plan (sd-cli, ffmpeg/ffprobe, Python, worker virtual environments, and llama-server). A real `meais setup install` probes NVIDIA hardware through `nvidia-smi`, selects the primary image preset from total VRAM and RAM, and falls back to CPU-only recommendations when no GPU is detected or probing fails. Python environments are probed through their existing worker paths. Recommendations use total VRAM tiers below 16 GiB, 16–23 GiB, and 24 GiB or more. Tiers below 24 GB, including CPU-only systems, select the optimized `z-image-turbo-bf16-16gb` package with the tier's precision and offload settings. Systems with at least 23,000 MB of VRAM and sufficient RAM for the 64 GiB threshold select `z-image-turbo-bf16`, combining the BF16 transformer with the FP8 text encoder. Systems with 24 GB VRAM but less total RAM also select the FP8 preset to avoid paging during staging. Image downloads also include the scheduler, tokenizer, VAE, and pipeline metadata from the Turbo mirror's `main` branch. **Companion model IDs and sizes are identical in every tier, including CPU-only; only the primary Chat/image presets and the CUDA/Vulkan/CPU runtime backend vary. FP32 packages are never selected.** Chat and Dub Studio retain their existing default model IDs in every tier, while lower-memory systems receive quantized/offload guidance.
+
+The Downloads step lists the full per-tab model groups alongside the recommended presets, known package sizes, installation state, and ffmpeg. Manual model Download actions remain explicitly confirmed. Changing wizard steps or requesting a plan never queues a model download. Skip remains available during transfers.
+
+The signed bundled catalog (serial 18) supplies verified sources for the recommended Z-Image packages, LoRA Studio's `zimage-turbo-training-adapter` and `z-image-turbo-nsfw-base-lora`, YuNet's pinned HTTPS files, and all default companion models except audio separation. `mirror-tiger-dnr` is absent from Hugging Face, so no source is invented for it: it stays visible with `download_available: false` and is reported as `unavailable` and skipped during full install. Remote Hugging Face metadata is still verified at plan time, and ambiguous paths are never downloaded on a guess.
 
 Examples only load prompts, text, or instructions, except Viewer which generates a small local PNG. They do not download models, send chat messages, start generation or training, or run dubbing. The LoRA Studio example uses General mode and preserves the Model age validation rules; NSFW modes still require Model age 18 or more.
 
@@ -144,6 +159,8 @@ meais models list --json
 ```
 
 Each installed-model record retains its existing fields and adds `vram_fit` (`fits`, `tight`, or `too large`) and the probed `vram_gib`. The fit calculation is shared with the GUI model cards.
+
+`meais models venvs` manages the Python worker virtual environments described in [First-run setup](#first-run-setup). Without `--worker` it processes `images`, `tts`, and `dubbing` in that order; with `--worker` it processes only the named environment. Without `--force` an existing venv interpreter is reused without running pip; `--force` re-runs the dependency commands. It works without a running GUI and exits non-zero if any requested environment fails.
 
 ## Canvas Studio
 

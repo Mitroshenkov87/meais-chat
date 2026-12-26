@@ -3,7 +3,15 @@ use std::io;
 use std::path::PathBuf;
 
 use meais_core::automode::{FULL_PRECISION_TURBO_MODEL, TURBO_16GB_MODEL};
+use meais_core::full_setup::{
+    compute_full_setup_plan, FullModelPlan, FullSetupPlan, FullSetupStatuses, RuntimeComponent,
+    RuntimeDetection, RuntimePlanAction, SETUP_PYTHON_WORKERS,
+};
+use meais_core::hardware::HardwareProfile;
 use meais_core::mdl::{DownloadJob, SuiteCatalog};
+use meais_core::python_runtime::{worker_venv_python, PythonStatus};
+use meais_core::python_venvs::ensure_worker_venv_with_force;
+use meais_core::sd_cli::SdCliBackend;
 #[cfg(not(test))]
 use meais_core::setup::model_download_plan;
 use meais_core::setup::{
@@ -22,6 +30,7 @@ use crate::python_setup::PythonWizardState;
 use crate::state::{
     AppState, BackgroundTask, HardwareSnapshot, LoraStudioTab, Overlay, StudioTab, TaskPoll,
 };
+use crate::ui::JobStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,11 +161,57 @@ fn wizard_model_download_plan(
     })
 }
 
+#[cfg(test)]
+fn wizard_full_model_plan(
+    _paths: &MeaisPaths,
+    _recommendation: &SetupRecommendation,
+) -> FullModelPlan {
+    // Full catalog resolution is covered by core's injected-resolver plan tests.
+    FullModelPlan::default()
+}
+
+#[cfg(not(test))]
+fn wizard_full_model_plan(
+    paths: &MeaisPaths,
+    recommendation: &SetupRecommendation,
+) -> FullModelPlan {
+    meais_core::full_setup::full_model_plan(paths, recommendation)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WizardNotice {
     Success(String),
     Error(String),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WizardRuntimeStatus {
+    Installed,
+    Installing,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WizardRuntimeComponent {
+    pub component: RuntimeComponent,
+    pub name: String,
+    pub worker: Option<String>,
+    pub status: WizardRuntimeStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutomaticRuntimeAction {
+    SdCli,
+    Ffmpeg,
+    Python,
+    WorkerVenv,
+    LlamaServer,
+}
+
+type WizardPlan = (Vec<SetupModelPlan>, Option<PathBuf>, FullModelPlan);
+type VenvBatchResult = Vec<(String, Result<PathBuf, String>)>;
 
 #[derive(Debug)]
 pub struct SetupWizardState {
@@ -170,8 +225,17 @@ pub struct SetupWizardState {
     pub plan_loading: bool,
     pub notices: Vec<WizardNotice>,
     confirmations: BTreeSet<String>,
-    plan_task: Option<BackgroundTask<(Vec<SetupModelPlan>, Option<PathBuf>)>>,
+    plan_task: Option<BackgroundTask<WizardPlan>>,
     pending_model_downloads: Vec<(String, BackgroundTask<Result<SetupModelPlan, String>>)>,
+    sd_cli_task: Option<BackgroundTask<Result<PathBuf, String>>>,
+    llama_server_task: Option<BackgroundTask<Result<PathBuf, String>>>,
+    venv_task: Option<BackgroundTask<VenvBatchResult>>,
+    automatic_runtime_started: bool,
+    automatic_python_started: bool,
+    automatic_venvs_started: bool,
+    pub runtime_components: Vec<WizardRuntimeComponent>,
+    pub full_models: FullModelPlan,
+    pub automatic_models_queued: BTreeSet<String>,
 }
 
 impl SetupWizardState {
@@ -195,6 +259,15 @@ impl SetupWizardState {
             confirmations: BTreeSet::new(),
             plan_task: None,
             pending_model_downloads: Vec::new(),
+            sd_cli_task: None,
+            llama_server_task: None,
+            venv_task: None,
+            automatic_runtime_started: false,
+            automatic_python_started: false,
+            automatic_venvs_started: false,
+            runtime_components: Vec::new(),
+            full_models: FullModelPlan::default(),
+            automatic_models_queued: BTreeSet::new(),
         };
         wizard.refresh_installed(paths);
         wizard.python.start_probe();
@@ -219,8 +292,9 @@ impl SetupWizardState {
         self.plan_loading = true;
         self.plan_task = Some(BackgroundTask::spawn(move || {
             let models = wizard_model_download_plan(&paths, &recommendation);
+            let full_models = wizard_full_model_plan(&paths, &recommendation);
             let ffmpeg_path = meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools());
-            (models, ffmpeg_path)
+            (models, ffmpeg_path, full_models)
         }));
     }
 
@@ -231,9 +305,10 @@ impl SetupWizardState {
     pub fn poll_background(&mut self, jobs: &mut JobsState) {
         let plan_outcome = self.plan_task.as_ref().map(|task| task.poll());
         match plan_outcome {
-            Some(TaskPoll::Ready((models, ffmpeg_path))) => {
+            Some(TaskPoll::Ready((models, ffmpeg_path, full_models))) => {
                 self.models = models;
                 self.ffmpeg_path = ffmpeg_path;
+                self.full_models = full_models;
                 self.plan_task = None;
                 self.plan_loading = false;
             }
@@ -270,6 +345,116 @@ impl SetupWizardState {
                 TaskPoll::Pending => index += 1,
             }
         }
+
+        match self.sd_cli_task.as_ref().map(BackgroundTask::poll) {
+            Some(TaskPoll::Ready(Ok(path))) => {
+                self.sd_cli_task = None;
+                self.set_runtime_component(
+                    RuntimeComponent::SdCli,
+                    WizardRuntimeStatus::Installed,
+                    path.display().to_string(),
+                );
+                self.notices.push(WizardNotice::Success(
+                    "sd-cli installation completed".into(),
+                ));
+            }
+            Some(TaskPoll::Ready(Err(error))) => {
+                self.sd_cli_task = None;
+                self.set_runtime_component(
+                    RuntimeComponent::SdCli,
+                    WizardRuntimeStatus::Failed,
+                    error.clone(),
+                );
+                self.notices.push(WizardNotice::Error(format!(
+                    "sd-cli installation failed: {error}"
+                )));
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.sd_cli_task = None;
+                let error = "The sd-cli installer disconnected unexpectedly".to_owned();
+                self.set_runtime_component(
+                    RuntimeComponent::SdCli,
+                    WizardRuntimeStatus::Failed,
+                    error.clone(),
+                );
+                self.notices.push(WizardNotice::Error(error));
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+
+        match self.llama_server_task.as_ref().map(BackgroundTask::poll) {
+            Some(TaskPoll::Ready(Ok(path))) => {
+                self.llama_server_task = None;
+                self.set_runtime_component(
+                    RuntimeComponent::LlamaServer,
+                    WizardRuntimeStatus::Installed,
+                    path.display().to_string(),
+                );
+                self.notices.push(WizardNotice::Success(
+                    "llama-server installation completed".into(),
+                ));
+            }
+            Some(TaskPoll::Ready(Err(error))) => {
+                self.llama_server_task = None;
+                self.set_runtime_component(
+                    RuntimeComponent::LlamaServer,
+                    WizardRuntimeStatus::Failed,
+                    error.clone(),
+                );
+                self.notices.push(WizardNotice::Error(format!(
+                    "llama-server installation failed: {error}"
+                )));
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.llama_server_task = None;
+                let error = "The llama-server installer disconnected unexpectedly".to_owned();
+                self.set_runtime_component(
+                    RuntimeComponent::LlamaServer,
+                    WizardRuntimeStatus::Failed,
+                    error.clone(),
+                );
+                self.notices.push(WizardNotice::Error(error));
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
+
+        match self.venv_task.as_ref().map(BackgroundTask::poll) {
+            Some(TaskPoll::Ready(results)) => {
+                self.venv_task = None;
+                for (worker, result) in results {
+                    match result {
+                        Ok(path) => self.set_venv_runtime_component(
+                            &worker,
+                            WizardRuntimeStatus::Installed,
+                            path.display().to_string(),
+                        ),
+                        Err(error) => {
+                            self.set_venv_runtime_component(
+                                &worker,
+                                WizardRuntimeStatus::Failed,
+                                error.clone(),
+                            );
+                            self.notices.push(WizardNotice::Error(format!(
+                                "Python worker environment installation failed ({worker}): {error}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(TaskPoll::Disconnected) => {
+                self.venv_task = None;
+                let error = "The Python environment installer disconnected unexpectedly".to_owned();
+                for component in self.runtime_components.iter_mut().filter(|component| {
+                    component.component == RuntimeComponent::WorkerVenv
+                        && component.status == WizardRuntimeStatus::Installing
+                }) {
+                    component.status = WizardRuntimeStatus::Failed;
+                    component.message = error.clone();
+                }
+                self.notices.push(WizardNotice::Error(error));
+            }
+            Some(TaskPoll::Pending) | None => {}
+        }
     }
 
     pub fn next(&mut self) {
@@ -288,6 +473,545 @@ impl SetupWizardState {
     pub fn consume_download_confirmation(&mut self, id: &str) -> bool {
         self.confirmations.remove(id)
     }
+
+    /// Start managed installers from the real app update loop. Constructing the
+    /// wizard and its unit tests never calls this method.
+    pub fn start_automatic_runtime_setup(
+        &mut self,
+        paths: &MeaisPaths,
+        jobs: &mut JobsState,
+        runtime: &tokio::runtime::Runtime,
+        profile: Option<&HardwareProfile>,
+    ) {
+        self.python.poll();
+        let backend = meais_core::setup::runtime_backend_for_profile(profile);
+        if !self.automatic_runtime_started {
+            let sd_cli = RuntimeDetection::from_path(meais_images::sd_cpp::detect_sd_cli_at(
+                None,
+                Some(&paths.tools()),
+            ));
+            let ffmpeg = RuntimeDetection::from_path(
+                meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools())
+                    .filter(|_| meais_dubbing::ffmpeg::discover_ffprobe(&paths.tools()).is_some()),
+            );
+            let python = self
+                .python
+                .probe
+                .as_ref()
+                .map(|probe| match &probe.status {
+                    PythonStatus::Found { path, .. } => RuntimeDetection::installed(path.clone()),
+                    PythonStatus::StoreStubOnly { .. } | PythonStatus::NotFound => {
+                        RuntimeDetection::missing().with_unavailable_reason((!cfg!(windows)).then(
+                            || {
+                                "The automatic Python installer is available on Windows only."
+                                    .to_string()
+                            },
+                        ))
+                    }
+                })
+                .unwrap_or_else(RuntimeDetection::missing);
+            let worker_venvs = SETUP_PYTHON_WORKERS
+                .into_iter()
+                .map(|worker| {
+                    (
+                        worker.to_string(),
+                        RuntimeDetection::from_path(worker_venv_python(paths.home(), worker)),
+                    )
+                })
+                .collect();
+            let llama_server = RuntimeDetection::from_path(
+                meais_core::llama_server::discover_llama_server(&paths.tools()),
+            );
+            let plan = compute_full_setup_plan(&FullSetupStatuses {
+                sd_cli,
+                ffmpeg,
+                python,
+                worker_venvs,
+                llama_server,
+            });
+            self.runtime_components = plan
+                .steps
+                .iter()
+                .filter(|step| step.managed)
+                .map(|step| WizardRuntimeComponent {
+                    component: step.component,
+                    name: step.name.clone(),
+                    worker: step.worker.clone(),
+                    status: match step.action {
+                        RuntimePlanAction::AlreadyInstalled => WizardRuntimeStatus::Installed,
+                        RuntimePlanAction::NeedsInstall => WizardRuntimeStatus::Installing,
+                        RuntimePlanAction::Unavailable => WizardRuntimeStatus::Skipped,
+                    },
+                    message: step.reason.clone().unwrap_or_else(|| match step.action {
+                        RuntimePlanAction::AlreadyInstalled => "Already installed".into(),
+                        RuntimePlanAction::NeedsInstall => "Waiting to install".into(),
+                        RuntimePlanAction::Unavailable => "Not managed by this setup".into(),
+                    }),
+                })
+                .collect();
+            self.automatic_runtime_started = true;
+            for action in automatic_runtime_actions(&plan, false) {
+                match action {
+                    AutomaticRuntimeAction::SdCli => {
+                        self.start_sd_cli_install(paths, runtime, profile)
+                    }
+                    AutomaticRuntimeAction::Ffmpeg => self.start_ffmpeg_install(paths, jobs),
+                    AutomaticRuntimeAction::LlamaServer => {
+                        self.start_llama_server_install(paths, runtime, backend)
+                    }
+                    AutomaticRuntimeAction::Python | AutomaticRuntimeAction::WorkerVenv => {}
+                }
+            }
+        }
+        if !self.automatic_python_started {
+            let missing = self.python.probe.as_ref().is_some_and(|probe| {
+                matches!(
+                    probe.status,
+                    PythonStatus::NotFound | PythonStatus::StoreStubOnly { .. }
+                )
+            });
+            let marked_for_install = self.runtime_components.iter().any(|component| {
+                component.component == RuntimeComponent::Python
+                    && component.status == WizardRuntimeStatus::Installing
+            });
+            if cfg!(windows) && missing && marked_for_install {
+                self.automatic_python_started = true;
+                match self.python.start_install() {
+                    Ok(()) => self.set_runtime_component(
+                        RuntimeComponent::Python,
+                        WizardRuntimeStatus::Installing,
+                        "Installing verified Python 3.11",
+                    ),
+                    Err(error) => self.set_runtime_component(
+                        RuntimeComponent::Python,
+                        WizardRuntimeStatus::Failed,
+                        error,
+                    ),
+                }
+            }
+        }
+        if !self.automatic_venvs_started && self.venv_task.is_none() {
+            let pending_workers = self
+                .runtime_components
+                .iter()
+                .filter(|component| {
+                    component.component == RuntimeComponent::WorkerVenv
+                        && component.status == WizardRuntimeStatus::Installing
+                })
+                .filter_map(|component| component.worker.clone())
+                .collect::<Vec<_>>();
+            if pending_workers.is_empty() {
+                self.automatic_venvs_started = true;
+            } else if self
+                .python
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.interpreter.as_ref())
+                .is_some()
+            {
+                self.start_worker_venvs_install(paths, pending_workers, backend, false);
+                self.automatic_venvs_started = true;
+            } else if !self.python.probing && self.python.probe.is_some() {
+                if !cfg!(windows) {
+                    self.set_runtime_component(
+                        RuntimeComponent::Python,
+                        WizardRuntimeStatus::Skipped,
+                        "Install Python using your operating system package manager",
+                    );
+                    for worker in pending_workers {
+                        self.set_venv_runtime_component(
+                            &worker,
+                            WizardRuntimeStatus::Skipped,
+                            "Install Python using your operating system package manager",
+                        );
+                    }
+                    self.automatic_venvs_started = true;
+                } else if self
+                    .python
+                    .install
+                    .as_ref()
+                    .is_some_and(|status| status.finished && status.error.is_some())
+                {
+                    for worker in pending_workers {
+                        self.set_venv_runtime_component(
+                            &worker,
+                            WizardRuntimeStatus::Failed,
+                            "Python installation failed",
+                        );
+                    }
+                    self.automatic_venvs_started = true;
+                }
+            }
+        }
+    }
+
+    fn start_sd_cli_install(
+        &mut self,
+        paths: &MeaisPaths,
+        runtime: &tokio::runtime::Runtime,
+        profile: Option<&HardwareProfile>,
+    ) {
+        if self.sd_cli_task.is_some()
+            || meais_images::sd_cpp::detect_sd_cli_at(None, Some(&paths.tools())).is_some()
+        {
+            return;
+        }
+        let tools = paths.tools();
+        let candidates = meais_core::setup::sd_cli_backend_candidates(profile);
+        self.sd_cli_task = Some(BackgroundTask::from_runtime(runtime, async move {
+            let mut errors = Vec::new();
+            for backend in candidates {
+                match meais_core::sd_cli::ensure_sd_cli_with_force(
+                    tools.clone(),
+                    backend,
+                    std::future::pending::<()>(),
+                    false,
+                )
+                .await
+                {
+                    Ok(path) => return Ok(path),
+                    Err(error) => errors.push(format!("{}: {error}", backend.as_str())),
+                }
+            }
+            Err(errors.join("; "))
+        }));
+        self.set_runtime_component(
+            RuntimeComponent::SdCli,
+            WizardRuntimeStatus::Installing,
+            "Installing sd-cli",
+        );
+    }
+
+    fn start_llama_server_install(
+        &mut self,
+        paths: &MeaisPaths,
+        runtime: &tokio::runtime::Runtime,
+        backend: SdCliBackend,
+    ) {
+        if self.llama_server_task.is_some()
+            || meais_core::llama_server::discover_managed_llama_server(&paths.tools()).is_some()
+        {
+            return;
+        }
+        let tools = paths.tools();
+        self.llama_server_task = Some(BackgroundTask::from_runtime(runtime, async move {
+            meais_core::llama_server::ensure_llama_server(
+                tools,
+                backend,
+                std::future::pending::<()>(),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }));
+        self.set_runtime_component(
+            RuntimeComponent::LlamaServer,
+            WizardRuntimeStatus::Installing,
+            "Installing llama-server",
+        );
+    }
+
+    fn start_worker_venvs_install(
+        &mut self,
+        paths: &MeaisPaths,
+        workers: Vec<String>,
+        backend: SdCliBackend,
+        force: bool,
+    ) {
+        if self.venv_task.is_some() || workers.is_empty() {
+            return;
+        }
+        for worker in &workers {
+            self.set_venv_runtime_component(
+                worker,
+                WizardRuntimeStatus::Installing,
+                "Installing Python worker environment",
+            );
+        }
+        let paths = paths.clone();
+        self.venv_task = Some(BackgroundTask::spawn(move || {
+            workers
+                .into_iter()
+                .map(|worker| {
+                    let result =
+                        ensure_worker_venv_with_force(&paths, &worker, backend, force, |_, _| {})
+                            .map_err(|error| error.to_string());
+                    (worker, result)
+                })
+                .collect()
+        }));
+    }
+
+    fn start_ffmpeg_install(&mut self, paths: &MeaisPaths, jobs: &mut JobsState) {
+        if jobs
+            .ffmpeg
+            .progress
+            .as_ref()
+            .is_some_and(|progress| progress.is_running())
+        {
+            return;
+        }
+        match jobs.start_ffmpeg(paths.tools()) {
+            Ok(_) => self.set_runtime_component(
+                RuntimeComponent::Ffmpeg,
+                WizardRuntimeStatus::Installing,
+                "Installing ffmpeg and ffprobe",
+            ),
+            Err(error) => self.set_runtime_component(
+                RuntimeComponent::Ffmpeg,
+                WizardRuntimeStatus::Failed,
+                error,
+            ),
+        }
+    }
+
+    pub fn retry_runtime_component(
+        &mut self,
+        component: RuntimeComponent,
+        worker: Option<String>,
+        paths: &MeaisPaths,
+        jobs: &mut JobsState,
+        runtime: &tokio::runtime::Runtime,
+        profile: Option<&HardwareProfile>,
+    ) {
+        match component {
+            RuntimeComponent::SdCli => self.start_sd_cli_install(paths, runtime, profile),
+            RuntimeComponent::Ffmpeg => self.start_ffmpeg_install(paths, jobs),
+            RuntimeComponent::LlamaServer => self.start_llama_server_install(
+                paths,
+                runtime,
+                meais_core::setup::runtime_backend_for_profile(profile),
+            ),
+            RuntimeComponent::WorkerVenv => {
+                if let Some(worker) = worker {
+                    self.start_worker_venvs_install(
+                        paths,
+                        vec![worker],
+                        meais_core::setup::runtime_backend_for_profile(profile),
+                        true,
+                    );
+                }
+            }
+            RuntimeComponent::Python if cfg!(windows) => {
+                self.automatic_python_started = true;
+                self.automatic_venvs_started = false;
+                match self.python.start_install() {
+                    Ok(()) => self.set_runtime_component(
+                        RuntimeComponent::Python,
+                        WizardRuntimeStatus::Installing,
+                        "Installing verified Python 3.11",
+                    ),
+                    Err(error) => self.set_runtime_component(
+                        RuntimeComponent::Python,
+                        WizardRuntimeStatus::Failed,
+                        error,
+                    ),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn sync_runtime_components(&mut self, paths: &MeaisPaths, jobs: &JobsState) {
+        self.python.poll();
+        if !self.automatic_runtime_started {
+            return;
+        }
+        if let Some(path) = meais_images::sd_cpp::detect_sd_cli_at(None, Some(&paths.tools())) {
+            self.set_runtime_component(
+                RuntimeComponent::SdCli,
+                WizardRuntimeStatus::Installed,
+                path.display().to_string(),
+            );
+        }
+        if let Some(path) = meais_dubbing::ffmpeg::discover_ffmpeg(&paths.tools())
+            .filter(|_| meais_dubbing::ffmpeg::discover_ffprobe(&paths.tools()).is_some())
+        {
+            self.ffmpeg_path = Some(path.clone());
+            self.set_runtime_component(
+                RuntimeComponent::Ffmpeg,
+                WizardRuntimeStatus::Installed,
+                path.display().to_string(),
+            );
+        } else if let Some(progress) = &jobs.ffmpeg.progress {
+            match progress.status {
+                JobStatus::Running | JobStatus::Queued => self.set_runtime_component(
+                    RuntimeComponent::Ffmpeg,
+                    WizardRuntimeStatus::Installing,
+                    progress.step.clone(),
+                ),
+                JobStatus::Failed | JobStatus::Cancelled => self.set_runtime_component(
+                    RuntimeComponent::Ffmpeg,
+                    WizardRuntimeStatus::Failed,
+                    progress.step.clone(),
+                ),
+                JobStatus::Completed => self.set_runtime_component(
+                    RuntimeComponent::Ffmpeg,
+                    WizardRuntimeStatus::Failed,
+                    "The installer completed without discoverable ffmpeg and ffprobe",
+                ),
+            }
+        }
+        if self.llama_server_task.is_none() {
+            if let Some(path) = meais_core::llama_server::discover_llama_server(&paths.tools()) {
+                self.set_runtime_component(
+                    RuntimeComponent::LlamaServer,
+                    WizardRuntimeStatus::Installed,
+                    path.display().to_string(),
+                );
+            }
+        }
+        match self.python.install.clone() {
+            Some(status) if !status.finished => self.set_runtime_component(
+                RuntimeComponent::Python,
+                WizardRuntimeStatus::Installing,
+                status.step.label(),
+            ),
+            Some(status) if status.error.is_some() => self.set_runtime_component(
+                RuntimeComponent::Python,
+                WizardRuntimeStatus::Failed,
+                status
+                    .error
+                    .unwrap_or_else(|| "Python installation failed".into()),
+            ),
+            _ => {
+                if let Some(probe) = &self.python.probe {
+                    match &probe.status {
+                        PythonStatus::Found { path, .. } => self.set_runtime_component(
+                            RuntimeComponent::Python,
+                            WizardRuntimeStatus::Installed,
+                            path.display().to_string(),
+                        ),
+                        PythonStatus::NotFound | PythonStatus::StoreStubOnly { .. } => {
+                            if !cfg!(windows) {
+                                self.set_runtime_component(
+                                    RuntimeComponent::Python,
+                                    WizardRuntimeStatus::Skipped,
+                                    "Install Python using your operating system package manager",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts the full first-run setup from the app update loop only.
+    pub fn begin_automatic_provisioning(&mut self) -> bool {
+        self.should_show()
+    }
+
+    /// Uses the same verified job path as manual buttons, without network work in `new`.
+    pub fn queue_missing_full_models(&mut self, jobs: &mut JobsState) {
+        if !self.begin_automatic_provisioning() {
+            return;
+        }
+        let queued = self
+            .pending_model_downloads
+            .iter()
+            .map(|(model_id, _)| model_id.clone())
+            .chain(self.automatic_models_queued.iter().cloned())
+            .chain(
+                jobs.pending_downloads
+                    .iter()
+                    .map(|job| job.model_id.clone()),
+            )
+            .chain(
+                jobs.downloads
+                    .values()
+                    // Plan refresh after the last file is asynchronous. Keep
+                    // terminal manual jobs from requeueing stale entries too.
+                    .map(|download| download.job.model_id.clone()),
+            )
+            .collect::<std::collections::BTreeSet<_>>();
+        let ids = meais_core::full_setup::pending_full_model_ids(&self.full_models, &queued)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for id in ids {
+            let Some(model) = self
+                .full_models
+                .models()
+                .find(|model| model.id == id)
+                .and_then(|model| model.download_plan.clone())
+            else {
+                continue;
+            };
+            match queue_model_plan(model, jobs) {
+                Ok(_) => {
+                    self.automatic_models_queued.insert(id);
+                }
+                // A partial enqueue leaves its jobs in the shared queue; do not
+                // enqueue the same prefix again on the next frame or toast every
+                // frame after a queue error. Existing jobs still expose Retry.
+                Err(error) => {
+                    self.automatic_models_queued.insert(id);
+                    self.notices.push(WizardNotice::Error(error));
+                }
+            }
+        }
+    }
+
+    fn set_runtime_component(
+        &mut self,
+        component: RuntimeComponent,
+        status: WizardRuntimeStatus,
+        message: impl Into<String>,
+    ) {
+        if let Some(component) = self
+            .runtime_components
+            .iter_mut()
+            .find(|candidate| candidate.component == component && candidate.worker.is_none())
+        {
+            component.status = status;
+            component.message = message.into();
+        }
+    }
+
+    fn set_venv_runtime_component(
+        &mut self,
+        worker: &str,
+        status: WizardRuntimeStatus,
+        message: impl Into<String>,
+    ) {
+        if let Some(component) = self.runtime_components.iter_mut().find(|candidate| {
+            candidate.component == RuntimeComponent::WorkerVenv
+                && candidate.worker.as_deref() == Some(worker)
+        }) {
+            component.status = status;
+            component.message = message.into();
+        }
+    }
+}
+
+fn automatic_runtime_actions(
+    plan: &FullSetupPlan,
+    already_started: bool,
+) -> Vec<AutomaticRuntimeAction> {
+    if already_started {
+        return Vec::new();
+    }
+    [
+        (RuntimeComponent::SdCli, AutomaticRuntimeAction::SdCli),
+        (RuntimeComponent::Ffmpeg, AutomaticRuntimeAction::Ffmpeg),
+        (RuntimeComponent::Python, AutomaticRuntimeAction::Python),
+        (
+            RuntimeComponent::WorkerVenv,
+            AutomaticRuntimeAction::WorkerVenv,
+        ),
+        (
+            RuntimeComponent::LlamaServer,
+            AutomaticRuntimeAction::LlamaServer,
+        ),
+    ]
+    .into_iter()
+    .filter(|(component, _)| {
+        plan.steps.iter().any(|step| {
+            step.component == *component && step.action == RuntimePlanAction::NeedsInstall
+        })
+    })
+    .map(|(_, action)| action)
+    .collect()
 }
 
 impl AppState {
@@ -542,6 +1266,223 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let paths = MeaisPaths::from_home(directory.path());
         (directory, paths)
+    }
+
+    #[test]
+    fn automatic_model_queue_uses_verified_plan_and_is_idempotent_without_downloading() {
+        let (_directory, paths) = paths();
+        let hardware = HardwareSnapshot {
+            profile: None,
+            error: Some("probe unavailable".into()),
+        };
+        let mut wizard = SetupWizardState::new(&paths, &hardware);
+        let plan = meais_core::setup::SetupModelPlan {
+            id: "injected-companion".into(),
+            purpose: "Test only".into(),
+            installed: false,
+            size_bytes: Some(4),
+            download_available: true,
+            download_error: None,
+            files: vec![meais_core::setup::SetupDownloadFile {
+                path: "model.bin".into(),
+                destination: paths.models().join("injected-companion/model.bin"),
+                url: "injected://never-contacted".into(),
+                sha256: "injected-not-a-network-test".into(),
+                size_bytes: 4,
+                p2p_fallback: None,
+            }],
+        };
+        let injected_files = plan.files.clone();
+        wizard
+            .full_models
+            .auxiliary
+            .push(meais_core::full_setup::FullModelPlanEntry {
+                id: plan.id.clone(),
+                group: meais_core::full_setup::ModelGroup::Auxiliary,
+                purpose: plan.purpose.clone(),
+                installed: false,
+                size_bytes: plan.size_bytes,
+                download_available: true,
+                error: None,
+                download_plan: Some(plan),
+                files: injected_files,
+            });
+        let mut jobs = JobsState::default();
+        wizard.queue_missing_full_models(&mut jobs);
+        assert_eq!(jobs.pending_downloads.len(), 1);
+        assert_eq!(jobs.downloads.len(), 1);
+        wizard.queue_missing_full_models(&mut jobs);
+        assert_eq!(jobs.pending_downloads.len(), 1);
+        assert_eq!(jobs.downloads.len(), 1);
+
+        jobs.pending_downloads.clear();
+        for download in jobs.downloads.values_mut() {
+            download.progress.status = crate::ui::JobStatus::Completed;
+        }
+        wizard.automatic_models_queued.clear(); // Model Manager has no automatic marker.
+        wizard.queue_missing_full_models(&mut jobs);
+        assert!(
+            jobs.pending_downloads.is_empty(),
+            "a completed manual job guards the still-stale installation metadata"
+        );
+
+        jobs.downloads.clear();
+        wizard
+            .automatic_models_queued
+            .insert("injected-companion".into());
+        wizard.queue_missing_full_models(&mut jobs);
+        assert!(
+            jobs.pending_downloads.is_empty(),
+            "a finished model is not requeued from stale installation metadata"
+        );
+    }
+
+    #[test]
+    fn skipped_setup_never_queues_full_models() {
+        let (_directory, paths) = paths();
+        let hardware = HardwareSnapshot {
+            profile: None,
+            error: None,
+        };
+        let mut wizard = SetupWizardState::new(&paths, &hardware);
+        wizard
+            .full_models
+            .auxiliary
+            .push(meais_core::full_setup::FullModelPlanEntry {
+                id: "injected-after-skip".into(),
+                group: meais_core::full_setup::ModelGroup::Auxiliary,
+                purpose: "offline skip fixture".into(),
+                installed: false,
+                size_bytes: Some(1),
+                download_available: true,
+                error: None,
+                download_plan: Some(SetupModelPlan {
+                    id: "injected-after-skip".into(),
+                    purpose: "offline skip fixture".into(),
+                    installed: false,
+                    size_bytes: Some(1),
+                    download_available: true,
+                    download_error: None,
+                    files: vec![meais_core::setup::SetupDownloadFile {
+                        path: "model.bin".into(),
+                        destination: paths.models().join("injected-after-skip/model.bin"),
+                        url: "injected://never-contacted".into(),
+                        sha256: "ab".repeat(32),
+                        size_bytes: 1,
+                        p2p_fallback: None,
+                    }],
+                }),
+                files: Vec::new(),
+            });
+        // `files` is the pure selector's duplicate-safe view of the same plan.
+        wizard.full_models.auxiliary[0].files = wizard.full_models.auxiliary[0]
+            .download_plan
+            .as_ref()
+            .expect("injected plan")
+            .files
+            .clone();
+        wizard.marker = Some(SetupMarker::new(SetupOutcome::Skipped));
+        let mut jobs = JobsState::default();
+        wizard.queue_missing_full_models(&mut jobs);
+        assert!(jobs.pending_downloads.is_empty());
+        assert!(jobs.downloads.is_empty());
+        assert!(wizard.automatic_models_queued.is_empty());
+    }
+
+    #[test]
+    fn automatic_runtime_actions_are_ordered_and_idempotent_without_starting_work() {
+        let plan = compute_full_setup_plan(&FullSetupStatuses {
+            worker_venvs: SETUP_PYTHON_WORKERS
+                .into_iter()
+                .map(|worker| (worker.to_string(), RuntimeDetection::missing()))
+                .collect(),
+            ..FullSetupStatuses::default()
+        });
+        assert_eq!(
+            automatic_runtime_actions(&plan, false),
+            vec![
+                AutomaticRuntimeAction::SdCli,
+                AutomaticRuntimeAction::Ffmpeg,
+                AutomaticRuntimeAction::Python,
+                AutomaticRuntimeAction::WorkerVenv,
+                AutomaticRuntimeAction::LlamaServer,
+            ]
+        );
+        assert!(automatic_runtime_actions(&plan, true).is_empty());
+
+        let installed = RuntimeDetection::installed(PathBuf::from("/tool"));
+        let plan = compute_full_setup_plan(&FullSetupStatuses {
+            sd_cli: installed.clone(),
+            ffmpeg: installed.clone(),
+            python: installed.clone(),
+            llama_server: installed.clone(),
+            worker_venvs: SETUP_PYTHON_WORKERS
+                .into_iter()
+                .map(|worker| (worker.to_string(), installed.clone()))
+                .collect(),
+        });
+        assert!(automatic_runtime_actions(&plan, false).is_empty());
+    }
+
+    #[test]
+    fn runtime_component_updates_keep_worker_venvs_separate() {
+        let (_directory, paths) = paths();
+        let hardware = HardwareSnapshot {
+            profile: None,
+            error: None,
+        };
+        let mut wizard = SetupWizardState::new(&paths, &hardware);
+        wizard.runtime_components = vec![
+            WizardRuntimeComponent {
+                component: RuntimeComponent::WorkerVenv,
+                name: "Python worker venv: images".into(),
+                worker: Some("images".into()),
+                status: WizardRuntimeStatus::Installing,
+                message: String::new(),
+            },
+            WizardRuntimeComponent {
+                component: RuntimeComponent::WorkerVenv,
+                name: "Python worker venv: tts".into(),
+                worker: Some("tts".into()),
+                status: WizardRuntimeStatus::Installing,
+                message: String::new(),
+            },
+            WizardRuntimeComponent {
+                component: RuntimeComponent::LlamaServer,
+                name: "llama-server".into(),
+                worker: None,
+                status: WizardRuntimeStatus::Installing,
+                message: String::new(),
+            },
+        ];
+        wizard.set_venv_runtime_component(
+            "tts",
+            WizardRuntimeStatus::Installed,
+            "/venv/tts/bin/python",
+        );
+        assert_eq!(
+            wizard.runtime_components[0].status,
+            WizardRuntimeStatus::Installing
+        );
+        assert_eq!(
+            wizard.runtime_components[1].status,
+            WizardRuntimeStatus::Installed
+        );
+        assert!(wizard.llama_server_task.is_none());
+        assert!(wizard.venv_task.is_none());
+    }
+
+    #[test]
+    fn constructing_the_wizard_does_not_start_runtime_network_work() {
+        let (_directory, paths) = paths();
+        let hardware = HardwareSnapshot {
+            profile: None,
+            error: None,
+        };
+        let wizard = SetupWizardState::new(&paths, &hardware);
+        assert!(!wizard.automatic_runtime_started);
+        assert!(wizard.sd_cli_task.is_none());
+        assert!(wizard.runtime_components.is_empty());
     }
 
     #[test]

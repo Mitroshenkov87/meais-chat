@@ -444,7 +444,15 @@ impl SuiteMirror {
                 file_path
             )),
             SuiteMirrorKind::P2p => None,
+            // A URL mirror is a direct file, or—when accompanied by a pinned
+            // revision—a base URL for the descriptor's validated relative path.
+            // The revision records provenance only; unlike HF/ModelScope, it
+            // must not be interpolated into an already-resolved GitHub URL.
             SuiteMirrorKind::Url if revision.is_empty() => Some(self.reference.clone()),
+            SuiteMirrorKind::Url => Some(format!(
+                "{}/{file_path}",
+                self.reference.trim_end_matches('/')
+            )),
             _ => None,
         }
     }
@@ -595,6 +603,20 @@ mod tests {
         assert_eq!(
             pinned.download_url("config.json").as_deref(),
             Some("https://www.modelscope.cn/models/example/test-model/resolve/v1/config.json")
+        );
+    }
+
+    #[test]
+    fn pinned_url_base_mirrors_do_not_need_a_network_tree_lookup() {
+        let mirror = SuiteMirror {
+            kind: SuiteMirrorKind::Url,
+            reference: "https://github.com/example/assets/raw/47534e27/models/detector/".into(),
+            revision: Some("47534e27".into()),
+            path: None,
+        };
+        assert_eq!(
+            mirror.download_url("detector.onnx").as_deref(),
+            Some("https://github.com/example/assets/raw/47534e27/models/detector/detector.onnx")
         );
     }
 

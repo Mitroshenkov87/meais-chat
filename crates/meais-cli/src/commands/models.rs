@@ -18,8 +18,19 @@ pub struct ModelsArgs {
 #[derive(Debug, Subcommand)]
 enum ModelsCommand {
     List,
-    Verify { model_id: String },
+    Verify {
+        model_id: String,
+    },
     Paths,
+    /// Create or repair the managed Python worker virtual environments (images, tts, dubbing).
+    Venvs {
+        /// Restrict installation to one worker environment (images, tts, or dubbing).
+        #[arg(long)]
+        worker: Option<String>,
+        /// Re-run dependency installation even when the venv already exists.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 pub async fn run(args: ModelsArgs, paths: &MeaisPaths, json_output: bool) -> Result<()> {
@@ -69,6 +80,10 @@ pub async fn run(args: ModelsArgs, paths: &MeaisPaths, json_output: bool) -> Res
         }
         ModelsCommand::Verify { model_id } => verify(paths, model_id, json_output).await,
         ModelsCommand::Paths => print_paths(paths, json_output),
+        ModelsCommand::Venvs { worker, force } => {
+            crate::commands::setup::run_worker_venvs_command(paths, worker, force, json_output)
+                .await
+        }
     }
 }
 
@@ -140,4 +155,37 @@ pub fn paths_value(paths: &MeaisPaths) -> serde_json::Value {
         "state": paths.state(),
         "gpu_lock": paths.gpu_lock_file(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn models_venvs_subcommand_parses_worker_and_force() {
+        #[derive(Debug, Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            command: ModelsCommand,
+        }
+
+        let parsed = Harness::try_parse_from(["models", "venvs"]).expect("default venvs");
+        assert!(matches!(
+            parsed.command,
+            ModelsCommand::Venvs {
+                worker: None,
+                force: false
+            }
+        ));
+        let parsed = Harness::try_parse_from(["models", "venvs", "--worker", "dubbing", "--force"])
+            .expect("filtered venvs");
+        assert!(matches!(
+            parsed.command,
+            ModelsCommand::Venvs {
+                worker: Some(ref worker),
+                force: true
+            } if worker == "dubbing"
+        ));
+    }
 }

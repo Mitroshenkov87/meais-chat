@@ -689,7 +689,7 @@ where
 fn supports_worker_venv_discovery(worker: &str) -> bool {
     matches!(
         normalize_python_worker_name(worker).as_str(),
-        "books" | "books_tts" | "tts" | "dubbing" | "dubbing_tts"
+        "books" | "books_tts" | "tts" | "dubbing" | "dubbing_tts" | "images"
     )
 }
 

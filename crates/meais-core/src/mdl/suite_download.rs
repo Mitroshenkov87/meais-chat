@@ -224,6 +224,17 @@ pub fn resolve_hf_remote_path(
         return Ok(entry.path.clone());
     }
 
+    let plain = entries.iter().find(|entry| {
+        entry.path == file.path && entry.size == file.size && entry.lfs_oid.is_none()
+    });
+    // A declared root path is not a fallback guess. Prefer it when its remote
+    // size matches, even if another variant has the same unhashed size. The
+    // download queue still verifies the descriptor's SHA-256.
+    if let Some(entry) = plain {
+        validate_relative_path(&entry.path).map_err(|error| error.to_string())?;
+        return Ok(entry.path.clone());
+    }
+
     let plain_matches = entries
         .iter()
         .filter(|entry| entry.size == file.size && entry.lfs_oid.is_none())
@@ -451,7 +462,7 @@ mod tests {
         let entries = vec![
             SuiteRemoteFile {
                 path: file().path,
-                size: 100,
+                size: 400,
                 lfs_oid: None,
             },
             SuiteRemoteFile {
@@ -463,6 +474,26 @@ mod tests {
         assert_eq!(
             resolve_hf_remote_path(&file(), None, &entries).as_deref(),
             Ok("fp8/transformer/weights.safetensors")
+        );
+    }
+
+    #[test]
+    fn matching_declared_plain_path_wins_over_an_ambiguous_variant() {
+        let entries = vec![
+            SuiteRemoteFile {
+                path: file().path,
+                size: 100,
+                lfs_oid: None,
+            },
+            SuiteRemoteFile {
+                path: "voice/weights.safetensors".into(),
+                size: 100,
+                lfs_oid: None,
+            },
+        ];
+        assert_eq!(
+            resolve_hf_remote_path(&file(), None, &entries).as_deref(),
+            Ok(file().path.as_str())
         );
     }
 

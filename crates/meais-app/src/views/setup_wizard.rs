@@ -2,7 +2,7 @@ use egui::{ComboBox, RichText, ScrollArea, Vec2};
 use uuid::Uuid;
 
 use crate::i18n::{message, t, Language};
-use crate::setup_wizard::{WizardExample, WizardStep};
+use crate::setup_wizard::{WizardExample, WizardRuntimeStatus, WizardStep};
 use crate::state::AppState;
 use crate::theme::{
     nested_panel_frame, page_header, primary_button, secondary_button, section_header, show_card,
@@ -10,6 +10,7 @@ use crate::theme::{
 };
 use crate::ui::job_progress_card;
 use crate::views::format_bytes;
+use meais_core::full_setup::RuntimeComponent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WizardUiAction {
@@ -25,6 +26,7 @@ pub enum WizardUiAction {
     CancelDownload(Uuid),
     CancelFfmpeg,
     Example(WizardExample),
+    RetryRuntime(meais_core::full_setup::RuntimeComponent, Option<String>),
 }
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, opacity: f32) -> Vec<WizardUiAction> {
@@ -177,6 +179,50 @@ fn gpu_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiActio
         ui.add_space(SPACE_2);
         python_status(ui, state, actions);
     }
+    if !state.wizard.runtime_components.is_empty() {
+        ui.add_space(SPACE_2);
+        show_card(ui, |ui| {
+            section_header(
+                ui,
+                tr("Runtime components"),
+                Some(tr("Missing managed runtimes install automatically")),
+            );
+            for component in &state.wizard.runtime_components {
+                ui.horizontal_wrapped(|ui| {
+                    let title = if component.component == RuntimeComponent::WorkerVenv {
+                        format!(
+                            "{} · {}",
+                            tr("Python worker environment"),
+                            component.worker.as_deref().unwrap_or(&component.name)
+                        )
+                    } else {
+                        component.name.clone()
+                    };
+                    ui.label(RichText::new(title).strong());
+                    let (status, color) = match component.status {
+                        WizardRuntimeStatus::Installed => (tr("Installed"), SUCCESS),
+                        WizardRuntimeStatus::Installing => {
+                            ui.spinner();
+                            (tr("Installing"), TEXT_SECONDARY)
+                        }
+                        WizardRuntimeStatus::Skipped => (tr("Skipped"), WARNING),
+                        WizardRuntimeStatus::Failed => (tr("Failed"), ERROR),
+                    };
+                    ui.colored_label(color, status);
+                });
+                ui.label(message(language, &component.message));
+                if component.status == WizardRuntimeStatus::Failed
+                    && secondary_button(ui, tr("Retry")).clicked()
+                {
+                    actions.push(WizardUiAction::RetryRuntime(
+                        component.component,
+                        component.worker.clone(),
+                    ));
+                }
+                ui.add_space(SPACE_2);
+            }
+        });
+    }
 }
 
 fn python_status(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiAction>) {
@@ -315,17 +361,77 @@ fn recommendations_step(ui: &mut egui::Ui, state: &AppState) {
     });
 }
 
+fn model_download_progress(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiAction>) {
+    if state.wizard.full_models.primary.is_empty() {
+        return;
+    }
+    let language = state.settings.language;
+    let tr: fn(&'static str) -> &'static str = match language {
+        Language::English => |text| text,
+        Language::Russian => |text| t(Language::Russian, text),
+    };
+    show_card(ui, |ui| {
+        section_header(
+            ui,
+            tr("Models for every tab"),
+            Some(tr("All companion models install automatically; hardware selects only the primary Chat and Canvas presets.")),
+        );
+        for models in [
+            &state.wizard.full_models.primary,
+            &state.wizard.full_models.auxiliary,
+        ] {
+            for model in models {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&model.id).strong());
+                    ui.label(message(language, &model.purpose));
+                    let (status, color) = if model.installed {
+                        (tr("Installed"), SUCCESS)
+                    } else if !model.download_available {
+                        (tr("Unavailable"), ERROR)
+                    } else if state.wizard.automatic_models_queued.contains(&model.id) {
+                        (tr("Downloading or queued"), TEXT_SECONDARY)
+                    } else {
+                        (tr("Preparing download"), WARNING)
+                    };
+                    ui.colored_label(color, status);
+                    ui.label(
+                        model
+                            .size_bytes
+                            .map(format_bytes)
+                            .unwrap_or_else(|| tr("Size unknown").into()),
+                    );
+                });
+                if let Some(error) = &model.error {
+                    ui.label(message(language, error));
+                }
+                for download in state
+                    .jobs
+                    .downloads
+                    .values()
+                    .filter(|job| job.job.model_id == model.id)
+                {
+                    if job_progress_card(ui, language, &download.progress, state.reduce_motion()) {
+                        actions.push(WizardUiAction::CancelDownload(download.job.id));
+                    }
+                }
+            }
+        }
+    });
+    ui.add_space(SPACE_2);
+}
+
 fn downloads_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiAction>) {
     let language = state.settings.language;
     let tr = |text| t(language, text);
     page_header(
         ui,
         tr("Downloads"),
-        Some(tr("Nothing downloads until you press Download. Every transfer is cancellable, and Skip is always available.")),
+        Some(tr("First-run setup downloads all required primary and companion models. Every transfer is verified and cancellable.")),
     );
     if state.wizard.plan_loading {
         ui.spinner();
     }
+    model_download_progress(ui, state, actions);
     for model in &state.wizard.models {
         show_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {

@@ -69,6 +69,83 @@ impl Command {
     }
 }
 
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    use crate::commands::setup::{SetupArgs, SetupCommand};
+    use meais_core::sd_cli::SdCliBackend;
+
+    fn setup_args(arguments: &[&str]) -> SetupArgs {
+        let cli =
+            Cli::try_parse_from(std::iter::once("meais").chain(arguments.iter().copied())).unwrap();
+        match cli.command {
+            Command::Setup(args) => args,
+            _ => panic!("expected setup command"),
+        }
+    }
+
+    #[test]
+    fn bare_setup_runs_full_install() {
+        let args = setup_args(&["setup"]);
+        assert!(args.command.is_none());
+        assert!(!args.dry_run);
+    }
+
+    #[test]
+    fn setup_install_and_dry_run_are_supported() {
+        let args = setup_args(&["setup", "install"]);
+        assert!(matches!(
+            args.command,
+            Some(SetupCommand::Install { dry_run: false })
+        ));
+        let args = setup_args(&["setup", "install", "--dry-run"]);
+        assert!(matches!(
+            args.command,
+            Some(SetupCommand::Install { dry_run: true })
+        ));
+        let args = setup_args(&["setup", "--dry-run"]);
+        assert!(args.command.is_none());
+        assert!(args.dry_run);
+    }
+
+    #[test]
+    fn existing_setup_subcommands_still_parse() {
+        assert!(matches!(
+            setup_args(&["setup", "plan"]).command,
+            Some(SetupCommand::Plan)
+        ));
+        assert!(matches!(
+            setup_args(&["setup", "sd-cli"]).command,
+            Some(SetupCommand::SdCli {
+                backend: SdCliBackend::Vulkan,
+                force: false
+            })
+        ));
+        assert!(matches!(
+            setup_args(&["setup", "status"]).command,
+            Some(SetupCommand::Status)
+        ));
+        assert!(matches!(
+            setup_args(&["setup", "reset"]).command,
+            Some(SetupCommand::Reset)
+        ));
+        assert!(matches!(
+            setup_args(&["setup", "llama-server"]).command,
+            Some(SetupCommand::LlamaServer {
+                backend: None,
+                force: false
+            })
+        ));
+        assert!(matches!(
+            setup_args(&["setup", "llama-server", "--backend", "cuda12", "--force"]).command,
+            Some(SetupCommand::LlamaServer {
+                backend: Some(SdCliBackend::Cuda12),
+                force: true
+            })
+        ));
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
