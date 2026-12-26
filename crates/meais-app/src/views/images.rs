@@ -146,7 +146,7 @@ pub fn show_lora_studio(
     match state.lora_studio_tab {
         LoraStudioTab::Image => {
             state.ensure_lora_studio_storage_for_mode(paths);
-            if let Some(job) = state.poll_personal_lora_training(paths) {
+            if let Some(job) = state.poll_individual_lora_training(paths) {
                 jobs.start_lora(job);
             }
             let mut action = None;
@@ -188,7 +188,7 @@ pub fn show_lora_studio(
                     }
                     LoraStudioAction::StartTraining => {
                         if let Some(job) =
-                            state.start_personal_lora_training(paths, runtime, manual_settings)
+                            state.start_individual_lora_training(paths, runtime, manual_settings)
                         {
                             jobs.start_lora(job);
                         }
@@ -825,7 +825,7 @@ fn lora_studio(
     show_card(ui, |ui| {
         section_header(
             ui,
-            tr("Personal LoRA"),
+            tr("Individual LoRA"),
             Some(tr("Name, images and quality — the rest is automatic")),
         );
         ui.horizontal_wrapped(|ui| {
@@ -1037,11 +1037,8 @@ fn lora_studio(
                                 .clicked()
                             {
                                 state.training.adult_context = context;
-                                state.training.content_rating = if context.is_sexual() {
-                                    meais_images::forge::ContentRating::Nsfw
-                                } else {
-                                    meais_images::forge::ContentRating::Sfw
-                                };
+                                state.training.content_rating =
+                                    state.training.resolved_content_rating();
                             }
                         }
                     });
@@ -1091,6 +1088,19 @@ fn lora_studio(
                                 }
                             }
                         });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut state.auto_dataset.blur_filter_enabled,
+                        tr("Filter blurry images"),
+                    );
+                    if state.auto_dataset.blur_filter_enabled {
+                        ui.label(RichText::new(tr("Blur threshold")).color(TEXT_PRIMARY));
+                        ui.add(
+                            egui::Slider::new(&mut state.auto_dataset.blur_threshold, 10.0..=400.0)
+                                .fixed_decimals(0),
+                        );
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     let can_prepare = !state.auto_dataset_running()

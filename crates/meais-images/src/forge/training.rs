@@ -280,6 +280,26 @@ impl LoraTrainingConfig {
             .unwrap_or(DEFAULT_TRAINING_RESOLUTION)
     }
 
+    pub fn resolved_content_rating(&self) -> crate::forge::ContentRating {
+        use crate::forge::catalog::{lora_content_rating, ContentRating};
+        let underlay_nsfw = self.base_lora_path.as_ref().is_some_and(|path| {
+            !path.as_os_str().is_empty() && lora_content_rating(path) == ContentRating::Nsfw
+        });
+        let source_nsfw = !self.source_lora.as_os_str().is_empty()
+            && lora_content_rating(&self.source_lora) == ContentRating::Nsfw;
+        if self.content_rating == ContentRating::Nsfw
+            || self.nsfw_enabled
+            || self.adult_context.is_sexual()
+            || self.mode == LoraTrainingMode::MakeUncensored
+            || underlay_nsfw
+            || source_nsfw
+        {
+            ContentRating::Nsfw
+        } else {
+            ContentRating::Sfw
+        }
+    }
+
     fn effective_adult_context(&self) -> AdultContext {
         if self.mode == LoraTrainingMode::MakeUncensored {
             AdultContext::Sexual
