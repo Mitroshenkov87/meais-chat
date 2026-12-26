@@ -124,8 +124,9 @@ impl CanvasWorkerBridge {
 
     pub fn worker_request(&self, job: &CanvasJobSpec) -> Result<WorkerRequest> {
         job.validate()?;
-        let mut input = serde_json::to_value(job)?;
-        let mut parameters = job.parameters.clone();
+        let expanded = job.with_expanded_lora_aliases();
+        let mut input = serde_json::to_value(&expanded)?;
+        let mut parameters = expanded.parameters.clone();
         let explicit_output_path = parameters
             .get("output_path")
             .and_then(Value::as_str)
@@ -320,7 +321,8 @@ impl CanvasWorkerBridge {
             })?;
         }
         let vram_mb = sd_cpp_vram_mb(job, self.vram_mb);
-        let plan = build_sd_cpp_plan(job, model_path.clone(), process_output_path, vram_mb);
+        let expanded = job.with_expanded_lora_aliases();
+        let plan = build_sd_cpp_plan(&expanded, model_path.clone(), process_output_path, vram_mb);
         let gpu_guard = tokio::select! {
             _ = cancellation.cancelled() => return Err(ImagesError::Cancelled),
             guard = self.gpu_lock.acquire(
@@ -879,6 +881,30 @@ mod tests {
             .worker_request(&nsfw_job)
             .expect("NSFW worker request");
         assert_eq!(request.input["nsfw_enabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn outbound_worker_prompt_expands_aliases_without_mutating_the_editor() {
+        use crate::canvas::spec::LoraStackEntry;
+        let mut job = CanvasJobSpec::new("Portrait @anna, me@anna.com");
+        job.loras = vec![LoraStackEntry {
+            model_id: "anna-model".into(),
+            strength: 1.0,
+            trigger_word: Some("ann4".into()),
+            alias: "anna".into(),
+            ..LoraStackEntry::new("anna-model", 1.0)
+        }];
+        let request = bridge(30.0).worker_request(&job).expect("worker request");
+        assert_eq!(request.input["prompt"], "Portrait ann4, me@anna.com");
+        assert_eq!(job.prompt, "Portrait @anna, me@anna.com");
+        let expanded = job.with_expanded_lora_aliases();
+        let plan = build_sd_cpp_plan(
+            &expanded,
+            PathBuf::from("z-image.gguf"),
+            PathBuf::from("out.png"),
+            1024,
+        );
+        assert_eq!(plan.prompt, "Portrait ann4, me@anna.com");
     }
 
     #[test]

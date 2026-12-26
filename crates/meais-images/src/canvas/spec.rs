@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::canvas::aliases::{expand_lora_aliases, CanvasLoraAlias};
 use meais_core::mdl::types::validate_model_id;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -126,6 +127,8 @@ pub struct LoraStackEntry {
     pub verified_record_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_word: Option<String>,
+    #[serde(default)]
+    pub alias: String,
 }
 
 impl LoraStackEntry {
@@ -135,6 +138,7 @@ impl LoraStackEntry {
             strength,
             verified_record_path: None,
             trigger_word: None,
+            alias: String::new(),
         }
     }
 
@@ -235,6 +239,10 @@ pub struct CanvasJobSpec {
     pub base_lora_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_lora_scale: Option<f32>,
+    #[serde(default)]
+    pub base_lora_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_lora_trigger: Option<String>,
     pub source_image: Option<PathBuf>,
     pub source_dimensions: Option<ImageSize>,
     pub mask_image: Option<PathBuf>,
@@ -266,6 +274,8 @@ impl Default for CanvasJobSpec {
             lora_scale: None,
             base_lora_path: None,
             base_lora_scale: None,
+            base_lora_alias: String::new(),
+            base_lora_trigger: None,
             source_image: None,
             source_dimensions: None,
             mask_image: None,
@@ -282,6 +292,37 @@ impl Default for CanvasJobSpec {
 }
 
 impl CanvasJobSpec {
+    /// Expand aliases in the outbound clone, leaving the editable prompt intact.
+    pub fn with_expanded_lora_aliases(&self) -> Self {
+        let mut expanded = self.clone();
+        let mut aliases = self
+            .loras
+            .iter()
+            .map(|lora| {
+                CanvasLoraAlias::new(
+                    &lora.alias,
+                    lora.trigger_word.as_deref().unwrap_or(&lora.model_id),
+                )
+            })
+            .collect::<Vec<_>>();
+        if self.base_lora_path.is_some() && !self.base_lora_alias.is_empty() {
+            aliases.push(CanvasLoraAlias::new(
+                &self.base_lora_alias,
+                self.base_lora_trigger
+                    .as_deref()
+                    .unwrap_or("compact-nsfw-base"),
+            ));
+        }
+        expanded.prompt = expand_lora_aliases(&self.prompt, &aliases);
+        if let Some(prompt) = expanded.parameters.get("prompt").and_then(Value::as_str) {
+            let prompt = expand_lora_aliases(prompt, &aliases);
+            expanded
+                .parameters
+                .insert("prompt".into(), Value::String(prompt));
+        }
+        expanded
+    }
+
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             prompt: prompt.into(),
@@ -552,6 +593,56 @@ mod tests {
         assert!(!job.metadata);
         assert!(!job.nsfw_enabled);
         assert_eq!(job.seed_display(), job.seed.to_string());
+    }
+
+    #[test]
+    fn outbound_job_expands_lora_and_base_underlay_aliases() {
+        use super::LoraStackEntry;
+        let mut job = CanvasJobSpec::new("Портрет @anna, @maraquia light, me@anna.com");
+        job.loras = vec![
+            LoraStackEntry {
+                model_id: "anna".into(),
+                strength: 1.0,
+                trigger_word: Some("ann4".into()),
+                alias: "anna".into(),
+                ..LoraStackEntry::new("anna", 1.0)
+            },
+            LoraStackEntry {
+                model_id: "maraquia".into(),
+                strength: 0.8,
+                trigger_word: Some("maraquia_style".into()),
+                alias: "maraquia".into(),
+                ..LoraStackEntry::new("maraquia", 0.8)
+            },
+        ];
+        job.base_lora_path = Some(PathBuf::from("underlay.safetensors"));
+        job.base_lora_alias = "underlay".into();
+        job.base_lora_trigger = Some("base style".into());
+        job.parameters.insert(
+            "prompt".into(),
+            serde_json::Value::String("@anna @underlay".into()),
+        );
+        let expanded = job.with_expanded_lora_aliases();
+        assert_eq!(
+            expanded.prompt,
+            "Портрет ann4, maraquia_style light, me@anna.com"
+        );
+        assert_eq!(expanded.parameters["prompt"], "ann4 base style");
+        assert_eq!(job.prompt, "Портрет @anna, @maraquia light, me@anna.com");
+    }
+
+    #[test]
+    fn missing_trigger_falls_back_to_the_model_id() {
+        use super::LoraStackEntry;
+        let mut job = CanvasJobSpec::new("portrait @anna");
+        job.loras = vec![LoraStackEntry {
+            alias: "anna".into(),
+            ..LoraStackEntry::new("anna-model", 1.0)
+        }];
+        assert_eq!(
+            job.with_expanded_lora_aliases().prompt,
+            "portrait anna-model"
+        );
     }
 
     #[test]

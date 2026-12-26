@@ -1,4 +1,4 @@
-use egui::{CollapsingHeader, Grid, Label, RichText, ScrollArea, TextEdit};
+use egui::{CollapsingHeader, Frame, Grid, Label, RichText, ScrollArea, Sense, Stroke, TextEdit};
 use meais_core::automode::{HardwareCapacity, FULL_PRECISION_TURBO_MODEL};
 use meais_core::mdl::ModelDescriptor;
 use meais_core::MeaisPaths;
@@ -6,13 +6,17 @@ use meais_core::MeaisPaths;
 use crate::i18n::{message, t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
-use crate::state::{BackgroundTask, HardwareSnapshot, ModelsViewState};
+use crate::state::{
+    bundled_lora_is_nsfw, filter_installed_models, BackgroundTask, HardwareSnapshot,
+    ModelCatalogGroup, ModelsViewState,
+};
 use crate::theme::{
-    pill, section_header, show_card, SPACE_2, SPACE_3, SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARNING,
+    pill, section_header, show_card, ELEVATED, HONEY, RADIUS_SMALL, SPACE_1, SPACE_2, SPACE_3,
+    SUCCESS, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use crate::ui::{
-    empty_state, job_progress_card, model_card, EmptyState, ModelCardAction, ModelCardData,
+    empty_state, fit_badge, job_progress_card, model_card, EmptyState, ModelCardAction,
+    ModelCardData,
 };
 use crate::views::{format_bytes, notice};
 
@@ -158,231 +162,157 @@ pub fn show(
         .map(|capacity| capacity.total_vram_gib)
         .unwrap_or(0.0);
     ui.add_space(SPACE_3);
-    ui.columns(2, |columns| {
-        show_card(&mut columns[0], |ui| {
-            ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .max_height(460.0)
-                .show(ui, |ui| {
-                    section_header(ui, tr("Available models"), None);
-                    if state.installed.is_empty()
-                        && state.catalog.is_none()
-                        && state.bundled_catalog.is_none()
-                        && empty_state(
-                            ui,
-                            EmptyState::new(
-                                OrbIcon::Models,
-                                tr("No models installed"),
-                                tr("Load the signed catalog to discover models available for this workspace."),
-                            )
-                            .action(tr("Load catalog")),
-                        )
-                    {
-                        load_catalog = true;
-                    }
-                    for model in &state.installed {
-                        let descriptor = &model.descriptor;
-                        if !matches_filter(descriptor, &state.filter) {
-                            continue;
-                        }
-                        let detail = format!("{:?} · {}", descriptor.kind, descriptor.version);
-                        let action = model_card(
-                            ui,
-                            language,
-                            ModelCardData {
-                                name: &descriptor.name,
-                                id: if expert_mode { &descriptor.id } else { "" },
-                                detail: if expert_mode { &detail } else { "" },
-                                size_bytes: descriptor.size_bytes(),
-                                fit: descriptor.fit(vram_gib),
-                                installed: true,
-                                selected: state.selected.as_deref() == Some(&descriptor.id),
-                                reduced_motion,
-                                download: download_for(jobs, &descriptor.id),
-                                downloadable: false,
-                            },
-                        );
-                        match action {
-                            Some(ModelCardAction::Select) => {
-                                select_model = Some(descriptor.id.clone());
-                            }
-                            Some(ModelCardAction::Download(id)) => {
-                                download_model = Some(id);
-                            }
-                            Some(ModelCardAction::CancelDownload(id)) => {
-                                jobs.cancel_download(id);
-                            }
-                            None => {}
-                        }
-                        ui.add_space(SPACE_2);
-                    }
-                    if let Some(catalog) = &state.catalog {
-                        for descriptor in catalog.entries().iter().filter(|descriptor| {
-                            !state
-                                .installed
-                                .iter()
-                                .any(|model| model.descriptor.id == descriptor.id)
-                        }) {
-                            if !matches_filter(descriptor, &state.filter) {
-                                continue;
-                            }
-                            let detail = format!("{:?} · {}", descriptor.kind, descriptor.version);
-                            let action = model_card(
-                                ui,
-                                language,
-                                ModelCardData {
-                                    name: &descriptor.name,
-                                    id: if expert_mode { &descriptor.id } else { "" },
-                                    detail: if expert_mode { &detail } else { "" },
-                                    size_bytes: descriptor.size_bytes(),
-                                    fit: descriptor.fit(vram_gib),
-                                    installed: false,
-                                    selected: state.selected.as_deref() == Some(&descriptor.id),
-                                    reduced_motion,
-                                    download: download_for(jobs, &descriptor.id),
-                                    downloadable: false,
-                                },
-                            );
-                            match action {
-                                Some(ModelCardAction::Select) => {
-                                    select_model = Some(descriptor.id.clone());
-                                }
-                                Some(ModelCardAction::Download(id)) => {
-                                    download_model = Some(id);
-                                }
-                                Some(ModelCardAction::CancelDownload(id)) => {
-                                    jobs.cancel_download(id);
-                                }
-                                None => {}
-                            }
+    let entries = available_models(state);
+    show_card(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("model-manager-sections")
+            .auto_shrink([false, false])
+            .max_height(680.0)
+            .show(ui, |ui| {
+                section_header(
+                    ui,
+                    tr("Available models"),
+                    Some(tr("Primary models, supporting tools, and LoRA adapters")),
+                );
+                if entries.is_empty() && state.trained_loras.entries.is_empty() && empty_state(
+                    ui,
+                    EmptyState::new(
+                        OrbIcon::Models,
+                        tr("No models installed"),
+                        tr("Load the signed catalog to discover models available for this workspace."),
+                    )
+                    .action(tr("Load catalog")),
+                ) {
+                    load_catalog = true;
+                }
+                let options = AvailableModelViewOptions {
+                    language,
+                    expert_mode,
+                    reduced_motion,
+                    vram_gib,
+                    selected: state.selected.as_deref(),
+                };
+                let [main, helper, bundled] =
+                    filtered_model_groups(state, &entries, nsfw_enabled);
+                for (group, title, subtitle) in [main, helper] {
+                    ui.add_space(SPACE_2);
+                    CollapsingHeader::new(format!("{} · {}", tr(title), group.len()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(tr(subtitle)).color(TEXT_SECONDARY).small());
                             ui.add_space(SPACE_2);
-                        }
-                    }
-                    if let Some(catalog) = &state.bundled_catalog {
-                        for suite in catalog.models.iter().filter(|suite| {
-                            suite.descriptor.id != FULL_PRECISION_TURBO_MODEL
-                                && !state.installed.iter().any(|model| {
-                                    model.descriptor.id == suite.descriptor.id
-                                })
-                        }) {
-                            let descriptor = meais_core::setup::runtime_descriptor(&suite.descriptor);
-                            if !matches_filter(&descriptor, &state.filter) {
-                                continue;
+                            for model in group {
+                                match render_available_model(ui, model, jobs, &options) {
+                                    Some(ModelCardAction::Select) => {
+                                        select_model = Some(model.descriptor.id.clone());
+                                    }
+                                    Some(ModelCardAction::Download(id)) => download_model = Some(id),
+                                    Some(ModelCardAction::CancelDownload(id)) => jobs.cancel_download(id),
+                                    None => {}
+                                }
                             }
-                            let detail = suite.descriptor.task.clone();
-                            let action = model_card(
-                                ui,
-                                language,
-                                ModelCardData {
-                                    name: &descriptor.name,
-                                    id: if expert_mode { &descriptor.id } else { "" },
-                                    detail: if expert_mode { &detail } else { "" },
-                                    size_bytes: descriptor.size_bytes(),
-                                    fit: descriptor.fit(vram_gib),
-                                    installed: false,
-                                    selected: state.selected.as_deref() == Some(&descriptor.id),
-                                    reduced_motion,
-                                    download: download_for(jobs, &descriptor.id),
-                                    downloadable: true,
-                                },
-                            );
-                            match action {
-                                Some(ModelCardAction::Select) => {
-                                    select_model = Some(descriptor.id.clone());
-                                }
-                                Some(ModelCardAction::Download(id)) => {
-                                    download_model = Some(id);
-                                }
-                                Some(ModelCardAction::CancelDownload(id)) => {
-                                    jobs.cancel_download(id);
-                                }
-                                None => {}
-                            }
-                            ui.add_space(SPACE_2);
-                        }
-                    }
-                });
-        });
-        show_card(&mut columns[1], |ui| {
-            if let Some(model) = state
-                .installed
-                .iter()
-                .find(|model| Some(&model.descriptor.id) == state.selected.as_ref())
-            {
-                ScrollArea::vertical()
-                    .auto_shrink([false, true])
-                    .max_height(460.0)
+                        });
+                }
+                ui.add_space(SPACE_3);
+                section_header(ui, tr("LoRAs"), None);
+                let (group, title, subtitle) = bundled;
+                CollapsingHeader::new(format!("{} · {}", tr(title), group.len()))
+                    .default_open(true)
                     .show(ui, |ui| {
-                        pill(ui, &model.descriptor.name);
-                        if expert_mode {
-                            ui.label(&model.descriptor.id);
-                        }
-                        if let Some(description) = &model.descriptor.description {
-                            ui.add(Label::new(RichText::new(description).color(TEXT_PRIMARY)).wrap());
-                        }
-                        if expert_mode {
-                            CollapsingHeader::new(tr("Details")).show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(model.root.display().to_string())
-                                        .monospace()
-                                        .small(),
-                                );
-                                for file in &model.descriptor.files {
-                                    ui.label(format!(
-                                        "{} · {} · {}: {}",
-                                        file.path,
-                                        format_bytes(file.size_bytes),
-                                        tr("required"),
-                                        if file.required { tr("yes") } else { tr("no") }
-                                    ));
+                        ui.label(RichText::new(tr(subtitle)).color(TEXT_SECONDARY).small());
+                        ui.add_space(SPACE_2);
+                        for model in group {
+                            match render_available_model(ui, model, jobs, &options) {
+                                Some(ModelCardAction::Select) => {
+                                    select_model = Some(model.descriptor.id.clone());
                                 }
-                            });
-                        }
-                        ui.label(format!("{}: {}", tr("License"), model.descriptor.license.spdx));
-                        let allowed = state
-                            .license_gate
-                            .allows(&model.descriptor.license.spdx);
-                        ui.colored_label(
-                            if allowed { SUCCESS } else { WARNING },
-                            format!(
-                                "{}: {}",
-                                tr("License gate"),
-                                if allowed {
-                                    tr("allowed")
-                                } else {
-                                    tr("review required")
-                                }
-                            ),
-                        );
-                        ui.label(format!(
-                            "{}: {}",
-                            tr("Views"),
-                            model
-                                .views
-                                .iter()
-                                .map(|view| view.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                        if icon_text_button(ui, OrbIcon::Check, tr("Verify model files")).clicked() {
-                            state.verify_requested = Some(model.descriptor.id.clone());
-                        }
-                        if let Some(result) = state.verification.get(&model.descriptor.id) {
-                            ui.label(message(language, result));
+                                Some(ModelCardAction::Download(id)) => download_model = Some(id),
+                                Some(ModelCardAction::CancelDownload(id)) => jobs.cancel_download(id),
+                                None => {}
+                            }
                         }
                     });
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(tr("Select an installed model to inspect it"))
-                            .color(TEXT_SECONDARY),
-                    );
-                });
-            }
-        });
+                trained_lora_rows(ui, language, state, paths, nsfw_enabled);
+            });
     });
 
-    trained_lora_rows(ui, language, state, paths, nsfw_enabled);
+    show_card(ui, |ui| {
+        section_header(ui, tr("Model details"), None);
+        if let Some(model) = state
+            .installed
+            .iter()
+            .find(|model| Some(&model.descriptor.id) == state.selected.as_ref())
+        {
+            ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height(340.0)
+                .show(ui, |ui| {
+                    pill(ui, &model.descriptor.name);
+                    if expert_mode {
+                        ui.label(&model.descriptor.id);
+                    }
+                    if let Some(description) = &model.descriptor.description {
+                        ui.add(Label::new(RichText::new(description).color(TEXT_PRIMARY)).wrap());
+                    }
+                    if expert_mode {
+                        CollapsingHeader::new(tr("Details")).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(model.root.display().to_string())
+                                    .monospace()
+                                    .small(),
+                            );
+                            for file in &model.descriptor.files {
+                                ui.label(format!(
+                                    "{} · {} · {}: {}",
+                                    file.path,
+                                    format_bytes(file.size_bytes),
+                                    tr("required"),
+                                    if file.required { tr("yes") } else { tr("no") }
+                                ));
+                            }
+                        });
+                    }
+                    ui.label(format!(
+                        "{}: {}",
+                        tr("License"),
+                        model.descriptor.license.spdx
+                    ));
+                    let allowed = state.license_gate.allows(&model.descriptor.license.spdx);
+                    ui.colored_label(
+                        if allowed { SUCCESS } else { WARNING },
+                        format!(
+                            "{}: {}",
+                            tr("License gate"),
+                            if allowed {
+                                tr("allowed")
+                            } else {
+                                tr("review required")
+                            }
+                        ),
+                    );
+                    ui.label(format!(
+                        "{}: {}",
+                        tr("Views"),
+                        model
+                            .views
+                            .iter()
+                            .map(|view| view.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    if icon_text_button(ui, OrbIcon::Check, tr("Verify model files")).clicked() {
+                        state.verify_requested = Some(model.descriptor.id.clone());
+                    }
+                    if let Some(result) = state.verification.get(&model.descriptor.id) {
+                        ui.label(message(language, result));
+                    }
+                });
+        } else {
+            ui.label(
+                RichText::new(tr("Select an installed model to inspect it")).color(TEXT_SECONDARY),
+            );
+        }
+    });
 
     let mut unmatched_downloads = jobs.downloads.values().filter(|download| {
         !state
@@ -447,6 +377,266 @@ pub fn show(
     if let Some(id) = cancel_download {
         jobs.cancel_download(id);
     }
+}
+
+struct AvailableModel {
+    descriptor: ModelDescriptor,
+    detail: String,
+    group: ModelCatalogGroup,
+    installed: bool,
+    downloadable: bool,
+}
+
+fn available_models(state: &ModelsViewState) -> Vec<AvailableModel> {
+    let mut models = state
+        .installed
+        .iter()
+        .map(|model| AvailableModel {
+            detail: format!("{:?} · {}", model.descriptor.kind, model.descriptor.version),
+            group: crate::state::model_catalog_group(&model.descriptor),
+            descriptor: model.descriptor.clone(),
+            installed: true,
+            downloadable: false,
+        })
+        .collect::<Vec<_>>();
+    if let Some(catalog) = &state.catalog {
+        models.extend(
+            catalog
+                .entries()
+                .iter()
+                .filter(|descriptor| {
+                    !state
+                        .installed
+                        .iter()
+                        .any(|model| model.descriptor.id == descriptor.id)
+                })
+                .map(|descriptor| AvailableModel {
+                    detail: format!("{:?} · {}", descriptor.kind, descriptor.version),
+                    group: crate::state::model_catalog_group(descriptor),
+                    descriptor: descriptor.clone(),
+                    installed: false,
+                    downloadable: false,
+                }),
+        );
+    }
+    if let Some(catalog) = &state.bundled_catalog {
+        models.extend(
+            catalog
+                .models
+                .iter()
+                .filter(|suite| {
+                    suite.descriptor.id != FULL_PRECISION_TURBO_MODEL
+                        && !state
+                            .installed
+                            .iter()
+                            .any(|model| model.descriptor.id == suite.descriptor.id)
+                })
+                .map(|suite| {
+                    let descriptor = meais_core::setup::runtime_descriptor(&suite.descriptor);
+                    AvailableModel {
+                        detail: suite.descriptor.task.clone(),
+                        group: crate::state::model_catalog_group(&descriptor),
+                        descriptor,
+                        installed: false,
+                        downloadable: true,
+                    }
+                }),
+        );
+    }
+    models.sort_by(|left, right| {
+        left.descriptor
+            .name
+            .to_lowercase()
+            .cmp(&right.descriptor.name.to_lowercase())
+    });
+    models
+}
+
+fn filtered_model_groups<'a>(
+    state: &ModelsViewState,
+    models: &'a [AvailableModel],
+    nsfw_enabled: bool,
+) -> [(Vec<&'a AvailableModel>, &'static str, &'static str); 3] {
+    let matches = |model: &&AvailableModel| matches_filter(&model.descriptor, &state.filter);
+    let main = models
+        .iter()
+        .filter(matches)
+        .filter(|model| model.group == ModelCatalogGroup::Main)
+        .collect();
+    let helper = models
+        .iter()
+        .filter(matches)
+        .filter(|model| model.group == ModelCatalogGroup::Helper)
+        .collect();
+    let bundled = models
+        .iter()
+        .filter(matches)
+        .filter(|model| {
+            model.group == ModelCatalogGroup::BundledLora
+                && (nsfw_enabled || !bundled_lora_is_nsfw(&model.descriptor))
+        })
+        .collect();
+    [
+        (
+            main,
+            "Main models",
+            "Primary language and image-generation models",
+        ),
+        (
+            helper,
+            "Helper models",
+            "Speech, transcription, separation, and other supporting models",
+        ),
+        (
+            bundled,
+            "Bundled LoRAs",
+            "Ready-to-use base underlays and bundled style adapters",
+        ),
+    ]
+}
+
+struct AvailableModelViewOptions<'a> {
+    language: Language,
+    expert_mode: bool,
+    reduced_motion: bool,
+    vram_gib: f64,
+    selected: Option<&'a str>,
+}
+
+fn render_available_model(
+    ui: &mut egui::Ui,
+    model: &AvailableModel,
+    jobs: &JobsState,
+    options: &AvailableModelViewOptions<'_>,
+) -> Option<ModelCardAction> {
+    let data = ModelCardData {
+        name: &model.descriptor.name,
+        id: if options.expert_mode {
+            &model.descriptor.id
+        } else {
+            ""
+        },
+        detail: if options.expert_mode || model.installed {
+            &model.detail
+        } else {
+            ""
+        },
+        size_bytes: model.descriptor.size_bytes(),
+        fit: model.descriptor.fit(options.vram_gib),
+        installed: model.installed,
+        selected: options.selected == Some(model.descriptor.id.as_str()),
+        reduced_motion: options.reduced_motion,
+        download: download_for(jobs, &model.descriptor.id),
+        downloadable: model.downloadable,
+    };
+    let action = if model.group == ModelCatalogGroup::BundledLora {
+        bundled_lora_card(
+            ui,
+            data,
+            options.language,
+            bundled_lora_is_nsfw(&model.descriptor),
+        )
+    } else {
+        model_card(ui, options.language, data)
+    };
+    ui.add_space(SPACE_2);
+    action
+}
+
+fn bundled_lora_card(
+    ui: &mut egui::Ui,
+    data: ModelCardData<'_>,
+    language: Language,
+    nsfw: bool,
+) -> Option<ModelCardAction> {
+    let mut action = None;
+    let output = Frame::new()
+        .fill(ELEVATED)
+        .stroke(Stroke::new(
+            1.0,
+            if data.selected {
+                HONEY
+            } else {
+                crate::theme::BORDER
+            },
+        ))
+        .corner_radius(RADIUS_SMALL)
+        .inner_margin(SPACE_2)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(RichText::new(data.name).strong().color(TEXT_PRIMARY)).wrap());
+                pill(ui, if nsfw { "NSFW" } else { "SFW" });
+                fit_badge(ui, language, data.fit);
+            });
+            if !data.id.is_empty() {
+                ui.add(
+                    Label::new(
+                        RichText::new(data.id)
+                            .monospace()
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format_bytes(data.size_bytes))
+                        .small()
+                        .color(TEXT_SECONDARY),
+                );
+                if !data.detail.is_empty() {
+                    ui.label(RichText::new(data.detail).small().color(TEXT_SECONDARY));
+                }
+                let (status, color) = if data.installed {
+                    (format!("✓ {}", t(language, "Installed")), SUCCESS)
+                } else {
+                    (
+                        format!("○ {}", t(language, "Not installed")),
+                        TEXT_SECONDARY,
+                    )
+                };
+                ui.label(RichText::new(status).small().strong().color(color));
+            });
+            if data.downloadable
+                && !data.installed
+                && data.download.is_none()
+                && ui.small_button(t(language, "Download")).clicked()
+            {
+                action = Some(ModelCardAction::Download(data.id.to_owned()));
+            }
+            if let Some(download) = data.download {
+                ui.add_space(SPACE_1);
+                let percent = download
+                    .progress
+                    .fraction
+                    .map(|fraction| format!(" · {:.0}%", fraction * 100.0))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!(
+                        "↓ {}{percent}",
+                        message(language, &download.progress.step)
+                    ))
+                    .small()
+                    .color(HONEY),
+                );
+                crate::ui::job_progress::progress_bar(
+                    ui,
+                    download.progress.fraction,
+                    data.reduced_motion,
+                );
+                if download.progress.is_running()
+                    && ui.small_button(t(language, "Cancel download")).clicked()
+                {
+                    action = Some(ModelCardAction::CancelDownload(download.job.id));
+                }
+            }
+        });
+    crate::ui::model_card::resolve_model_card_action(
+        output.response.interact(Sense::click()).clicked(),
+        action,
+    )
 }
 
 pub fn show_with_p2p(
@@ -520,8 +710,10 @@ fn trained_lora_rows(
     ui.add_space(SPACE_3);
     section_header(
         ui,
-        tr("Trained LoRAs"),
-        Some(tr("Managed image and voice adapters, ready to export")),
+        tr("User / Individual LoRAs"),
+        Some(tr(
+            "Trained and merged image or voice LoRAs, ready to export",
+        )),
     );
     if let Some(error) = &state.trained_loras.last_error {
         ui.colored_label(crate::theme::ERROR, message(language, error));
@@ -535,9 +727,10 @@ fn trained_lora_rows(
     let filter = state.filter.trim().to_ascii_lowercase();
     let mut delete = None;
     for entry in state.trained_loras.entries.clone() {
-        if !filter.is_empty()
-            && !entry.name.to_ascii_lowercase().contains(&filter)
-            && !entry.notes.to_ascii_lowercase().contains(&filter)
+        if (entry.nsfw && !nsfw_enabled)
+            || (!filter.is_empty()
+                && !entry.name.to_ascii_lowercase().contains(&filter)
+                && !entry.notes.to_ascii_lowercase().contains(&filter))
         {
             continue;
         }
@@ -599,11 +792,7 @@ fn download_for<'a>(
 }
 
 fn matches_filter(descriptor: &ModelDescriptor, filter: &str) -> bool {
-    let filter = filter.trim().to_ascii_lowercase();
-    filter.is_empty()
-        || descriptor.id.to_ascii_lowercase().contains(&filter)
-        || descriptor.name.to_ascii_lowercase().contains(&filter)
-        || format!("{:?}", descriptor.kind)
-            .to_ascii_lowercase()
-            .contains(&filter)
+    filter_installed_models([descriptor], filter, true)
+        .next()
+        .is_some()
 }

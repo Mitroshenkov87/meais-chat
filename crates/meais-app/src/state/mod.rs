@@ -19,6 +19,9 @@ pub use lora_studio::{
     default_auto_dataset_output_dir, default_base_model_id, AutoDatasetState, ImagesViewState,
     LoraMergeEntryState, LoraMergeState, LoraStudioTab, VoiceTrainingState,
 };
-pub use models::{AutomaticTask, ModelsViewState, RightPanelViewState};
+pub use models::{
+    bundled_lora_is_nsfw, filter_installed_models, model_catalog_group, AutomaticTask,
+    ModelCatalogGroup, ModelsViewState, RightPanelViewState,
+};
 pub use trained_loras::{TrainedLoraEntry, TrainedLoraKind, TrainedLoraLibrary};
 pub use viewer::ViewerViewState;
