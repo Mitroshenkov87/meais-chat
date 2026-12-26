@@ -210,7 +210,6 @@ pub struct ImagesViewState {
     pub dataset_scanning: bool,
     pub lora_name: String,
     pub lora_description: String,
-    pub lora_studio_output_picker_open: bool,
     pub lora_studio_dataset_picker_open: bool,
     pub lora_studio_quality: QualityPreset,
     pub canvas_quality: QualityPreset,
@@ -267,7 +266,6 @@ impl Default for ImagesViewState {
             dataset_scanning: false,
             lora_name: String::new(),
             lora_description: String::new(),
-            lora_studio_output_picker_open: false,
             lora_studio_dataset_picker_open: false,
             lora_studio_quality: QualityPreset::default(),
             canvas_quality: QualityPreset::default(),
@@ -292,6 +290,12 @@ impl ImagesViewState {
         if self.training.output_directory.as_os_str().is_empty() {
             self.training.output_directory = standard_lora_dir_for(paths);
         }
+    }
+
+    pub fn ensure_lora_studio_storage_for_mode(&mut self, paths: &MeaisPaths) {
+        self.reset_lora_output_to_default(paths);
+        self.ensure_lora_studio_storage(paths);
+        let _ = std::fs::create_dir_all(standard_lora_dir_for(paths));
     }
 
     pub fn is_custom_lora_output(&self, paths: &MeaisPaths) -> bool {
@@ -655,9 +659,7 @@ impl ImagesViewState {
 
     pub fn cleanup_managed_prepared_dataset(&mut self) {
         if let Some(dir) = self.managed_prepared_dataset_dir.take() {
-            if Self::is_managed_prepared_dataset_path(&dir) {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+            meais_images::forge::remove_managed_temp_dir_in_temp(&dir);
         }
     }
 
@@ -891,13 +893,17 @@ impl ImagesViewState {
                 self.auto_dataset.progress_rx = None;
                 match result {
                     Ok(report) => self.apply_auto_dataset_result(report),
-                    Err(error) => self.auto_dataset.error = Some(error),
+                    Err(error) => {
+                        self.auto_dataset.error = Some(error);
+                        self.cleanup_managed_prepared_dataset();
+                    }
                 }
             }
             Some(TaskPoll::Disconnected) => {
                 self.auto_dataset.task = None;
                 self.auto_dataset.progress_rx = None;
                 self.auto_dataset.error = Some("Auto-dataset worker disconnected".into());
+                self.cleanup_managed_prepared_dataset();
             }
             Some(TaskPoll::Pending) | None => {}
         }
@@ -1180,7 +1186,7 @@ impl ImagesViewState {
                 "Automatically using the installed Ostris Z-Image-Turbo training adapter".into(),
             );
         }
-        self.prepare_training_job()
+        self.prepare_training_job_in_library(paths)
     }
 
     pub fn validate_training(&mut self) {
@@ -1193,15 +1199,31 @@ impl ImagesViewState {
     }
 
     pub fn prepare_training_job(&mut self) -> Option<TrainingJob> {
+        self.prepare_training_job_inner(None)
+    }
+
+    pub fn prepare_training_job_in_library(&mut self, paths: &MeaisPaths) -> Option<TrainingJob> {
+        self.prepare_training_job_inner(Some(paths))
+    }
+
+    fn prepare_training_job_inner(&mut self, paths: Option<&MeaisPaths>) -> Option<TrainingJob> {
         self.set_nsfw_enabled(self.training.nsfw_enabled);
         self.sync_lora_studio_identity();
         if !self.training.nsfw_enabled && self.training.adult_context != AdultContext::General {
             self.validation_attempted = true;
             return None;
         }
-        if self.training.output_directory.as_os_str().is_empty() {
-            self.training.output_directory = standard_lora_dir();
+        if let Some(paths) = paths {
+            self.reset_lora_output_to_default(paths);
+        } else {
+            self.training.output_path = PathBuf::new();
         }
+        if self.training.output_directory.as_os_str().is_empty() {
+            self.training.output_directory = paths
+                .map(standard_lora_dir_for)
+                .unwrap_or_else(standard_lora_dir);
+        }
+        self.training.cleanup_intermediates = true;
         self.validation_attempted = true;
         match self.training_validation_error() {
             Some(error) => {
@@ -1209,6 +1231,7 @@ impl ImagesViewState {
                 None
             }
             None => {
+                let _ = std::fs::create_dir_all(&self.training.output_directory);
                 let _ = LoraManifest::write_for_config(&self.training);
                 Some(TrainingJob::new(self.training.clone()))
             }
@@ -1555,7 +1578,8 @@ fn gallery_path_from_input(input: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_auto_dataset_output_dir, gallery_path_from_input, BackgroundTask, ImagesViewState,
+        default_auto_dataset_output_dir, discover_lora_library, gallery_path_from_input,
+        standard_lora_dir_for, BackgroundTask, ImagesViewState, LoraTrainingMode, MeaisPaths,
     };
     use std::path::{Path, PathBuf};
 
@@ -2014,5 +2038,148 @@ mod tests {
             state.managed_prepared_dataset_dir.as_deref(),
             Some(managed.as_path())
         );
+    }
+
+    #[test]
+    fn normal_mode_training_output_resolves_to_standard_library_and_registers() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = MeaisPaths::from_home(temp.path().join("home"));
+        let stale_dir = temp.path().join("stale-custom-dir");
+        std::fs::create_dir_all(&stale_dir).expect("stale dir");
+
+        let mut state = ImagesViewState {
+            lora_name: "Portrait Anna".into(),
+            ..Default::default()
+        };
+        state.training.dataset_root = temp.path().join("dataset");
+        state.training.output_directory = stale_dir.clone();
+        state.training.output_path = stale_dir.join("custom-name.safetensors");
+
+        state.ensure_lora_studio_storage_for_mode(&paths);
+        let library_dir = standard_lora_dir_for(&paths);
+        assert_eq!(state.training.output_directory, library_dir);
+        assert!(state.training.output_path.as_os_str().is_empty());
+
+        state.training.output_directory = stale_dir.clone();
+        state.training.output_path = stale_dir.join("stale.safetensors");
+        let job = state
+            .prepare_training_job_in_library(&paths)
+            .expect("valid normal mode training job");
+        assert_eq!(job.config.output_directory, library_dir);
+        assert!(job.config.output_path.as_os_str().is_empty());
+        assert!(job.config.cleanup_intermediates);
+        let expected_output = job.config.resolved_output_path();
+        assert!(expected_output.starts_with(&library_dir));
+
+        let manifest_path = meais_images::forge::manifest_path_for_lora(&expected_output);
+        assert!(manifest_path.is_file(), "manifest written into library");
+
+        std::fs::write(&expected_output, b"stub safetensors").expect("stub checkpoint");
+        meais_images::forge::write_lora_rating_sidecar(
+            &expected_output,
+            meais_images::forge::ContentRating::Nsfw,
+            "Portrait Anna",
+        )
+        .expect("rating sidecar");
+        assert_eq!(
+            meais_images::forge::lora_content_rating(&expected_output),
+            meais_images::forge::ContentRating::Nsfw
+        );
+
+        let entries = discover_lora_library(paths.models(), &[]);
+        assert!(entries
+            .iter()
+            .any(|entry| entry.name == "Portrait Anna"
+                && entry.path.as_ref() == Some(&expected_output)));
+
+        let expert_dir = temp.path().join("expert-out");
+        std::fs::create_dir_all(&expert_dir).expect("expert dir");
+        state.training.output_directory = expert_dir.clone();
+        state.training.output_path = expert_dir.join("expert.safetensors");
+        let expert_job = state
+            .prepare_training_job_with_models(&paths)
+            .expect("valid expert training job also uses library");
+        assert_eq!(expert_job.config.output_directory, library_dir);
+        assert!(expert_job.config.output_path.as_os_str().is_empty());
+        assert!(!expert_dir.join("expert.safetensors").exists());
+    }
+
+    #[test]
+    fn nsfw_adult_controls_are_independent_of_expert_mode_and_save_to_library() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = MeaisPaths::from_home(temp.path().join("home"));
+        let dataset = temp.path().join("dataset");
+        std::fs::create_dir_all(&dataset).expect("dataset dir");
+        let underlay = temp.path().join("base-nsfw.safetensors");
+        std::fs::write(&underlay, b"weights").expect("underlay file");
+
+        let mut state = ImagesViewState {
+            lora_name: "Adult Style".into(),
+            ..Default::default()
+        };
+        state.set_nsfw_enabled(true);
+        state.training.dataset_root = dataset;
+        state.training.mode = LoraTrainingMode::New;
+        state.training.adult_context = meais_images::policy::AdultContext::Sexual;
+        state.training.model_age = Some(25);
+        state.training.base_lora_path = Some(underlay.clone());
+        state.training.base_lora_scale = Some(0.8);
+        state.training.content_rating = meais_images::forge::ContentRating::Nsfw;
+
+        let job = state
+            .prepare_training_job_in_library(&paths)
+            .expect("valid NSFW job in non-expert mode");
+        assert_eq!(job.config.mode, LoraTrainingMode::New);
+        assert_eq!(
+            job.config.adult_context,
+            meais_images::policy::AdultContext::Sexual
+        );
+        assert_eq!(
+            job.config.base_lora_path.as_deref(),
+            Some(underlay.as_path())
+        );
+        assert_eq!(
+            job.config.content_rating,
+            meais_images::forge::ContentRating::Nsfw
+        );
+        assert_eq!(job.config.output_directory, standard_lora_dir_for(&paths));
+        assert!(
+            meais_images::forge::manifest_path_for_lora(job.config.resolved_output_path())
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn cleanup_after_failed_or_cancelled_training_removes_only_managed_temp() {
+        let user_dir = tempfile::tempdir().expect("user dataset dir");
+        std::fs::write(user_dir.path().join("keep.txt"), b"keep").expect("keep file");
+
+        for dataset_is_managed in [false, true] {
+            let mut state = ImagesViewState::default();
+            state.set_photos_for_training_dir(user_dir.path().to_path_buf());
+            let managed = state
+                .create_managed_prepared_dataset_dir()
+                .expect("managed dir");
+            if dataset_is_managed {
+                state.set_lora_studio_dataset_root(managed.clone());
+            } else {
+                state.training.dataset_root = user_dir.path().to_path_buf();
+            }
+
+            state.cleanup_managed_prepared_dataset_after_training();
+            assert!(!managed.exists());
+            assert!(state.managed_prepared_dataset_dir.is_none());
+            assert!(user_dir.path().join("keep.txt").is_file());
+            assert_eq!(state.training.dataset_root, user_dir.path());
+        }
+
+        let user_named_folder = user_dir.path().join("user-owned-dataset");
+        std::fs::create_dir_all(&user_named_folder).expect("user named folder");
+        let mut state = ImagesViewState {
+            managed_prepared_dataset_dir: Some(user_named_folder.clone()),
+            ..Default::default()
+        };
+        state.cleanup_managed_prepared_dataset();
+        assert!(user_named_folder.is_dir());
     }
 }

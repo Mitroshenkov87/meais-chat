@@ -7,6 +7,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -1392,6 +1394,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
     training_adapter_scale = float(config.get("training_adapter_scale", data.get("training_adapter_scale", 1.0)))
     side = _resolve_training_resolution(config, data)
     checkpoint_every = _resolve_checkpoint_every(config, data, steps)
+    cleanup_intermediates = _as_bool(_lookup_option((config, data), "cleanup_intermediates", default=False), False)
+    checkpoint_scratch = None
     torch = None
     try:
         import random
@@ -1608,10 +1612,16 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
                     final_loss = float(loss.detach()) * accumulation
                     emit_progress(request_id, _clamp_fraction(0.2 + 0.8 * (step + 1) / steps), "training", f"step {step + 1}/{steps}; loss {final_loss:.5f}")
                 if is_checkpoint_step:
-                    intermediate_path = checkpoint.with_name(f"{checkpoint.stem}-step{step + 1:06d}{checkpoint.suffix}")
+                    if cleanup_intermediates:
+                        if checkpoint_scratch is None:
+                            checkpoint_scratch = tempfile.mkdtemp(prefix="meais-lora-checkpoints-")
+                        intermediate_path = Path(checkpoint_scratch) / f"{checkpoint.stem}-step{step + 1:06d}{checkpoint.suffix}"
+                    else:
+                        intermediate_path = checkpoint.with_name(f"{checkpoint.stem}-step{step + 1:06d}{checkpoint.suffix}")
                     intermediate_metadata = metadata | {"meais.lora.training_steps": str(step + 1)}
                     _save_lora_checkpoint(network, denoiser, pipe, intermediate_path, intermediate_metadata)
-                    saved_checkpoints.append(str(intermediate_path))
+                    if not cleanup_intermediates:
+                        saved_checkpoints.append(str(intermediate_path))
                     emit_progress(
                         request_id,
                         _clamp_fraction(0.2 + 0.8 * (step + 1) / steps),
@@ -1643,6 +1653,9 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             network = None
             _raise_cuda_oom("diffusion LoRA training", error, torch)
         raise DomainError(f"diffusion LoRA training failed: {error}") from error
+    finally:
+        if checkpoint_scratch is not None:
+            shutil.rmtree(checkpoint_scratch, ignore_errors=True)
 
 
 def train_lora(request_id, data, parameters=None):
@@ -2227,6 +2240,7 @@ def merge_lora(request_id, data, parameters=None):
         "alpha": alpha_out,
         "dtype": dtype_name,
         "content_rating": resolved_rating,
+        "base_model_id": out_metadata.get("meais.lora.base"),
         "merged_from": merged_from,
         "layers": len(accumulated),
     }

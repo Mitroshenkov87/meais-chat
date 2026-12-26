@@ -23,7 +23,7 @@ use crate::ui::{
     thumbnail_tile, training_dashboard, DropSelection, DropTarget, EmptyState, ThumbnailCache,
     ValidationRow, ValidationStatus,
 };
-use crate::views::{native_pick_folder, notice, path_edit_row, path_editor};
+use crate::views::{native_pick_folder, notice, path_edit_row};
 
 #[derive(Default)]
 pub struct LoraStudioOutput {
@@ -145,7 +145,7 @@ pub fn show_lora_studio(
     ui.add_space(SPACE_3);
     match state.lora_studio_tab {
         LoraStudioTab::Image => {
-            state.ensure_lora_studio_storage(paths);
+            state.ensure_lora_studio_storage_for_mode(paths);
             if let Some(job) = state.poll_personal_lora_training(paths) {
                 jobs.start_lora(job);
             }
@@ -161,8 +161,8 @@ pub fn show_lora_studio(
                 reduced_motion,
                 &mut action,
             );
-            if let Some(action) = super::lora_merge::show(ui, language, state) {
-                super::lora_merge::run_action(action, state, runtime);
+            if let Some(action) = super::lora_merge::show(ui, language, state, paths) {
+                super::lora_merge::run_action(action, state, paths, runtime);
             }
             notice(ui, language, &state.notice);
             if let Some(action) = action {
@@ -815,7 +815,7 @@ fn lora_studio(
     language: Language,
     state: &mut ImagesViewState,
     jobs: &mut JobsState,
-    paths: &MeaisPaths,
+    _paths: &MeaisPaths,
     thumbnails: &mut ThumbnailCache,
     manual_settings: bool,
     reduced_motion: bool,
@@ -826,7 +826,7 @@ fn lora_studio(
         section_header(
             ui,
             tr("Personal LoRA"),
-            Some(tr("Name, photos and quality — the rest is automatic")),
+            Some(tr("Name, images and quality — the rest is automatic")),
         );
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tr("Training mode")).color(TEXT_PRIMARY));
@@ -893,7 +893,7 @@ fn lora_studio(
 
         ui.add_space(SPACE_2);
         ui.label(
-            RichText::new(tr("Photos for training"))
+            RichText::new(tr("Images for training"))
                 .strong()
                 .color(TEXT_PRIMARY),
         );
@@ -911,7 +911,7 @@ fn lora_studio(
         let initial_folder = folder_path.clone();
         let mut picked_folder = None;
         let folder_response =
-            path_edit_row(ui, &mut folder_path, tr("Photos for training"), |ui| {
+            path_edit_row(ui, &mut folder_path, tr("Images for training"), |ui| {
                 if ui.button(tr("Choose folder...")).clicked() {
                     picked_folder = native_pick_folder(&initial_folder);
                 }
@@ -936,45 +936,6 @@ fn lora_studio(
         }
 
         super::auto_dataset::show_preparation_status(ui, language, state, manual_settings);
-
-        if manual_settings {
-            ui.add_space(SPACE_2);
-            let custom_output = state.is_custom_lora_output(paths);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if custom_output {
-                        tr("Custom LoRA folder")
-                    } else {
-                        tr("Saves to the standard LoRA library")
-                    })
-                    .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new(short_folder_label(&state.training.output_directory))
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
-                    state.lora_studio_output_picker_open = !state.lora_studio_output_picker_open;
-                }
-                if custom_output
-                    && icon_text_button(ui, OrbIcon::Refresh, tr("Reset to default folder"))
-                        .clicked()
-                {
-                    state.reset_lora_output_to_default(paths);
-                }
-            });
-            ui.label(RichText::new(tr("Output directory")).color(TEXT_SECONDARY));
-            path_editor(ui, &mut state.training.output_directory);
-            ui.label(
-                RichText::new(state.training.resolved_output_path().display().to_string())
-                    .monospace()
-                    .small()
-                    .color(TEXT_SECONDARY),
-            );
-        }
 
         match state.training.mode {
             LoraTrainingMode::New => {}
@@ -1052,6 +1013,49 @@ fn lora_studio(
             });
         }
 
+        if state.training.nsfw_enabled {
+            ui.add_space(SPACE_2);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Adult content context")).color(TEXT_PRIMARY));
+                let selected_label = if state.training.adult_context.is_sexual() {
+                    tr("Restricted adult")
+                } else {
+                    tr("General")
+                };
+                ComboBox::from_id_salt("lora-studio-adult-context")
+                    .selected_text(RichText::new(selected_label).color(TEXT_PRIMARY))
+                    .show_ui(ui, |ui| {
+                        for (context, label) in [
+                            (AdultContext::General, tr("General")),
+                            (AdultContext::Sexual, tr("Restricted adult")),
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    state.training.adult_context == context,
+                                    RichText::new(label).color(TEXT_PRIMARY),
+                                )
+                                .clicked()
+                            {
+                                state.training.adult_context = context;
+                                state.training.content_rating = if context.is_sexual() {
+                                    meais_images::forge::ContentRating::Nsfw
+                                } else {
+                                    meais_images::forge::ContentRating::Sfw
+                                };
+                            }
+                        }
+                    });
+            });
+            base_lora_underlay(
+                ui,
+                language,
+                state.training.nsfw_enabled,
+                &state.lora_library,
+                &mut state.training.base_lora_path,
+                &mut state.training.base_lora_scale,
+            );
+        }
+
         if manual_settings {
             ui.add_space(SPACE_2);
             ui.group(|ui| {
@@ -1110,49 +1114,6 @@ fn lora_studio(
                         *action = Some(LoraStudioAction::Scan);
                     }
                 });
-
-                if state.training.nsfw_enabled {
-                    ui.add_space(SPACE_2);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(tr("Adult content context")).color(TEXT_PRIMARY));
-                        let selected_label = if state.training.adult_context.is_sexual() {
-                            tr("Restricted adult")
-                        } else {
-                            tr("General")
-                        };
-                        ComboBox::from_id_salt("lora-studio-adult-context")
-                            .selected_text(RichText::new(selected_label).color(TEXT_PRIMARY))
-                            .show_ui(ui, |ui| {
-                                for (context, label) in [
-                                    (AdultContext::General, tr("General")),
-                                    (AdultContext::Sexual, tr("Restricted adult")),
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            state.training.adult_context == context,
-                                            RichText::new(label).color(TEXT_PRIMARY),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.training.adult_context = context;
-                                        state.training.content_rating = if context.is_sexual() {
-                                            meais_images::forge::ContentRating::Nsfw
-                                        } else {
-                                            meais_images::forge::ContentRating::Sfw
-                                        };
-                                    }
-                                }
-                            });
-                    });
-                    base_lora_underlay(
-                        ui,
-                        language,
-                        true,
-                        &state.lora_library,
-                        &mut state.training.base_lora_path,
-                        &mut state.training.base_lora_scale,
-                    );
-                }
             });
 
             CollapsingHeader::new(tr("Advanced"))
@@ -1548,21 +1509,6 @@ fn lora_studio_checklist(
             ui.add_space(4.0);
         }
     });
-}
-
-fn short_folder_label(path: &Path) -> String {
-    let mut parts: Vec<String> = path
-        .components()
-        .rev()
-        .take(2)
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    parts.reverse();
-    if parts.is_empty() {
-        path.display().to_string()
-    } else {
-        parts.join("/")
-    }
 }
 
 fn lora_studio_validation_rows(state: &ImagesViewState) -> Vec<ValidationRow> {
