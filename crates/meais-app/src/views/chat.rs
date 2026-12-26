@@ -1,7 +1,6 @@
 use egui::{ComboBox, RichText, ScrollArea, TextEdit};
 use meais_chat_engine::{
-    max_tokens_for_reasoning, ChatRequestMessage, ChatRole, ChatStore, ContextBudgeter,
-    CrossTabCommand, ReasoningEffort, SamplingParams, SamplingPreset, SidecarStatus,
+    ChatRole, ChatStore, CrossTabCommand, ReasoningEffort, SamplingPreset, SidecarStatus,
 };
 
 use crate::i18n::{message, t, Language};
@@ -282,24 +281,7 @@ pub fn show(
                     .small()
                     .color(TEXT_SECONDARY),
                 );
-                let messages = state.active_messages();
-                let sampling = SamplingParams::for_preset(state.sampling_preset);
-                let request_messages = messages
-                    .iter()
-                    .map(|message| ChatRequestMessage::new(message.role, message.content.clone()))
-                    .collect::<Vec<_>>();
-                let system_prompt = state
-                    .session
-                    .as_ref()
-                    .and_then(|session| session.metadata.system_prompt.as_deref());
-                if let Ok(prompt) = ContextBudgeter::new(state.sidecar_config.ctx_size).prepare(
-                    system_prompt,
-                    &request_messages,
-                    max_tokens_for_reasoning(
-                        sampling.max_tokens,
-                        state.thinking_capable().then_some(state.reasoning_effort),
-                    ),
-                ) {
+                if let Some(prompt) = state.context_budget_summary() {
                     let fraction = prompt.estimated_total_tokens as f32
                         / state.sidecar_config.ctx_size.max(1) as f32;
                     ui.add(
@@ -335,6 +317,7 @@ pub fn show(
                             &message.content,
                             message.token_count,
                             true,
+                            None,
                         );
                     }
                     if state.is_thinking() {
@@ -345,8 +328,15 @@ pub fn show(
                         } else {
                             ""
                         };
-                        let content = format!("{}{caret}", state.streaming_text);
-                        message_card(ui, language, ChatRole::Assistant, &content, None, false);
+                        message_card(
+                            ui,
+                            language,
+                            ChatRole::Assistant,
+                            &state.streaming_text,
+                            None,
+                            false,
+                            Some(caret).filter(|caret| !caret.is_empty()),
+                        );
                         if !reduced_motion {
                             ui.ctx()
                                 .request_repaint_after(std::time::Duration::from_millis(80));
@@ -373,9 +363,6 @@ pub fn show(
                         });
                     }
                 });
-            if copied {
-                state.notice = Some("Message copied to clipboard".into());
-            }
 
             if expert_mode {
                 ui.separator();
@@ -419,6 +406,9 @@ pub fn show(
                     );
                 });
             }
+            if copied {
+                state.notice = Some("Message copied to clipboard".into());
+            }
             crate::views::notice(ui, language, &state.notice);
         });
 
@@ -441,7 +431,7 @@ pub fn show(
 
 fn handoff_text(
     state: &ChatViewState,
-    messages: &[meais_chat_engine::StoredMessage],
+    messages: &[&meais_chat_engine::StoredMessage],
 ) -> Option<String> {
     if !state.composer.trim().is_empty() {
         return Some(state.composer.trim().to_owned());
@@ -460,6 +450,7 @@ fn message_card(
     content: &str,
     tokens: Option<u32>,
     allow_copy: bool,
+    trailing_text: Option<&str>,
 ) -> bool {
     let name = match role {
         ChatRole::User => t(language, "You"),
@@ -492,7 +483,7 @@ fn message_card(
                         );
                     }
                 });
-                render_content(ui, content);
+                render_content(ui, content, trailing_text);
             });
         if allow_copy && bubble.response.hovered() {
             let button_rect = egui::Rect::from_min_size(
@@ -518,7 +509,15 @@ fn thinking_bubble(ui: &mut egui::Ui, language: Language, reduced_motion: bool) 
         t(language, "Thinking"),
         thinking_dots(ui.input(|input| input.time), reduced_motion)
     );
-    message_card(ui, language, ChatRole::Assistant, &content, None, false);
+    message_card(
+        ui,
+        language,
+        ChatRole::Assistant,
+        &content,
+        None,
+        false,
+        None,
+    );
     if !reduced_motion {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(120));
@@ -541,7 +540,7 @@ fn thinking_dots(time_seconds: f64, reduced_motion: bool) -> &'static str {
     }
 }
 
-fn render_content(ui: &mut egui::Ui, content: &str) {
+fn render_content(ui: &mut egui::Ui, content: &str, trailing_text: Option<&str>) {
     let mut rest = content;
     while let Some(start) = rest.find("```") {
         let (text, tail) = rest.split_at(start);
@@ -560,20 +559,40 @@ fn render_content(ui: &mut egui::Ui, content: &str) {
                 .inner_margin(SPACE_3)
                 .show(ui, |ui| {
                     ui.add(
-                        TextEdit::multiline(&mut code.to_owned())
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .interactive(false),
+                        egui::Label::new(RichText::new(code).monospace().color(TEXT_PRIMARY))
+                            .wrap(),
                     );
                 });
             rest = &after[end + 3..];
         } else {
-            ui.label(RichText::new(after).monospace().color(TEXT_PRIMARY));
+            text_with_trailing(
+                ui,
+                RichText::new(after).monospace().color(TEXT_PRIMARY),
+                trailing_text,
+            );
             return;
         }
     }
     if !rest.trim().is_empty() {
-        ui.label(RichText::new(rest.trim()).color(TEXT_PRIMARY));
+        text_with_trailing(
+            ui,
+            RichText::new(rest.trim()).color(TEXT_PRIMARY),
+            trailing_text,
+        );
+    } else if let Some(trailing_text) = trailing_text {
+        ui.label(RichText::new(trailing_text).color(TEXT_PRIMARY));
+    }
+}
+
+fn text_with_trailing(ui: &mut egui::Ui, text: RichText, trailing_text: Option<&str>) {
+    if let Some(trailing_text) = trailing_text {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(text);
+            ui.label(RichText::new(trailing_text).color(TEXT_PRIMARY));
+        });
+    } else {
+        ui.label(text);
     }
 }
 

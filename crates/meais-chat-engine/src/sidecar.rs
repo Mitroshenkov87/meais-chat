@@ -1,8 +1,9 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 
 use meais_core::{
@@ -33,9 +34,108 @@ fn glibc_requirement(stderr: &str) -> Option<String> {
     Some(version.to_string())
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryFingerprint {
+    path: PathBuf,
+    mtime: SystemTime,
+    size: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl BinaryFingerprint {
+    fn for_path(binary_path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(binary_path).ok()?;
+        Some(Self {
+            path: binary_path.to_path_buf(),
+            mtime: metadata.modified().ok()?,
+            size: metadata.len(),
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+enum CachedCompatibility {
+    Compatible,
+    Incompatible(String),
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum ProbeOutcome {
+    Completed(Result<()>),
+    TransientFailure,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct CompatibilityCache {
+    entries: StdMutex<HashMap<BinaryFingerprint, CachedCompatibility>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CompatibilityCache {
+    async fn check_with<F, Fut>(&self, binary_path: &Path, run: F) -> Result<()>
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = ProbeOutcome>,
+    {
+        let fingerprint = BinaryFingerprint::for_path(binary_path);
+        if let Some(key) = &fingerprint {
+            let cached = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .cloned();
+            if let Some(cached) = cached {
+                return match cached {
+                    CachedCompatibility::Compatible => Ok(()),
+                    CachedCompatibility::Incompatible(message) => {
+                        Err(ChatEngineError::SidecarLifecycle(message))
+                    }
+                };
+            }
+        }
+
+        // Completed outcomes (including GLIBC incompatibility) are cached; timeouts
+        // and spawn failures are not, so a transient problem does not stick.
+        let outcome = run(binary_path.to_path_buf()).await;
+        if let Some(key) = fingerprint {
+            let entry = match &outcome {
+                ProbeOutcome::Completed(Ok(())) => Some(CachedCompatibility::Compatible),
+                ProbeOutcome::Completed(Err(ChatEngineError::SidecarLifecycle(message))) => {
+                    Some(CachedCompatibility::Incompatible(message.clone()))
+                }
+                ProbeOutcome::Completed(Err(_)) | ProbeOutcome::TransientFailure => None,
+            };
+            if let Some(entry) = entry {
+                self.entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, entry);
+            }
+        }
+
+        match outcome {
+            ProbeOutcome::Completed(result) => result,
+            ProbeOutcome::TransientFailure => Ok(()),
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn probe_llama_server_compatibility(binary_path: &Path) -> Result<()> {
-    let mut command = Command::new(binary_path);
+    static CACHE: OnceLock<CompatibilityCache> = OnceLock::new();
+    CACHE
+        .get_or_init(CompatibilityCache::default)
+        .check_with(binary_path, run_llama_server_version_probe)
+        .await
+}
+
+#[cfg(target_os = "linux")]
+async fn run_llama_server_version_probe(binary_path: PathBuf) -> ProbeOutcome {
+    let mut command = Command::new(&binary_path);
     command
         .arg("--version")
         .stdin(Stdio::null())
@@ -47,26 +147,28 @@ async fn probe_llama_server_compatibility(binary_path: &Path) -> Result<()> {
         Ok(Ok(output)) if !output.status.success() => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if let Some(requirement) = glibc_requirement(&stderr) {
-                return Err(ChatEngineError::SidecarLifecycle(format!(
+                return ProbeOutcome::Completed(Err(ChatEngineError::SidecarLifecycle(format!(
                     "llama-server at {} cannot run on this system: it requires a newer GLIBC ({requirement} not found). Install a build compatible with this distribution or build llama.cpp from source.",
                     binary_path.display()
-                )));
+                ))));
             }
             tracing::warn!(
                 status = ?output.status.code(),
                 stderr = %stderr.trim(),
                 "llama-server --version failed; continuing with startup"
             );
+            ProbeOutcome::Completed(Ok(()))
         }
         Ok(Err(error)) => {
-            tracing::warn!(%error, "could not run llama-server --version; continuing with startup")
+            tracing::warn!(%error, "could not run llama-server --version; continuing with startup");
+            ProbeOutcome::TransientFailure
         }
         Err(_) => {
-            tracing::warn!("llama-server --version timed out; continuing with startup")
+            tracing::warn!("llama-server --version timed out; continuing with startup");
+            ProbeOutcome::TransientFailure
         }
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => ProbeOutcome::Completed(Ok(())),
     }
-    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -422,7 +524,6 @@ impl LlamaSidecar {
     }
 
     async fn start_inner(&mut self, model_id: &str) -> Result<()> {
-        probe_llama_server_compatibility(&self.config.binary_path).await?;
         let model_root = self.model_store.resolve_model_path(model_id)?;
         let descriptor = self.model_store.read_model(model_id)?;
         let model_file = descriptor
@@ -442,9 +543,25 @@ impl LlamaSidecar {
             )));
         }
 
-        let vram = detect_vram_capacity(&self.config).await;
-        let weight_gb = model_weight_gb(&model_path, self.config.vram_estimate_mb);
-        let fields = read_planner_fields(&model_path).unwrap_or_default();
+        let fallback_vram_mb = self.config.vram_estimate_mb;
+        let gguf_probe_path = model_path.clone();
+        let (compat_result, vram, gguf_result, ram_result) = tokio::join!(
+            probe_llama_server_compatibility(&self.config.binary_path),
+            detect_vram_capacity(&self.config),
+            tokio::task::spawn_blocking(move || {
+                let weight_gb = model_weight_gb(&gguf_probe_path, fallback_vram_mb);
+                let fields = read_planner_fields(&gguf_probe_path).unwrap_or_default();
+                (weight_gb, fields)
+            }),
+            tokio::task::spawn_blocking(ram_probe),
+        );
+        compat_result?;
+        let (weight_gb, fields) = gguf_result.unwrap_or_else(|_| {
+            (
+                model_weight_gb(&model_path, fallback_vram_mb),
+                Default::default(),
+            )
+        });
         let (block_count, expert_count) = block_and_experts_from_fields(&fields);
         self.thinking_capable = model_supports_thinking(
             model_id,
@@ -453,7 +570,7 @@ impl LlamaSidecar {
         );
         let mut plan =
             resolve_server_plan(&self.config, weight_gb, vram, block_count, expert_count);
-        let ram = ram_probe();
+        let ram = ram_result.unwrap_or_else(|_| ram_probe());
         let available_ram_mb = Some(ram.available_mb).filter(|available| *available > 0);
         let mut launch_ctx_size = None;
         if preflight_enabled(&self.config) {
@@ -807,6 +924,165 @@ mod tests {
             Some("GLIBC_2.38")
         );
         assert_eq!(glibc_requirement("version: 1.0.0\nllama.cpp b11476"), None);
+    }
+
+    fn temp_test_dir(prefix: &str) -> TempHome {
+        let dir = TempHome(
+            std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple())),
+        );
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn version_probe_cache_hits_and_invalidates_on_fingerprint_changes() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::UNIX_EPOCH;
+
+        let dir = temp_test_dir("meais-sidecar-version-cache");
+        let binary = dir.0.join("llama-server");
+        std::fs::write(&binary, b"binary-v1").expect("write binary");
+
+        async fn check(
+            cache: &CompatibilityCache,
+            binary: &Path,
+            calls: &Arc<AtomicUsize>,
+        ) -> Result<()> {
+            let calls = Arc::clone(calls);
+            cache
+                .check_with(binary, move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    ProbeOutcome::Completed(Ok(()))
+                })
+                .await
+        }
+
+        let cache = CompatibilityCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert!(check(&cache, &binary, &calls).await.is_ok());
+        assert!(check(&cache, &binary, &calls).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "unchanged binary is a hit");
+
+        std::fs::write(&binary, b"binary-v1-longer").expect("grow binary");
+        assert!(check(&cache, &binary, &calls).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "size change invalidates");
+
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&binary)
+            .expect("open binary");
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(2_000_000_000)),
+        )
+        .expect("set mtime");
+        drop(file);
+        assert!(check(&cache, &binary, &calls).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "mtime change invalidates");
+        assert!(check(&cache, &binary, &calls).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "new mtime is now cached");
+
+        let moved = dir.0.join("llama-server-copy");
+        std::fs::copy(&binary, &moved).expect("copy binary");
+        assert!(check(&cache, &moved, &calls).await.is_ok());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "different path misses existing entry"
+        );
+        assert!(check(&cache, &moved, &calls).await.is_ok());
+        assert!(check(&cache, &binary, &calls).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "both paths now cached");
+    }
+
+    #[tokio::test]
+    async fn version_probe_cache_reuses_glibc_failure_and_skips_transient_caching() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = temp_test_dir("meais-sidecar-glibc-cache");
+        let binary = dir.0.join("llama-server");
+        std::fs::write(&binary, b"binary").expect("write binary");
+        let cache = CompatibilityCache::default();
+
+        let glibc_calls = AtomicUsize::new(0);
+        let glibc_probe = || async {
+            glibc_calls.fetch_add(1, Ordering::SeqCst);
+            ProbeOutcome::Completed(Err(ChatEngineError::SidecarLifecycle(
+                "requires a newer GLIBC (GLIBC_2.99 not found)".into(),
+            )))
+        };
+        let first = cache.check_with(&binary, |_| glibc_probe()).await;
+        let second = cache.check_with(&binary, |_| glibc_probe()).await;
+        assert_eq!(glibc_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(first, Err(ChatEngineError::SidecarLifecycle(ref m)) if m.contains("GLIBC_2.99"))
+        );
+        assert_eq!(
+            first.unwrap_err().to_string(),
+            second.unwrap_err().to_string()
+        );
+
+        let other_binary = dir.0.join("llama-server-transient");
+        std::fs::write(&other_binary, b"binary").expect("write second binary");
+        let transient_calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            cache
+                .check_with(&other_binary, |_| async {
+                    transient_calls.fetch_add(1, Ordering::SeqCst);
+                    ProbeOutcome::TransientFailure
+                })
+                .await
+                .expect("transient failure still warns and continues");
+        }
+        assert_eq!(transient_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn independent_startup_probes_run_concurrently() {
+        use std::sync::Barrier;
+
+        let barrier = Arc::new(Barrier::new(4));
+        let probes = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                tokio::task::spawn_blocking({
+                    let barrier = Arc::clone(&barrier);
+                    move || {
+                        barrier.wait();
+                        1u32
+                    }
+                }),
+                tokio::task::spawn_blocking({
+                    let barrier = Arc::clone(&barrier);
+                    move || {
+                        barrier.wait();
+                        "gpu".to_string()
+                    }
+                }),
+                tokio::task::spawn_blocking({
+                    let barrier = Arc::clone(&barrier);
+                    move || {
+                        barrier.wait();
+                        vec![32usize, 0]
+                    }
+                }),
+                tokio::task::spawn_blocking({
+                    let barrier = Arc::clone(&barrier);
+                    move || {
+                        barrier.wait();
+                        64_000u64
+                    }
+                }),
+            )
+        })
+        .await
+        .expect("blocking probes must overlap rather than wait sequentially");
+
+        assert_eq!(probes.0.unwrap(), 1);
+        assert_eq!(probes.1.as_deref().unwrap(), "gpu");
+        assert_eq!(probes.2.as_deref().unwrap(), &[32, 0]);
+        assert_eq!(probes.3.unwrap(), 64_000);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use meais_chat_engine::max_tokens_for_reasoning;
 use meais_chat_engine::model_supports_thinking;
 use meais_chat_engine::CancellationToken;
@@ -37,6 +38,51 @@ pub enum ChatControl {
     StopSidecar,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContextBudgetKey {
+    session_id: Option<String>,
+    active_leaf_id: Option<String>,
+    message_count: usize,
+    ctx_size: u32,
+    sampling_preset: SamplingPreset,
+    reasoning_effort: Option<ReasoningEffort>,
+    system_prompt: Option<String>,
+}
+
+impl ContextBudgetKey {
+    fn matches(&self, inputs: ContextBudgetInputs<'_>) -> bool {
+        self.session_id.as_deref() == inputs.session_id
+            && self.active_leaf_id.as_deref() == inputs.active_leaf_id
+            && self.message_count == inputs.message_count
+            && self.ctx_size == inputs.ctx_size
+            && self.sampling_preset == inputs.sampling_preset
+            && self.reasoning_effort == inputs.reasoning_effort
+            && self.system_prompt.as_deref() == inputs.system_prompt
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContextBudgetInputs<'a> {
+    session_id: Option<&'a str>,
+    active_leaf_id: Option<&'a str>,
+    message_count: usize,
+    ctx_size: u32,
+    sampling_preset: SamplingPreset,
+    reasoning_effort: Option<ReasoningEffort>,
+    system_prompt: Option<&'a str>,
+}
+
+struct ContextBudgetCache {
+    key: ContextBudgetKey,
+    result: Result<ContextBudgetSummary, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBudgetSummary {
+    pub estimated_total_tokens: u32,
+    pub truncated_messages: usize,
+}
+
 pub struct ChatViewState {
     pub sessions: Vec<meais_chat_engine::SessionMetadata>,
     pub selected_session: Option<String>,
@@ -60,6 +106,9 @@ pub struct ChatViewState {
     pub pending_control: Option<ChatControl>,
     pub notice: Option<String>,
     sidecar_thinking_capable: Option<bool>,
+    context_budget_cache: Option<ContextBudgetCache>,
+    #[cfg(test)]
+    context_budget_calculations: usize,
     live_gpu_receiver: Option<Receiver<Option<InferenceGpuStats>>>,
     last_live_gpu_poll: Option<Instant>,
 }
@@ -94,6 +143,9 @@ impl ChatViewState {
             pending_control: None,
             notice: None,
             sidecar_thinking_capable: None,
+            context_budget_cache: None,
+            #[cfg(test)]
+            context_budget_calculations: 0,
             live_gpu_receiver: None,
             last_live_gpu_poll: None,
         }
@@ -215,12 +267,67 @@ impl ChatViewState {
         }
     }
 
-    pub fn active_messages(&self) -> Vec<StoredMessage> {
+    pub fn active_messages(&self) -> Vec<&StoredMessage> {
         self.session
             .as_ref()
             .and_then(|session| session.active_path().ok())
-            .map(|path| path.into_iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    fn context_budget_inputs(&self) -> ContextBudgetInputs<'_> {
+        let session = self.session.as_ref();
+        ContextBudgetInputs {
+            session_id: session.map(|session| session.metadata.id.as_str()),
+            active_leaf_id: session.and_then(|session| session.metadata.active_leaf_id.as_deref()),
+            message_count: session.map_or(0, |session| session.messages.len()),
+            ctx_size: self.sidecar_config.ctx_size,
+            sampling_preset: self.sampling_preset,
+            reasoning_effort: self.thinking_capable().then_some(self.reasoning_effort),
+            system_prompt: session.and_then(|session| session.metadata.system_prompt.as_deref()),
+        }
+    }
+
+    pub fn context_budget_summary(&mut self) -> Option<ContextBudgetSummary> {
+        let inputs = self.context_budget_inputs();
+        if let Some(cache) = &self.context_budget_cache {
+            if cache.key.matches(inputs) {
+                return cache.result.as_ref().ok().copied();
+            }
+        }
+
+        let key = ContextBudgetKey {
+            session_id: inputs.session_id.map(str::to_owned),
+            active_leaf_id: inputs.active_leaf_id.map(str::to_owned),
+            message_count: inputs.message_count,
+            ctx_size: inputs.ctx_size,
+            sampling_preset: inputs.sampling_preset,
+            reasoning_effort: inputs.reasoning_effort,
+            system_prompt: inputs.system_prompt.map(str::to_owned),
+        };
+        #[cfg(test)]
+        {
+            self.context_budget_calculations += 1;
+        }
+        let messages = self
+            .active_messages()
+            .into_iter()
+            .map(|message| ChatRequestMessage::new(message.role, message.content.clone()))
+            .collect::<Vec<_>>();
+        let sampling = SamplingParams::for_preset(key.sampling_preset);
+        let result = ContextBudgeter::new(key.ctx_size)
+            .prepare(
+                key.system_prompt.as_deref(),
+                &messages,
+                max_tokens_for_reasoning(sampling.max_tokens, key.reasoning_effort),
+            )
+            .map(|prompt| ContextBudgetSummary {
+                estimated_total_tokens: prompt.estimated_total_tokens,
+                truncated_messages: prompt.truncated_messages,
+            })
+            .map_err(|error| error.to_string());
+        let summary = result.as_ref().ok().copied();
+        self.context_budget_cache = Some(ContextBudgetCache { key, result });
+        summary
     }
 
     pub fn branch_options(&self) -> Vec<(String, String)> {
@@ -369,15 +476,57 @@ impl ChatViewState {
                     request.preset,
                     None,
                 );
-                if let Err(error) = store.append_message(&request.session_id, message) {
-                    self.notice = Some(error.to_string());
+                match store.append_message(&request.session_id, message) {
+                    Ok(message)
+                        if self
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.metadata.id == request.session_id) =>
+                    {
+                        let session = self.session.as_mut().expect("session checked above");
+                        session.metadata.active_leaf_id = Some(message.id.clone());
+                        session.metadata.updated_at = Utc::now();
+                        session.messages.push(message);
+                        self.selected_session = Some(request.session_id.clone());
+                        self.rename_title = session.metadata.title.clone();
+                        if let Some(metadata) = self
+                            .sessions
+                            .iter_mut()
+                            .find(|metadata| metadata.id == request.session_id)
+                        {
+                            *metadata = session.metadata.clone();
+                        } else {
+                            self.sessions.push(session.metadata.clone());
+                        }
+                        self.sessions.sort_by(|left, right| {
+                            right
+                                .updated_at
+                                .cmp(&left.updated_at)
+                                .then_with(|| left.id.cmp(&right.id))
+                        });
+                    }
+                    Ok(_) => {
+                        self.select(store, &request.session_id);
+                        self.refresh(store);
+                    }
+                    Err(error) => {
+                        self.notice = Some(error.to_string());
+                        self.select(store, &request.session_id);
+                        self.refresh(store);
+                    }
                 }
             }
-            Ok(_) => self.notice = Some("The local model returned an empty response".into()),
-            Err(error) => self.notice = Some(error),
+            Ok(_) => {
+                self.notice = Some("The local model returned an empty response".into());
+                self.select(store, &request.session_id);
+                self.refresh(store);
+            }
+            Err(error) => {
+                self.notice = Some(error);
+                self.select(store, &request.session_id);
+                self.refresh(store);
+            }
         }
-        self.select(store, &request.session_id);
-        self.refresh(store);
     }
 }
 
@@ -397,7 +546,17 @@ mod tests {
         assert!(state.session.is_some());
         assert!(state.pending_send.is_some());
         assert!(state.generating);
-        assert_eq!(state.active_messages().len(), 1);
+        let messages = state.active_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(std::ptr::eq(
+            messages[0],
+            state
+                .session
+                .as_ref()
+                .expect("session")
+                .message(&messages[0].id)
+                .expect("message")
+        ));
         assert_eq!(
             state
                 .pending_send
@@ -405,5 +564,142 @@ mod tests {
                 .and_then(|request| request.reasoning_effort),
             None
         );
+    }
+
+    #[test]
+    fn context_budget_cache_tracks_inputs_but_not_the_composer() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let store = ChatStore::new(&paths);
+        let mut state = ChatViewState::new(&store);
+        state.composer = "First message".into();
+        state.begin_send(&store);
+
+        assert!(state.context_budget_summary().is_some());
+        assert_eq!(state.context_budget_calculations, 1);
+        state.composer.push_str(" and more typing");
+        assert!(state.context_budget_summary().is_some());
+        assert_eq!(state.context_budget_calculations, 1);
+
+        state.sidecar_config.ctx_size += 256;
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 2);
+        state.sampling_preset = SamplingPreset::Precise;
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 3);
+        state.sidecar_started(true, None);
+        state.sidecar_status = SidecarStatus::Ready;
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 4);
+        state.reasoning_effort = ReasoningEffort::High;
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 5);
+        state
+            .session
+            .as_mut()
+            .expect("session")
+            .metadata
+            .system_prompt = Some("Be concise".into());
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 6);
+        let session = state.session.as_mut().expect("session");
+        session
+            .messages
+            .push(StoredMessage::new(ChatRole::System, "Context", None));
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 7);
+        state
+            .session
+            .as_mut()
+            .expect("session")
+            .metadata
+            .active_leaf_id = None;
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 8);
+        state.session.as_mut().expect("session").metadata.id = "another-session".into();
+        state.context_budget_summary();
+        assert_eq!(state.context_budget_calculations, 9);
+    }
+
+    #[test]
+    fn finish_response_updates_memory_and_persisted_active_path() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let store = ChatStore::new(&paths);
+        let mut state = ChatViewState::new(&store);
+        state.composer = "Hello".into();
+        state.begin_send(&store);
+        let request = state.pending_send.clone().expect("request");
+        let other = store
+            .create_session("Other", DEFAULT_MODEL_ID, None)
+            .expect("other session");
+        state.refresh(&store);
+
+        state.finish_response(&store, &request, Ok("Reply".into()));
+
+        assert!(!state.generating);
+        assert_eq!(
+            state.selected_session.as_deref(),
+            Some(request.session_id.as_str())
+        );
+        let messages = state.active_messages();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "Reply");
+        assert_eq!(
+            messages[1].parent_id.as_deref(),
+            Some(request.user_message_id.as_str())
+        );
+        let session = state.session.as_ref().expect("session");
+        assert_eq!(
+            session.metadata.active_leaf_id.as_deref(),
+            Some(messages[1].id.as_str())
+        );
+        assert_eq!(state.sessions[0].id, request.session_id);
+        assert_eq!(state.sessions[1].id, other.id);
+        assert_eq!(
+            state.sessions[0].active_leaf_id,
+            session.metadata.active_leaf_id
+        );
+
+        let persisted = store
+            .load_session(&request.session_id)
+            .expect("persisted session");
+        assert_eq!(session.messages, persisted.messages);
+        assert_eq!(
+            session.metadata.active_leaf_id,
+            persisted.metadata.active_leaf_id
+        );
+        let persisted_list = store.list_sessions().expect("session list");
+        assert_eq!(persisted_list[0].id, request.session_id);
+        assert_eq!(persisted_list[1].id, other.id);
+    }
+
+    #[test]
+    fn finish_response_reloads_request_session_after_a_conversation_switch() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let store = ChatStore::new(&paths);
+        let mut state = ChatViewState::new(&store);
+        state.composer = "Hello".into();
+        state.begin_send(&store);
+        let request = state.pending_send.clone().expect("request");
+        let other = store
+            .create_session("Other", DEFAULT_MODEL_ID, None)
+            .expect("other session");
+        state.select(&store, &other.id);
+
+        state.finish_response(&store, &request, Ok("Reply".into()));
+
+        assert_eq!(
+            state.selected_session.as_deref(),
+            Some(request.session_id.as_str())
+        );
+        let messages = state.active_messages();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "Reply");
+        let persisted = store
+            .load_session(&request.session_id)
+            .expect("persisted session");
+        assert_eq!(state.session.expect("session"), persisted);
     }
 }
