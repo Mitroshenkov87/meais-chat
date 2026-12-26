@@ -1,9 +1,12 @@
 use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::Write,
+    collections::{HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 
 use chrono::{DateTime, Utc};
 use meais_core::MeaisPaths;
@@ -78,17 +81,54 @@ impl StoredMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredSession {
     pub metadata: SessionMetadata,
     pub messages: Vec<StoredMessage>,
+    #[serde(skip)]
+    message_index: HashMap<String, usize>,
+}
+
+#[derive(Deserialize)]
+struct StoredSessionData {
+    metadata: SessionMetadata,
+    messages: Vec<StoredMessage>,
+}
+
+impl<'de> Deserialize<'de> for StoredSession {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let data = StoredSessionData::deserialize(deserializer)?;
+        Ok(Self::new(data.metadata, data.messages))
+    }
 }
 
 impl StoredSession {
-    pub fn message(&self, message_id: &str) -> Option<&StoredMessage> {
-        self.messages
+    pub fn new(metadata: SessionMetadata, messages: Vec<StoredMessage>) -> Self {
+        let message_index = messages
             .iter()
-            .find(|message| message.id == message_id)
+            .enumerate()
+            .map(|(index, message)| (message.id.clone(), index))
+            .collect();
+        Self {
+            metadata,
+            messages,
+            message_index,
+        }
+    }
+
+    pub fn push_message(&mut self, message: StoredMessage) {
+        self.message_index
+            .insert(message.id.clone(), self.messages.len());
+        self.messages.push(message);
+    }
+
+    pub fn message(&self, message_id: &str) -> Option<&StoredMessage> {
+        self.message_index
+            .get(message_id)
+            .and_then(|index| self.messages.get(*index))
     }
 
     pub fn children(&self, parent_id: Option<&str>) -> Vec<&StoredMessage> {
@@ -121,11 +161,71 @@ impl StoredSession {
         path.reverse();
         Ok(path)
     }
+
+    /// Add a validated child without reading the whole JSONL file back.
+    pub fn push(&mut self, message: StoredMessage) {
+        self.metadata.active_leaf_id = Some(message.id.clone());
+        self.metadata.updated_at = Utc::now();
+        self.message_index
+            .insert(message.id.clone(), self.messages.len());
+        self.messages.push(message);
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ChatStore {
     root: PathBuf,
+    appends: Option<std::sync::Arc<AppendWriter>>,
+}
+
+/// One ordered queue handles all UI clones without racing JSONL appends.
+#[derive(Debug)]
+struct AppendWriter {
+    sender: std::sync::Mutex<Option<Sender<AppendJob>>>,
+    worker: std::sync::Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+struct AppendJob {
+    session_id: String,
+    message: StoredMessage,
+    result: Sender<Result<StoredMessage>>,
+}
+
+impl AppendWriter {
+    fn new(root: PathBuf) -> Self {
+        let (sender, receiver) = mpsc::channel::<AppendJob>();
+        let worker = thread::Builder::new()
+            .name("meais-chat-persistence".into())
+            .spawn(move || {
+                let store = ChatStore {
+                    root,
+                    appends: None,
+                };
+                while let Ok(job) = receiver.recv() {
+                    let result = store.append_message(&job.session_id, job.message);
+                    let _ = job.result.send(result);
+                }
+            })
+            .expect("start chat persistence worker");
+        Self {
+            sender: std::sync::Mutex::new(Some(sender)),
+            worker: std::sync::Mutex::new(Some(worker)),
+        }
+    }
+}
+
+impl Drop for AppendWriter {
+    fn drop(&mut self) {
+        // Close the channel before joining, letting already queued records drain.
+        if let Ok(sender) = self.sender.get_mut() {
+            sender.take();
+        }
+        if let Ok(worker) = self.worker.get_mut() {
+            if let Some(worker) = worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 
 impl ChatStore {
@@ -134,7 +234,34 @@ impl ChatStore {
     }
 
     pub fn from_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        let appends = AppendWriter::new(root.clone());
+        Self {
+            root,
+            appends: Some(std::sync::Arc::new(appends)),
+        }
+    }
+
+    /// Queue an append for a background worker. Callers that need persistence
+    /// to complete before continuing (CLI and APIs) use `append_message`.
+    pub fn append_message_deferred(
+        &self,
+        session_id: &str,
+        message: StoredMessage,
+    ) -> Result<Receiver<Result<StoredMessage>>> {
+        let (result, receiver) = mpsc::channel();
+        self.appends
+            .as_ref()
+            .and_then(|appends| appends.sender.lock().ok())
+            .and_then(|sender| sender.as_ref().cloned())
+            .ok_or_else(|| ChatEngineError::Store("chat persistence is shut down".into()))?
+            .send(AppendJob {
+                session_id: session_id.into(),
+                message,
+                result,
+            })
+            .map_err(|_| ChatEngineError::Store("chat persistence is shut down".into()))?;
+        Ok(receiver)
     }
 
     pub fn root(&self) -> &Path {
@@ -230,7 +357,7 @@ impl ChatStore {
             )));
         }
         let messages = read_messages(&directory.join(MESSAGES_FILE))?;
-        let session = StoredSession { metadata, messages };
+        let session = StoredSession::new(metadata, messages);
         validate_session(&session)?;
         Ok(session)
     }
@@ -256,8 +383,16 @@ impl ChatStore {
         }
         session.metadata.active_leaf_id = Some(message.id.clone());
         session.metadata.updated_at = Utc::now();
-        session.messages.push(message.clone());
-        self.save_session(&session)?;
+        session.push(message.clone());
+        let directory = self.session_dir(session_id)?;
+        if let Err(error) = self.append_record(&directory.join(MESSAGES_FILE), &message) {
+            // Torn legacy JSONL cannot safely accept another record. Preserve
+            // the already validated history with a complete atomic fallback.
+            eprintln!("chat append failed, rewriting validated history: {error}");
+            self.save_session(&session)?;
+        } else {
+            write_json_atomic(&directory.join(SESSION_FILE), &session.metadata)?;
+        }
         Ok(message)
     }
 
@@ -325,6 +460,24 @@ impl ChatStore {
         self.save_session(session)
     }
 
+    fn append_record(&self, path: &Path, message: &StoredMessage) -> Result<()> {
+        let mut encoded = serde_json::to_vec(message)?;
+        let path_to_append = path;
+        if file_needs_record_separator(path_to_append)? {
+            encoded.insert(0, b'\n');
+        }
+        encoded.push(b'\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| ChatEngineError::io(format!("opening {}", path.display()), error))?;
+        file.write_all(&encoded)
+            .map_err(|error| ChatEngineError::io(format!("appending {}", path.display()), error))?;
+        file.sync_all()
+            .map_err(|error| ChatEngineError::io(format!("syncing {}", path.display()), error))
+    }
+
     fn save_session(&self, session: &StoredSession) -> Result<()> {
         let directory = self.session_dir(&session.metadata.id)?;
         let mut jsonl = Vec::new();
@@ -349,6 +502,31 @@ impl ChatStore {
         }
         Ok(self.root.join(session_id))
     }
+}
+
+fn file_needs_record_separator(path: &Path) -> Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(ChatEngineError::io(
+                format!("opening {} for append validation", path.display()),
+                error,
+            ));
+        }
+    };
+    let length = file
+        .seek(SeekFrom::End(0))
+        .map_err(|error| ChatEngineError::io(format!("seeking {}", path.display()), error))?;
+    if length == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))
+        .map_err(|error| ChatEngineError::io(format!("seeking {}", path.display()), error))?;
+    let mut last = [0];
+    file.read_exact(&mut last)
+        .map_err(|error| ChatEngineError::io(format!("reading {}", path.display()), error))?;
+    Ok(last[0] != b'\n')
 }
 
 fn validate_session(session: &StoredSession) -> Result<()> {
@@ -439,4 +617,95 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, ChatStore, SessionMetadata) {
+        let directory = tempfile::tempdir().expect("temporary chat store");
+        let store = ChatStore::from_root(directory.path());
+        let metadata = store
+            .create_session("test", "model", None)
+            .expect("create session");
+        (directory, store, metadata)
+    }
+
+    #[test]
+    fn append_message_preserves_the_existing_jsonl_prefix() {
+        let (_directory, store, metadata) = store();
+        let first = StoredMessage::new(ChatRole::User, "hello", None);
+        store
+            .append_message(&metadata.id, first.clone())
+            .expect("first append");
+        let path = store.root().join(&metadata.id).join(MESSAGES_FILE);
+        let prefix = fs::read(&path).expect("first JSONL bytes");
+        let second = StoredMessage::new(ChatRole::Assistant, "world", Some(first.id.clone()));
+        store
+            .append_message(&metadata.id, second.clone())
+            .expect("second append");
+
+        let actual = fs::read(&path).expect("appended JSONL bytes");
+        assert!(actual.starts_with(&prefix));
+        assert!(actual.ends_with(b"\n"));
+        let session = store.load_session(&metadata.id).expect("reloaded session");
+        assert_eq!(session.message(&second.id).expect("indexed child"), &second);
+        assert_eq!(
+            session
+                .active_path()
+                .expect("active path")
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            ["hello", "world"]
+        );
+    }
+
+    #[test]
+    fn append_message_recovers_a_legacy_missing_final_newline() {
+        let (_directory, store, metadata) = store();
+        let first = StoredMessage::new(ChatRole::User, "hello", None);
+        store
+            .append_message(&metadata.id, first.clone())
+            .expect("first append");
+        let path = store.root().join(&metadata.id).join(MESSAGES_FILE);
+        let mut bytes = fs::read(&path).expect("legacy bytes");
+        bytes.pop();
+        fs::write(&path, bytes).expect("legacy JSONL without final newline");
+        store
+            .append_message(
+                &metadata.id,
+                StoredMessage::new(ChatRole::Assistant, "world", Some(first.id)),
+            )
+            .expect("append after legacy file");
+        let loaded = store
+            .load_session(&metadata.id)
+            .expect("valid legacy append");
+        assert_eq!(loaded.messages.len(), 2);
+    }
+
+    #[test]
+    fn deferred_appends_are_ordered_and_shared_across_clones() {
+        let (_directory, store, metadata) = store();
+        let first = StoredMessage::new(ChatRole::User, "hello", None);
+        let first_receiver = store
+            .append_message_deferred(&metadata.id, first.clone())
+            .expect("queue first message");
+        let second = StoredMessage::new(ChatRole::Assistant, "world", Some(first.id.clone()));
+        let second_receiver = store
+            .clone()
+            .append_message_deferred(&metadata.id, second.clone())
+            .expect("queue child through clone");
+        for receiver in [first_receiver, second_receiver] {
+            receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("background result")
+                .expect("append result");
+        }
+        let loaded = store.load_session(&metadata.id).expect("persisted session");
+        assert_eq!(loaded.messages, [first, second]);
+    }
 }

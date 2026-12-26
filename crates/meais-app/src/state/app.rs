@@ -355,6 +355,7 @@ pub struct AppState {
     pub jobs: JobsState,
     pub thumbnails: ThumbnailCache,
     pub toasts: ToastCenter,
+    pub(crate) session_revision: u64,
 }
 
 impl AppState {
@@ -431,10 +432,18 @@ impl AppState {
             jobs,
             thumbnails: ThumbnailCache::default(),
             toasts: ToastCenter::default(),
+            session_revision: 1,
         }
     }
 
+    /// UI input and completed background state transitions increment this once;
+    /// autosave can then skip expensive snapshots while nothing has changed.
+    pub(crate) fn mark_session_dirty(&mut self) {
+        self.session_revision = self.session_revision.wrapping_add(1);
+    }
+
     pub fn set_nsfw_enabled(&mut self, enabled: bool) {
+        self.mark_session_dirty();
         self.settings.nsfw_enabled = enabled;
         self.images.set_nsfw_enabled(enabled);
     }
@@ -749,9 +758,11 @@ impl AppState {
 
     pub fn poll_cross_tab(&mut self) {
         while let Some(dispatch) = self.cross_tab.dispatcher.try_next() {
+            self.mark_session_dirty();
             self.apply_dispatch(dispatch);
         }
         while let Some(envelope) = self.cross_tab.viewer_dispatcher.try_next() {
+            self.mark_session_dirty();
             self.apply_viewer_handoff(envelope);
         }
     }

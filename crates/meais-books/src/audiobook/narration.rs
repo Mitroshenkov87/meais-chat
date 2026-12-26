@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::audiobook::audio::{
-    inspect_audio, read_audio, trim_silence_detailed, write_audio, AudioBuffer, TrimConfig,
+    inspect_audio, inspect_flac_bytes, is_flac_bytes, read_audio, trim_silence_detailed,
+    write_audio, AudioBuffer, TrimConfig,
 };
 use crate::audiobook::chunking::{chunk_paragraphs_with_limits, ChunkLimits, PauseSettings};
 use crate::audiobook::model::{detect_text_language, Chapter};
@@ -122,16 +123,24 @@ impl NarrationCache {
         self.root.join("manifests").join(format!("{key}.json"))
     }
 
+    fn entry_path(&self, key: &str) -> PathBuf {
+        let path = self.path(key);
+        let legacy = path.with_extension("wav");
+        if !legacy.is_file()
+            || (path.is_file() && fs::read(&path).is_ok_and(|bytes| is_flac_bytes(&bytes)))
+            || !fs::read(&legacy).is_ok_and(|bytes| {
+                bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")
+            })
+        {
+            path
+        } else {
+            legacy
+        }
+    }
+
     pub fn get(&self, text: &str, settings: &NarrationSettings) -> Option<PathBuf> {
         let key = Self::key(text, settings);
-        self.valid_entry(&key).map(|_| {
-            let path = self.path(&key);
-            if path.is_file() {
-                path
-            } else {
-                path.with_extension("wav")
-            }
-        })
+        self.valid_entry(&key).map(|_| self.entry_path(&key))
     }
 
     pub fn valid_entry(&self, key: &str) -> Option<CacheManifest> {
@@ -140,21 +149,25 @@ impl NarrationCache {
         if manifest.version != 1 || manifest.key != key {
             return None;
         }
-        let flac = self.path(key);
-        let path = if flac.is_file() {
-            flac
-        } else {
-            flac.with_extension("wav")
-        };
+        let path = self.entry_path(key);
         let bytes = fs::read(&path).ok()?;
         if hex::encode(Sha256::digest(&bytes)) != manifest.wav_sha256 {
             return None;
         }
-        let audio = read_audio(&path).ok()?;
-        if audio.frame_count() == 0
-            || audio.sample_rate != manifest.sample_rate
-            || audio.channels != manifest.channels
-        {
+        // Hash and inspect one byte buffer: FLAC STREAMINFO is sufficient for
+        // cache validation and does not require decoding the entire sample.
+        let (frames, sample_rate, channels) = if is_flac_bytes(&bytes) {
+            let metadata = inspect_flac_bytes(&bytes).ok()?;
+            (metadata.frames, metadata.sample_rate, metadata.channels)
+        } else {
+            let audio = read_audio(&path).ok()?;
+            (
+                audio.frame_count() as u64,
+                audio.sample_rate,
+                audio.channels,
+            )
+        };
+        if frames == 0 || sample_rate != manifest.sample_rate || channels != manifest.channels {
             return None;
         }
         Some(manifest)
@@ -177,7 +190,11 @@ impl NarrationCache {
         }
         let bytes = fs::read(&destination)
             .map_err(|error| BooksError::io(format!("reading {}", destination.display()), error))?;
-        let metadata = inspect_audio(&destination)?;
+        let metadata = if is_flac_bytes(&bytes) {
+            inspect_flac_bytes(&bytes)?
+        } else {
+            inspect_audio(&destination)?
+        };
         let manifest = CacheManifest {
             version: 1,
             key: key.clone(),
@@ -283,11 +300,9 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
             return Err(BooksError::Cancelled);
         }
         let key = NarrationCache::key(&chunk.text, &settings);
-        if cache.valid_entry(&key).is_some() {
+        if let Some(path) = cache.get(&chunk.text, &settings) {
             cached += 1;
-            paths.push(cache.get(&chunk.text, &settings).ok_or_else(|| {
-                BooksError::InvalidState("validated narration cache entry disappeared".into())
-            })?);
+            paths.push(path);
             continue;
         }
         let path = cache.path(&key);
@@ -352,13 +367,15 @@ pub async fn narrate_chapter_with<S: ChunkSynthesizer + ?Sized>(
 }
 
 fn join_narration_chunks(paths: &[PathBuf], pauses: &[u64], output: &Path) -> Result<AudioBuffer> {
-    let first = read_audio(&paths[0])?;
+    let decoded = paths.iter().map(read_audio).collect::<Result<Vec<_>>>()?;
+    let first = &decoded[0];
     let sample_rate = first.sample_rate;
     let channels = first.channels;
     let mut output_audio = AudioBuffer::silence(0, sample_rate, channels);
     let mut trailing_frames = 0;
-    for (index, path) in paths.iter().enumerate() {
-        let trimmed = trim_silence_detailed(&read_audio(path)?, TrimConfig::default())?;
+    for (index, audio) in decoded.iter().enumerate() {
+        let cached = trim_silence_detailed(audio, TrimConfig::default())?;
+        let trimmed = cached;
         if index > 0 {
             let wanted = (u128::from(sample_rate) * u128::from(pauses[index - 1]) / 1_000) as usize;
             let missing = wanted.saturating_sub(trailing_frames + trimmed.leading_frames);

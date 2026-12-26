@@ -26,6 +26,11 @@ from _meais_models import (
 from _meais_wire import Cancelled, DomainError, InvalidRequest, ModelMissing, check_cancelled, emit_log, emit_progress, run_worker_main
 
 
+_QWEN_TTS_MODEL_CACHE = {}
+_QWEN_CLONE_PROMPT_CACHE = {}
+_OPUS_MT_MODEL_CACHE = {}
+
+
 def _path(value, name):
     if not isinstance(value, str) or not value:
         raise InvalidRequest(f"{name} must be a nonempty path")
@@ -607,6 +612,25 @@ def _attach_reference_clips(transcript, vocals_path, clips_dir):
         profile["reference_clips"] = [entry for _, _, entry in candidates[:4]]
 
 
+def _qwen_clone_prompt(model, reference, reference_text, adapter_root, request_id):
+    from books_worker import _create_voice_clone_prompt, _normalize_ref_audio
+
+    reference = Path(reference).expanduser().resolve()
+    stat = reference.stat()
+    key = (
+        id(model), str(reference), stat.st_mtime_ns, stat.st_size,
+        reference_text, str(adapter_root) if adapter_root is not None else None,
+    )
+    if key not in _QWEN_CLONE_PROMPT_CACHE:
+        with tempfile.TemporaryDirectory(prefix="meais-dub-ref-") as temporary:
+            ref_path = _normalize_ref_audio(reference, Path(temporary))
+            _QWEN_CLONE_PROMPT_CACHE[key] = _create_voice_clone_prompt(
+                model, ref_path, reference_text,
+                adapter_root=adapter_root, request_id=request_id,
+            )
+    return _QWEN_CLONE_PROMPT_CACHE[key]
+
+
 def _qwen_clone(request_id, data, model_id):
     if force_cpu() or not has_torch() or not has_package("qwen_tts") or not resolve_model_files(model_id):
         return None
@@ -615,10 +639,13 @@ def _qwen_clone(request_id, data, model_id):
         from qwen_tts import Qwen3TTSModel
 
         device = "cuda" if has_cuda() else "cpu"
-        model = Qwen3TTSModel.from_pretrained(
-            str(resolve_model_dir(model_id)), device_map="cuda" if device == "cuda" else None,
-            dtype=torch.bfloat16 if device == "cuda" else torch.float32, attn_implementation="sdpa",
-        )
+        cache_key = (model_id, device)
+        if cache_key not in _QWEN_TTS_MODEL_CACHE:
+            _QWEN_TTS_MODEL_CACHE[cache_key] = Qwen3TTSModel.from_pretrained(
+                str(resolve_model_dir(model_id)), device_map="cuda" if device == "cuda" else None,
+                dtype=torch.bfloat16 if device == "cuda" else torch.float32, attn_implementation="sdpa",
+            )
+        model = _QWEN_TTS_MODEL_CACHE[cache_key]
         from books_worker import (
             _adapter_reference_text,
             _apply_voice_adapter,
@@ -626,7 +653,6 @@ def _qwen_clone(request_id, data, model_id):
             _find_ref_sample,
             _generate_tts,
             _generated_samples,
-            _normalize_ref_audio,
         )
 
         parameters = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
@@ -676,12 +702,9 @@ def _qwen_clone(request_id, data, model_id):
         check_cancelled()
         emit_progress(request_id, 0.5, "synthesizing", model_id)
         if reference:
-            with tempfile.TemporaryDirectory(prefix="meais-dub-ref-") as temporary:
-                ref_path = _normalize_ref_audio(Path(reference), Path(temporary))
-                prompt = _create_voice_clone_prompt(
-                    model, ref_path, reference_text,
-                    adapter_root=adapter_root, request_id=request_id,
-                )
+            prompt = _qwen_clone_prompt(
+                model, reference, reference_text, adapter_root, request_id,
+            )
             waveforms, rate = model.generate_voice_clone(text=text, language=language, voice_clone_prompt=prompt)
             samples = waveforms[0]
         else:
@@ -842,14 +865,18 @@ def translate(request_id, data, parameters=None):
         import torch
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-        root = str(resolve_model_dir(model_id))
-        tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
-        model = AutoModelForSeq2SeqLM.from_pretrained(
-            root, local_files_only=True,
-            dtype=torch.bfloat16 if has_cuda() else torch.float32,
-        ).eval()
         device = "cuda" if has_cuda() else "cpu"
-        model.to(device)
+        cache_key = (model_id, device)
+        if cache_key not in _OPUS_MT_MODEL_CACHE:
+            root = str(resolve_model_dir(model_id))
+            tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
+            model = AutoModelForSeq2SeqLM.from_pretrained(
+                root, local_files_only=True,
+                dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+            ).eval()
+            model.to(device)
+            _OPUS_MT_MODEL_CACHE[cache_key] = (tokenizer, model)
+        tokenizer, model = _OPUS_MT_MODEL_CACHE[cache_key]
         translations = []
         for start in range(0, len(texts), 8):
             check_cancelled()
@@ -875,13 +902,6 @@ def translate(request_id, data, parameters=None):
         raise
     except Exception as error:
         raise DomainError(f"Opus-MT translation failed: {error}") from error
-    finally:
-        if model is not None:
-            model.to("cpu")
-            if has_cuda():
-                import torch
-
-                torch.cuda.empty_cache()
 
 
 def dispatch(request_id, operation, data, parameters):

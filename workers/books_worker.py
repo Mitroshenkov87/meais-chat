@@ -38,6 +38,14 @@ TTS_TOKEN_ALLOWANCE = 36
 TTS_MIN_NEW_TOKENS = 144  # 12 seconds at the 12 Hz codec rate.
 TTS_ABSOLUTE_MAX_NEW_TOKENS = 2048
 
+# The Rust worker pool keeps this process alive between chunks. Keep heavyweight
+# inference objects at module scope so subsequent requests reuse them.
+_TTS_MODEL_CACHE = {}
+_TTS_ACTIVE_ADAPTERS = {}
+_RUACCENT_ENGINE = None
+_RUACCENT_KEY = None
+_VOICE_PROMPT_CACHE = {}
+
 
 def _tts_max_new_tokens(text):
     # At 12 codec tokens/s and roughly 12 spoken characters/s, the expected
@@ -217,7 +225,11 @@ def _uuid_value(value, name, default=None):
         raise InvalidRequest(f"{name} must be a UUID") from error
 
 
-def _load_tts(model_id):
+def _load_tts(model_id, use_cache=True):
+    device = "cuda" if has_cuda() else "cpu"
+    cache_key = (model_id, device)
+    if use_cache and cache_key in _TTS_MODEL_CACHE:
+        return _TTS_MODEL_CACHE[cache_key]
     if force_cpu() or not has_torch() or not resolve_model_files(model_id):
         return None
     if not has_package("qwen_tts") and not has_package("transformers"):
@@ -244,6 +256,8 @@ def _load_tts(model_id):
             )
             if has_cuda():
                 model = model.cuda()
+        if use_cache:
+            _TTS_MODEL_CACHE[cache_key] = model
         return model
     except (Cancelled, InvalidRequest):
         raise
@@ -282,8 +296,26 @@ def _apply_voice_adapter(model, data):
     voice_id = data.get("voice_id", data.get("speaker"))
     if not adapter_id and isinstance(voice_id, str) and resolve_model_dir(voice_id):
         adapter_id = voice_id
+
+    target = getattr(getattr(model, "model", model), "talker", model)
+    model_key = id(model)
+    active_id = _TTS_ACTIVE_ADAPTERS.get(model_key)
+    loaded = set(getattr(target, "peft_config", {}) or {})
+    if active_id is not None:
+        loaded.add(active_id)
     if not adapter_id:
+        # A no-voice request after an adapted request must run the base model,
+        # not silently retain the previous voice.
+        if active_id is not None or loaded:
+            unload = getattr(target, "unload", None)
+            if not callable(unload):
+                raise DomainError("the active voice adapter cannot be detached from this TTS runtime")
+            target = unload()
+            model.model.talker = target
+            _TTS_ACTIVE_ADAPTERS.pop(model_key, None)
         return None
+    if active_id == adapter_id:
+        return adapter_id
     if not has_package("peft"):
         raise DomainError("a voice adapter was supplied but PEFT is unavailable")
     files = resolve_model_files(adapter_id, (".safetensors", ".bin", ".json"))
@@ -300,9 +332,17 @@ def _apply_voice_adapter(model, data):
     try:
         from peft import PeftModel
 
-        target = getattr(getattr(model, "model", model), "talker", model)
-        adapted = PeftModel.from_pretrained(target, str(resolve_model_dir(adapter_id)), is_trainable=False)
-        model.model.talker = adapted
+        if adapter_id in loaded:
+            target.set_adapter(adapter_id)
+        elif loaded:
+            target.load_adapter(str(adapter_root), adapter_name=adapter_id, is_trainable=False)
+            target.set_adapter(adapter_id)
+        else:
+            target = PeftModel.from_pretrained(
+                target, str(adapter_root), adapter_name=adapter_id, is_trainable=False,
+            )
+            model.model.talker = target
+        _TTS_ACTIVE_ADAPTERS[model_key] = adapter_id
         return adapter_id
     except (Cancelled, InvalidRequest):
         raise
@@ -378,16 +418,31 @@ def _default_reference_voice(request_id=None):
     return _find_ref_sample(voice), reference_text, voice
 
 
+def _cached_voice_clone_prompt(model, reference, reference_text, adapter_root=None, request_id=None):
+    reference = Path(reference).expanduser().resolve()
+    stat = reference.stat()
+    cache_key = (
+        id(model), str(reference), stat.st_mtime_ns, stat.st_size,
+        reference_text, str(adapter_root) if adapter_root is not None else None,
+    )
+    if cache_key not in _VOICE_PROMPT_CACHE:
+        with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
+            normalized = _normalize_ref_audio(reference, Path(temporary))
+            _VOICE_PROMPT_CACHE[cache_key] = _create_voice_clone_prompt(
+                model, normalized, reference_text,
+                adapter_root=adapter_root, request_id=request_id,
+            )
+    return _VOICE_PROMPT_CACHE[cache_key]
+
+
 def _generate_without_reference(model, data, text, language, kwargs, request_id=None):
     model_type = _tts_model_type(model)
     if model_type == "base" and hasattr(model, "generate_voice_clone"):
         reference, reference_text, voice_root = _default_reference_voice(request_id)
-        with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
-            reference = _normalize_ref_audio(reference, Path(temporary))
-            prompt = _create_voice_clone_prompt(
-                model, reference, reference_text,
-                adapter_root=voice_root, request_id=request_id,
-            )
+        prompt = _cached_voice_clone_prompt(
+            model, reference, reference_text,
+            adapter_root=voice_root, request_id=request_id,
+        )
         return model.generate_voice_clone(
             text=text, language=language, voice_clone_prompt=prompt, **kwargs
         )
@@ -428,9 +483,7 @@ def _generate_tts(model, data, text, request_id=None):
     references = data.get("reference_audio") or []
     if isinstance(references, (str, Path)):
         references = [references]
-    with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
-        references = [_normalize_ref_audio(Path(path), Path(temporary)) for path in references]
-        return _generate_with_references(model, data, text, language, references, request_id)
+    return _generate_with_references(model, data, text, language, references, request_id)
 
 
 def _generate_with_references(model, data, text, language, references, request_id=None):
@@ -461,20 +514,18 @@ def _generate_with_references(model, data, text, language, references, request_i
     if hasattr(model, "generate_voice_clone"):
         prompt = None
         if references:
-            prompt = model.create_voice_clone_prompt(
-                ref_audio=str(references[0]), ref_text=ref_text or "", x_vector_only_mode=not bool(ref_text)
+            prompt = _cached_voice_clone_prompt(
+                model, references[0], ref_text or "", request_id=request_id,
             )
         elif hasattr(model, "create_voice_clone_prompt") and data.get("voice_model_id"):
             adapter_root = resolve_model_dir(data["voice_model_id"])
             reference = _find_ref_sample(adapter_root)
             if reference is not None:
                 resolved_ref_text = (ref_text or "").strip() or _adapter_reference_text(adapter_root)
-                with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
-                    reference = _normalize_ref_audio(reference, Path(temporary))
-                    prompt = _create_voice_clone_prompt(
-                        model, reference, resolved_ref_text,
-                        adapter_root=adapter_root, request_id=request_id,
-                    )
+                prompt = _cached_voice_clone_prompt(
+                    model, reference, resolved_ref_text,
+                    adapter_root=adapter_root, request_id=request_id,
+                )
         if prompt is None and not references:
             return _generate_without_reference(model, data, text, language, kwargs, request_id)
         return model.generate_voice_clone(
@@ -597,17 +648,25 @@ def synthesize(request_id, data, parameters=None):
 
 
 def _model_accentuate(text, data, parameters):
+    global _RUACCENT_ENGINE, _RUACCENT_KEY
+
     model_id = request_model_id(data if isinstance(data, dict) else {}, parameters, "model_id", default="mirror-ruaccent-accentuator")
     if force_cpu() or not has_package("ruaccent") or not resolve_model_files(model_id):
         return None
     try:
-        from ruaccent import RUAccent
+        device = "CUDA" if has_cuda() else "CPU"
+        cache_key = (model_id, device)
+        if _RUACCENT_ENGINE is None or _RUACCENT_KEY != cache_key:
+            from ruaccent import RUAccent
 
-        engine = RUAccent()
-        engine.load(
-            omograph_model_size="turbo2", use_dictionary=False,
-            device="CUDA" if has_cuda() else "CPU", workdir=str(resolve_model_dir(model_id)),
-        )
+            engine = RUAccent()
+            engine.load(
+                omograph_model_size="turbo2", use_dictionary=False,
+                device=device, workdir=str(resolve_model_dir(model_id)),
+            )
+            _RUACCENT_ENGINE = engine
+            _RUACCENT_KEY = cache_key
+        engine = _RUACCENT_ENGINE
         acute = "\u0301"
         vowels = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
         marked = re.sub(f"([{vowels}]){acute}", r"+\1", text)
@@ -757,7 +816,7 @@ def _training_step_plan(clip_count, max_steps, epochs, accumulation):
 
 
 def _train_voice_model_rows(request_id, data, model_id, manifest_path, rows):
-    model = _load_tts(model_id)
+    model = _load_tts(model_id, use_cache=False)
     if model is None:
         return None
     try:

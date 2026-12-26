@@ -25,6 +25,11 @@ incremental = false
 [profile.dev.package."*"]
 debug = 0
 
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+
 [workspace.dependencies]
 ab_glyph = "0.2.33"
 serde = { version = "1.0", features = ["derive"] }

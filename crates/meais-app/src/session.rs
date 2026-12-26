@@ -1,5 +1,6 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -36,6 +37,9 @@ use crate::state::{AppState, BooksMode, LoraStudioTab, QualityPreset, StudioTab}
 
 const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 const SNAPSHOT_POLL: Duration = Duration::from_secs(1);
+
+type SaveRequest = (u64, SessionSnapshot);
+type SaveResult = (u64, io::Result<DateTime<Utc>>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -455,13 +459,19 @@ pub struct SessionManager {
     recovered_from_backup: bool,
     last_saved_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
-    last_observed: String,
+    observed_revision: u64,
     pending_since: Option<Instant>,
     last_poll: Instant,
     last_save: Instant,
     discarded: bool,
     was_enabled: bool,
     clean: bool,
+    save_sender: Option<mpsc::SyncSender<SaveRequest>>,
+    save_receiver: Receiver<SaveResult>,
+    save_worker: Option<std::thread::JoinHandle<()>>,
+    outstanding_save: bool,
+    #[cfg(test)]
+    snapshot_captures: usize,
 }
 
 impl SessionManager {
@@ -500,9 +510,9 @@ impl SessionManager {
         if let Some(error) = &last_error {
             state.error_toast(format!("Session restore failed: {error}"));
         }
-        let last_observed = snapshot_json(state)?;
         let was_enabled = state.settings.autosave_enabled;
         let now = Instant::now();
+        let (save_sender, save_receiver, save_worker) = spawn_session_writer(store.clone());
         Ok(Self {
             store,
             unclean_shutdown,
@@ -510,31 +520,32 @@ impl SessionManager {
             recovered_from_backup,
             last_saved_at,
             last_error,
-            last_observed,
+            observed_revision: state.session_revision,
             pending_since: None,
             last_poll: now,
             last_save: now,
             discarded: false,
             was_enabled,
             clean: false,
+            save_sender: Some(save_sender),
+            save_receiver,
+            save_worker: Some(save_worker),
+            outstanding_save: false,
+            #[cfg(test)]
+            snapshot_captures: 0,
         })
     }
 
     pub fn poll(&mut self, state: &mut AppState) {
+        self.poll_background_save(state);
         if self.clean || self.last_poll.elapsed() < SNAPSHOT_POLL {
             return;
         }
         self.last_poll = Instant::now();
-        let serialized = match snapshot_json(state) {
-            Ok(serialized) => serialized,
-            Err(error) => {
-                self.remember_error(state, error.to_string());
-                return;
-            }
-        };
-        if serialized != self.last_observed {
-            self.last_observed = serialized;
-            self.pending_since = Some(Instant::now());
+        let revision = state.session_revision;
+        if revision != self.observed_revision {
+            self.observed_revision = revision;
+            self.pending_since.get_or_insert_with(Instant::now);
             self.discarded = false;
         }
         let disabling = self.was_enabled && !state.settings.autosave_enabled;
@@ -545,8 +556,8 @@ impl SessionManager {
             && !self.discarded
             && self.last_save.elapsed()
                 >= Duration::from_secs(state.settings.autosave_interval_seconds.clamp(5, 3_600));
-        if changed || periodic {
-            if let Err(error) = self.save_now(state) {
+        if (changed || periodic) && !self.outstanding_save {
+            if let Err(error) = self.queue_save(state) {
                 self.remember_error(state, error.to_string());
             }
         }
@@ -554,19 +565,15 @@ impl SessionManager {
     }
 
     pub fn save_now(&mut self, state: &mut AppState) -> io::Result<Value> {
-        let saved_at = self.store.save(&SessionSnapshot::capture(state))?;
-        self.last_saved_at = Some(saved_at);
-        self.last_save = Instant::now();
-        self.last_observed = snapshot_json(state)?;
-        self.pending_since = None;
-        self.discarded = false;
-        self.last_error = None;
-        self.was_enabled = state.settings.autosave_enabled;
-        self.clean = false;
-        Ok(json!({"saved": true, "saved_at": saved_at, "path": self.store.path()}))
+        self.drain_background_save(state)?;
+        self.queue_save(state)?;
+        self.drain_background_save(state)?;
+        Ok(json!({"saved": true, "saved_at": self.last_saved_at, "path": self.store.path()}))
     }
 
     pub fn restore_now(&mut self, state: &mut AppState) -> Result<Value, String> {
+        self.drain_background_save(state)
+            .map_err(|error| error.to_string())?;
         let recovered = self.store.load().map_err(|error| error.to_string())?;
         let saved_at = recovered.value.saved_at;
         let snapshot = recovered
@@ -577,7 +584,7 @@ impl SessionManager {
         self.restored = true;
         self.recovered_from_backup = recovered.recovered_from_backup;
         self.last_saved_at = Some(saved_at);
-        self.last_observed = snapshot_json(state).map_err(|error| error.to_string())?;
+        self.observed_revision = state.session_revision;
         self.pending_since = None;
         self.discarded = false;
         self.last_error = None;
@@ -590,8 +597,10 @@ impl SessionManager {
     }
 
     pub fn discard(&mut self, state: &mut AppState) -> Result<Value, String> {
+        self.drain_background_save(state)
+            .map_err(|error| error.to_string())?;
         self.store.discard().map_err(|error| error.to_string())?;
-        self.last_observed = snapshot_json(state).map_err(|error| error.to_string())?;
+        self.observed_revision = state.session_revision;
         self.pending_since = None;
         self.last_save = Instant::now();
         self.last_saved_at = None;
@@ -634,6 +643,89 @@ impl SessionManager {
         })
     }
 
+    fn queue_save(&mut self, state: &mut AppState) -> io::Result<()> {
+        let revision = state.session_revision;
+        let snapshot = SessionSnapshot::capture(state);
+        #[cfg(test)]
+        {
+            self.snapshot_captures += 1;
+        }
+        let Some(sender) = &self.save_sender else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "session writer is shut down",
+            ));
+        };
+        match sender.try_send((revision, snapshot)) {
+            Ok(()) => {
+                self.outstanding_save = true;
+                self.observed_revision = revision;
+                self.pending_since = None;
+                self.discarded = false;
+                self.was_enabled = state.settings.autosave_enabled;
+                self.clean = false;
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "session writer is shut down",
+            )),
+        }
+    }
+
+    fn poll_background_save(&mut self, state: &mut AppState) {
+        if !self.outstanding_save {
+            return;
+        }
+        match self.save_receiver.try_recv() {
+            Ok((_revision, result)) => self.record_save_result(state, result),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.outstanding_save = false;
+                self.remember_error(state, "Session writer stopped unexpectedly".into());
+            }
+        }
+    }
+
+    fn drain_background_save(&mut self, state: &mut AppState) -> io::Result<()> {
+        while self.outstanding_save {
+            match self.save_receiver.recv_timeout(Duration::from_secs(30)) {
+                Ok((_revision, result)) => self.record_save_result(state, result),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "session save did not complete within 30 seconds",
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.outstanding_save = false;
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "session writer stopped unexpectedly",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_save_result(&mut self, state: &mut AppState, result: io::Result<DateTime<Utc>>) {
+        self.outstanding_save = false;
+        self.last_save = Instant::now();
+        match result {
+            Ok(saved_at) => {
+                self.last_saved_at = Some(saved_at);
+                self.last_error = None;
+            }
+            Err(error) => {
+                // A newer revision remains dirty and will be retried by poll.
+                self.remember_error(state, format!("Session save failed: {error}"));
+                self.pending_since = Some(Instant::now());
+            }
+        }
+    }
+
     fn remember_error(&mut self, state: &mut AppState, error: String) {
         if self.last_error.as_deref() != Some(error.as_str()) {
             state.error_toast(error.clone());
@@ -642,8 +734,38 @@ impl SessionManager {
     }
 }
 
-fn snapshot_json(state: &AppState) -> io::Result<String> {
-    serde_json::to_string(&SessionSnapshot::capture(state)).map_err(io::Error::other)
+impl Drop for SessionManager {
+    fn drop(&mut self) {
+        // Closing the queue lets its last ordered snapshot finish. This avoids
+        // losing a queued save if the whole application exits at once.
+        self.save_sender.take();
+        if let Some(worker) = self.save_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn spawn_session_writer(
+    store: SessionStore,
+) -> (
+    mpsc::SyncSender<SaveRequest>,
+    Receiver<SaveResult>,
+    std::thread::JoinHandle<()>,
+) {
+    let (save_sender, write_receiver) = mpsc::sync_channel(1);
+    let (result_sender, save_receiver) = mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("meais-session-writer".into())
+        .spawn(move || {
+            while let Ok((revision, snapshot)) = write_receiver.recv() {
+                let result = store.save(&snapshot);
+                if result_sender.send((revision, result)).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("start session writer");
+    (save_sender, save_receiver, worker)
 }
 
 #[cfg(test)]
@@ -829,9 +951,48 @@ mod tests {
         assert!(!manager.store.path().exists());
         assert!(manager.discarded);
         state.chat.composer = "new work".into();
+        state.mark_session_dirty();
         manager.last_poll = Instant::now() - SNAPSHOT_POLL;
         manager.poll(&mut state);
         assert!(manager.pending_since.is_some());
         assert!(!manager.discarded);
+    }
+
+    #[test]
+    fn idle_polling_skips_snapshots_and_background_save_persists_changes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = meais_core::MeaisPaths::from_home(directory.path());
+        let mut state = AppState::new(paths);
+        let mut manager = SessionManager::initialize(&state.paths.clone(), &mut state)
+            .expect("initialize session");
+        for _ in 0..3 {
+            manager.last_poll = Instant::now() - SNAPSHOT_POLL;
+            manager.poll(&mut state);
+        }
+        assert_eq!(manager.snapshot_captures, 0);
+
+        state.chat.composer = "saved in background".into();
+        state.mark_session_dirty();
+        manager.pending_since = Some(Instant::now() - CHANGE_DEBOUNCE);
+        manager.last_poll = Instant::now() - SNAPSHOT_POLL;
+        manager.poll(&mut state);
+        assert_eq!(manager.snapshot_captures, 1);
+        assert!(manager.outstanding_save);
+        manager
+            .drain_background_save(&mut state)
+            .expect("drain background save");
+
+        // Completing the writer does not trigger another full snapshot.
+        manager.last_poll = Instant::now() - SNAPSHOT_POLL;
+        manager.poll(&mut state);
+        assert_eq!(manager.snapshot_captures, 1);
+        let result = manager.save_now(&mut state).expect("explicit save drains");
+        assert_eq!(result["saved"], true);
+        let saved = manager.store.load().expect("load persisted snapshot");
+        let snapshot = saved
+            .value
+            .decode::<SessionSnapshot>()
+            .expect("decode persisted snapshot");
+        assert_eq!(snapshot.chat.composer, "saved in background");
     }
 }

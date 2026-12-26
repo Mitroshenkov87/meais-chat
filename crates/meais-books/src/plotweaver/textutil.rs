@@ -1,7 +1,13 @@
 use std::fs;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
+
+static NEWLINE_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*\n\s*").expect("the newline expression is valid"));
+static PRONUNCIATION_PATTERNS: LazyLock<Mutex<std::collections::HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 use crate::audiobook::russian::STRESS_ACUTE;
 use crate::{BooksError, Result};
@@ -91,9 +97,15 @@ pub fn apply_pronunciations(text: &str, pronunciations: &[(String, String)]) -> 
         {
             continue;
         }
-        let Ok(pattern) = Regex::new(&format!("(?i){}", regex::escape(surface))) else {
-            continue;
-        };
+        let mut patterns = PRONUNCIATION_PATTERNS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let pattern = patterns.entry(surface.to_owned()).or_insert_with(|| {
+            Regex::new(&format!("(?i){}", regex::escape(surface)))
+                .expect("an escaped pronunciation expression is valid")
+        });
+        let pattern = pattern.clone();
         let mut output = String::with_capacity(result.len());
         let mut cursor = 0;
         for found in pattern.find_iter(&result) {
@@ -118,9 +130,7 @@ pub fn apply_pronunciations(text: &str, pronunciations: &[(String, String)]) -> 
 }
 
 pub fn prepare_prose(text: &str, pronunciations: &[(String, String)]) -> String {
-    let collapsed = Regex::new(r"\s*\n\s*")
-        .expect("the newline expression is valid")
-        .replace_all(text, " ");
+    let collapsed = NEWLINE_PATTERN.replace_all(text, " ");
     apply_pronunciations(&restore_yo(collapsed.trim()), pronunciations)
 }
 

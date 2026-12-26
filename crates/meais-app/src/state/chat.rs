@@ -1,7 +1,6 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use meais_chat_engine::max_tokens_for_reasoning;
 use meais_chat_engine::model_supports_thinking;
 use meais_chat_engine::CancellationToken;
@@ -83,6 +82,12 @@ pub struct ContextBudgetSummary {
     pub truncated_messages: usize,
 }
 
+pub struct PendingChatAppend {
+    pub session_id: String,
+    pub message_id: String,
+    pub receiver: Receiver<meais_chat_engine::Result<StoredMessage>>,
+}
+
 pub struct ChatViewState {
     pub sessions: Vec<meais_chat_engine::SessionMetadata>,
     pub selected_session: Option<String>,
@@ -104,6 +109,7 @@ pub struct ChatViewState {
     pub cancellation: Option<CancellationToken>,
     pub pending_send: Option<ChatSendRequest>,
     pub pending_control: Option<ChatControl>,
+    pub pending_persistence: Vec<PendingChatAppend>,
     pub notice: Option<String>,
     sidecar_thinking_capable: Option<bool>,
     context_budget_cache: Option<ContextBudgetCache>,
@@ -141,6 +147,7 @@ impl ChatViewState {
             cancellation: None,
             pending_send: None,
             pending_control: None,
+            pending_persistence: Vec::new(),
             notice: None,
             sidecar_thinking_capable: None,
             context_budget_cache: None,
@@ -396,13 +403,6 @@ impl ChatViewState {
             session.metadata.active_leaf_id.clone(),
         );
         let user_message_id = message.id.clone();
-        if let Err(error) = store.append_message(&session.metadata.id, message) {
-            self.notice = Some(error.to_string());
-            return;
-        }
-        self.composer.clear();
-        self.select(store, &session.metadata.id);
-
         let messages = self
             .active_messages()
             .iter()
@@ -422,6 +422,10 @@ impl ChatViewState {
         );
         match budget {
             Ok(prompt) => {
+                if !self.queue_append(store, session.metadata.id.clone(), message) {
+                    return;
+                }
+                self.composer.clear();
                 let cancellation = CancellationToken::new();
                 self.cancellation = Some(cancellation.clone());
                 self.generating = true;
@@ -437,6 +441,94 @@ impl ChatViewState {
                 });
             }
             Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    fn queue_append(
+        &mut self,
+        store: &ChatStore,
+        session_id: String,
+        message: StoredMessage,
+    ) -> bool {
+        match store.append_message_deferred(&session_id, message.clone()) {
+            Ok(receiver) => {
+                self.pending_persistence.push(PendingChatAppend {
+                    session_id: session_id.clone(),
+                    message_id: message.id.clone(),
+                    receiver,
+                });
+                if let Some(session) = self
+                    .session
+                    .as_mut()
+                    .filter(|session| session.metadata.id == session_id)
+                {
+                    session.push(message);
+                }
+                self.update_session_metadata();
+                true
+            }
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn update_session_metadata(&mut self) {
+        let Some(metadata) = self
+            .session
+            .as_ref()
+            .map(|session| session.metadata.clone())
+        else {
+            return;
+        };
+        self.rename_title = metadata.title.clone();
+        self.selected_session = Some(metadata.id.clone());
+        if let Some(current) = self
+            .sessions
+            .iter_mut()
+            .find(|current| current.id == metadata.id)
+        {
+            *current = metadata;
+        } else {
+            self.sessions.push(metadata);
+        }
+        self.sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
+
+    /// Only the result channel is touched by each UI frame. Disk IO happens on
+    /// ChatStore's worker, including the fallback for a malformed legacy file.
+    pub fn poll_persistence(&mut self) {
+        let mut index = 0;
+        while index < self.pending_persistence.len() {
+            match self.pending_persistence[index].receiver.try_recv() {
+                Err(TryRecvError::Empty) => index += 1,
+                result => {
+                    let pending = self.pending_persistence.swap_remove(index);
+                    match result {
+                        Ok(Ok(_)) => {
+                            if self.session.as_ref().is_some_and(|session| {
+                                session.metadata.id == pending.session_id
+                                    && session.message(&pending.message_id).is_some()
+                            }) {
+                                self.update_session_metadata();
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            self.notice = Some(format!("Chat could not be saved: {error}"))
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            self.notice = Some("Chat persistence worker stopped".into());
+                        }
+                        Err(TryRecvError::Empty) => unreachable!(),
+                    }
+                }
+            }
         }
     }
 
@@ -476,45 +568,7 @@ impl ChatViewState {
                     request.preset,
                     None,
                 );
-                match store.append_message(&request.session_id, message) {
-                    Ok(message)
-                        if self
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| session.metadata.id == request.session_id) =>
-                    {
-                        let session = self.session.as_mut().expect("session checked above");
-                        session.metadata.active_leaf_id = Some(message.id.clone());
-                        session.metadata.updated_at = Utc::now();
-                        session.messages.push(message);
-                        self.selected_session = Some(request.session_id.clone());
-                        self.rename_title = session.metadata.title.clone();
-                        if let Some(metadata) = self
-                            .sessions
-                            .iter_mut()
-                            .find(|metadata| metadata.id == request.session_id)
-                        {
-                            *metadata = session.metadata.clone();
-                        } else {
-                            self.sessions.push(session.metadata.clone());
-                        }
-                        self.sessions.sort_by(|left, right| {
-                            right
-                                .updated_at
-                                .cmp(&left.updated_at)
-                                .then_with(|| left.id.cmp(&right.id))
-                        });
-                    }
-                    Ok(_) => {
-                        self.select(store, &request.session_id);
-                        self.refresh(store);
-                    }
-                    Err(error) => {
-                        self.notice = Some(error.to_string());
-                        self.select(store, &request.session_id);
-                        self.refresh(store);
-                    }
-                }
+                self.queue_append(store, request.session_id.clone(), message);
             }
             Ok(_) => {
                 self.notice = Some("The local model returned an empty response".into());

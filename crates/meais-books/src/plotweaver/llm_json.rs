@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use meais_chat_engine::client::{ChatRequestMessage, ChatRole, LocalChatClient};
 use meais_chat_engine::config::{SamplingParams, SamplingPreset};
@@ -146,8 +146,10 @@ pub fn parse_json_object(text: &str) -> Option<JsonObject> {
 }
 
 pub fn load_json_object(text: &str) -> JsonLoad {
-    let think = Regex::new(r"(?is)<think>.*?</think>").expect("the think expression is valid");
-    let cleaned = think.replace_all(text, "").trim().to_owned();
+    static THINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<think>.*?</think>").expect("the think expression is valid")
+    });
+    let cleaned = THINK.replace_all(text, "").trim().to_owned();
     if let Some(value) = loads_whole(&cleaned) {
         return JsonLoad {
             value: Some(value),
@@ -171,8 +173,9 @@ pub fn repair_json_text(text: &str) -> String {
 }
 
 fn repair_text(text: &str) -> String {
-    let fences = Regex::new(r"(?i)```(?:json)?").expect("the fence expression is valid");
-    let cleaned = fences.replace_all(text, "").trim().to_owned();
+    static FENCES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)```(?:json)?").expect("the fence expression is valid"));
+    let cleaned = FENCES.replace_all(text, "").trim().to_owned();
     let Some(start) = cleaned.find('{') else {
         return cleaned;
     };

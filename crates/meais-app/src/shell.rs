@@ -821,6 +821,7 @@ impl MeaisApp {
 
     fn process_control(&mut self, ctx: &egui::Context) {
         while let Ok(pending) = self.control_receiver.try_recv() {
+            self.state.mark_session_dirty();
             crate::control::handle_pending(self, pending, ctx);
         }
     }
@@ -1064,6 +1065,7 @@ impl MeaisApp {
             completed = Some(Err("The chat worker disconnected unexpectedly".into()));
         }
         if let Some(result) = completed {
+            self.state.mark_session_dirty();
             if let Some(active) = self.active_chat.take() {
                 self.state
                     .chat
@@ -1076,12 +1078,18 @@ impl MeaisApp {
 impl eframe::App for MeaisApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Persistent fields are edited throughout the view/input handlers. The
+        // event-level revision avoids traversing/cloning them every idle second.
+        if ctx.input(|input| !input.events.is_empty()) {
+            self.state.mark_session_dirty();
+        }
         self.handle_shortcuts(&ctx);
         self.process_control(&ctx);
         self.state.poll_cross_tab();
         self.state
             .chat
             .poll_live_gpu(self.state.active_tab == StudioTab::Chat || self.state.chat.generating);
+        self.state.chat.poll_persistence();
         self.process_chat();
         let background_busy = self.state.poll_background_tasks(&self.runtime);
         for notice in std::mem::take(&mut self.state.wizard.notices) {

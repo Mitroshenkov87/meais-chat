@@ -118,6 +118,7 @@ struct DownloadFinished {
 
 impl JobRuntime {
     pub fn poll(&mut self, state: &mut AppState, runtime: &Runtime) {
+        let active_before = self.is_active();
         state.prepare_download_p2p(runtime);
         self.start_canvas(state, runtime);
         self.start_lora(state, runtime);
@@ -142,6 +143,9 @@ impl JobRuntime {
         self.poll_export(state);
         self.poll_ffmpeg(state);
         self.poll_downloads(state, runtime);
+        if active_before && !self.is_active() {
+            state.mark_session_dirty();
+        }
     }
 
     pub fn is_active(&self) -> bool {

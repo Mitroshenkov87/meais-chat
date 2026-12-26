@@ -449,16 +449,24 @@ struct DialogueRange {
 }
 
 fn find_dialogue(text: &str) -> Vec<DialogueRange> {
-    let name_pattern = r"([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё-]+)";
-    let attribution_verbs = r"(?:сказал|сказала|спросил|спросила|ответил|ответила|произнёс|произнесла|пробормотал|пробормотала|воскликнул|воскликнула|шепнул|шепнула|said|asked|replied|whispered)";
-    let quoted = regex::Regex::new(&format!(
-        r#"[\"“«]([^\"”»\n]+)[\"”»]\s*[—–-]\s*{name_pattern}(?:\s+{attribution_verbs})?"#
-    ))
-    .expect("the dialogue expression is valid");
-    let dashed = regex::Regex::new(&format!(
-        r"(?m)^\s*[—–]\s*([^—–\n]+?)(?:\s+[—–]\s*{name_pattern}(?:\s+{attribution_verbs})?[.!?]?)?\s*$"
-    ))
-    .expect("the dash dialogue expression is valid");
+    static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let name_pattern = r"([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё-]+)";
+        let attribution_verbs = r"(?:сказал|сказала|спросил|спросила|ответил|ответила|произнёс|произнесла|пробормотал|пробормотала|воскликнул|воскликнула|шепнул|шепнула|said|asked|replied|whispered)";
+        regex::Regex::new(&format!(
+            r#"[\"“«]([^\"”»\n]+)[\"”»]\s*[—–-]\s*{name_pattern}(?:\s+{attribution_verbs})?"#
+        ))
+        .expect("the dialogue expression is valid")
+    });
+    static DASHED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let name_pattern = r"([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё-]+)";
+        let attribution_verbs = r"(?:сказал|сказала|спросил|спросила|ответил|ответила|произнёс|произнесла|пробормотал|пробормотала|воскликнул|воскликнула|шепнул|шепнула|said|asked|replied|whispered)";
+        regex::Regex::new(&format!(
+            r"(?m)^\s*[—–]\s*([^—–\n]+?)(?:\s+[—–]\s*{name_pattern}(?:\s+{attribution_verbs})?[.!?]?)?\s*$"
+        ))
+        .expect("the dash dialogue expression is valid")
+    });
+    let quoted = &*QUOTED;
+    let dashed = &*DASHED;
 
     let mut ranges = Vec::new();
     for captures in quoted.captures_iter(text) {

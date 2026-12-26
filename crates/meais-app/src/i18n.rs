@@ -1,4 +1,9 @@
+use std::{collections::HashMap, sync::LazyLock};
+
 use serde::{Deserialize, Serialize};
+
+static TRANSLATION_LOOKUP: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| TRANSLATIONS.iter().copied().collect());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,10 +56,7 @@ impl Default for Language {
 pub fn t(language: Language, english: &'static str) -> &'static str {
     match language {
         Language::English => english,
-        Language::Russian => TRANSLATIONS
-            .iter()
-            .find_map(|(source, russian)| (*source == english).then_some(*russian))
-            .unwrap_or(english),
+        Language::Russian => TRANSLATION_LOOKUP.get(english).copied().unwrap_or(english),
     }
 }
 
@@ -62,7 +64,7 @@ pub fn message(language: Language, english: &str) -> String {
     if language == Language::English {
         return english.to_owned();
     }
-    if let Some((_, russian)) = TRANSLATIONS.iter().find(|(source, _)| *source == english) {
+    if let Some(russian) = TRANSLATION_LOOKUP.get(english) {
         return (*russian).to_owned();
     }
     dynamic_message(english).unwrap_or_else(|| english.to_owned())
