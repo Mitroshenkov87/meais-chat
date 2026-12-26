@@ -12,6 +12,7 @@ use meais_core::mdl::ModelStore;
 use meais_core::mdl::SafetyPolicy;
 use meais_core::mdl::SuiteCatalog;
 use meais_core::mdl::HF_SEARCH_LIMIT;
+use meais_core::mdl::{ModelDescriptor, ModelKind};
 use meais_core::MeaisPaths;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -196,6 +197,79 @@ impl RightPanelViewState {
         });
         self.hf_receiver = Some(receiver);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCatalogGroup {
+    Main,
+    Helper,
+    BundledLora,
+}
+
+/// Installed descriptors can lose their original setup task (`ModelKind::Other`),
+/// so stable id markers supplement the descriptor kind.
+pub fn model_catalog_group(model: &ModelDescriptor) -> ModelCatalogGroup {
+    let id = model.id.to_ascii_lowercase();
+    if matches!(model.kind, ModelKind::Other)
+        && ["lora", "training-adapter", "training_adapter"]
+            .into_iter()
+            .any(|marker| id.contains(marker))
+    {
+        return ModelCatalogGroup::BundledLora;
+    }
+    match model.kind {
+        ModelKind::Llm | ModelKind::Diffusion | ModelKind::Video => ModelCatalogGroup::Main,
+        ModelKind::Other
+            if model.description.as_deref().is_some_and(|description| {
+                ["text-to-image", "image-to-image", "image-generation"]
+                    .into_iter()
+                    .any(|task| description.contains(task))
+            }) =>
+        {
+            ModelCatalogGroup::Main
+        }
+        ModelKind::Lora => ModelCatalogGroup::BundledLora,
+        ModelKind::Tts
+        | ModelKind::Asr
+        | ModelKind::Embedding
+        | ModelKind::Upscaler
+        | ModelKind::Other => ModelCatalogGroup::Helper,
+    }
+}
+
+pub fn bundled_lora_is_nsfw(model: &ModelDescriptor) -> bool {
+    model
+        .metadata
+        .get("content_rating")
+        .and_then(serde_json::Value::as_str)
+        == Some("nsfw")
+        || model
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("nsfw"))
+        || model.id.to_ascii_lowercase().contains("nsfw")
+}
+
+pub fn filter_installed_models<'a>(
+    models: impl IntoIterator<Item = &'a ModelDescriptor>,
+    query: &str,
+    nsfw_enabled: bool,
+) -> impl Iterator<Item = &'a ModelDescriptor> {
+    let query = query.trim().to_lowercase();
+    models.into_iter().filter(move |model| {
+        let matches = query.is_empty()
+            || model.name.to_lowercase().contains(&query)
+            || model.id.to_lowercase().contains(&query)
+            || format!("{:?}", model.kind).to_lowercase().contains(&query)
+            || model
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(&query));
+        matches
+            && (nsfw_enabled
+                || model_catalog_group(model) != ModelCatalogGroup::BundledLora
+                || !bundled_lora_is_nsfw(model))
+    })
 }
 
 pub struct ModelsViewState {
@@ -444,4 +518,83 @@ async fn run_model_verification(store: &ModelStore, model_id: &str) -> Result<St
     Ok(format!(
         "Manifest valid · {verified} required checksums verified"
     ))
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use meais_core::mdl::types::{LicenseInfo, MODEL_SCHEMA};
+    use meais_core::mdl::ModelKind;
+
+    fn model(id: &str, kind: ModelKind) -> ModelDescriptor {
+        ModelDescriptor {
+            schema: MODEL_SCHEMA.into(),
+            id: id.into(),
+            name: id.into(),
+            version: "1".into(),
+            description: None,
+            kind,
+            license: LicenseInfo {
+                spdx: "Apache-2.0".into(),
+                name: None,
+                url: None,
+            },
+            files: Vec::new(),
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn classifies_primary_helpers_and_bundled_adapters() {
+        for (descriptor, expected) in [
+            (model("qwen-chat", ModelKind::Llm), ModelCatalogGroup::Main),
+            (
+                model("z-image-turbo", ModelKind::Diffusion),
+                ModelCatalogGroup::Main,
+            ),
+            (model("video", ModelKind::Video), ModelCatalogGroup::Main),
+            (model("piper", ModelKind::Tts), ModelCatalogGroup::Helper),
+            (model("whisper", ModelKind::Asr), ModelCatalogGroup::Helper),
+            (
+                model("upscaler", ModelKind::Upscaler),
+                ModelCatalogGroup::Helper,
+            ),
+            (
+                model("embedding", ModelKind::Embedding),
+                ModelCatalogGroup::Helper,
+            ),
+            (
+                model("z-image-turbo-nsfw-base-lora", ModelKind::Other),
+                ModelCatalogGroup::BundledLora,
+            ),
+            (
+                model("signed-style-lora", ModelKind::Lora),
+                ModelCatalogGroup::BundledLora,
+            ),
+        ] {
+            assert_eq!(model_catalog_group(&descriptor), expected);
+        }
+        let mut discovered_image = model("other-image", ModelKind::Other);
+        discovered_image.description = Some("image-to-image".into());
+        assert_eq!(
+            model_catalog_group(&discovered_image),
+            ModelCatalogGroup::Main
+        );
+    }
+
+    #[test]
+    fn filters_typed_queries_and_all_nsfw_bundled_loras() {
+        let sfw = model("portrait-lora", ModelKind::Lora);
+        let mut nsfw = model("night-lora", ModelKind::Lora);
+        nsfw.metadata.insert(
+            "content_rating".into(),
+            serde_json::Value::String("nsfw".into()),
+        );
+        let helper = model("tts", ModelKind::Tts);
+        let models = [&sfw, &nsfw, &helper];
+        assert_eq!(filter_installed_models(models, "lora", false).count(), 1);
+        assert_eq!(filter_installed_models(models, "lora", true).count(), 2);
+        assert_eq!(filter_installed_models([&nsfw], "missing", true).count(), 0);
+    }
 }

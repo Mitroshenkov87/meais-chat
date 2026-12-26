@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use egui::{CollapsingHeader, ComboBox, DragValue, RichText, ScrollArea, Slider, Stroke, TextEdit};
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_chat_engine::CrossTabCommand;
 use meais_core::MeaisPaths;
+use meais_images::canvas::aliases::{lora_trigger_token, CanvasLoraAliasState};
 use meais_images::canvas::{GenerationMode, OutputFormat};
 use meais_images::forge::{BaseModelKind, DatasetMode, LoraTrainingMode, TRAINING_RESOLUTIONS};
 use meais_images::policy::AdultContext;
@@ -450,6 +452,7 @@ fn canvas(
                 &mut state.job.base_lora_path,
                 &mut state.job.base_lora_scale,
             );
+            canvas_lora_alias_editor(ui, language, state, &choices);
 
             if manual_settings {
                 CollapsingHeader::new(tr("Advanced"))
@@ -640,6 +643,140 @@ fn canvas(
                 });
         });
     });
+}
+
+fn canvas_lora_alias_editor(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut ImagesViewState,
+    choices: &[(String, String)],
+) {
+    if state.job.loras.is_empty() && state.job.base_lora_path.is_none() {
+        return;
+    }
+    let mut attachments = state
+        .job
+        .loras
+        .iter()
+        .map(|lora| {
+            let name = state
+                .lora_library
+                .iter()
+                .find(|item| item.model_id == lora.model_id)
+                .map(|item| item.name.clone())
+                .or_else(|| {
+                    choices
+                        .iter()
+                        .find(|(id, _)| id == &lora.model_id)
+                        .and_then(|(_, label)| {
+                            label.rsplit_once(" [").map(|(name, _)| name.to_owned())
+                        })
+                })
+                .unwrap_or_else(|| lora.model_id.clone());
+            (format!("lora:{}", lora.model_id), name)
+        })
+        .collect::<Vec<_>>();
+    if let Some(path) = state.job.base_lora_path.clone() {
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("compact-nsfw-base")
+            .to_owned();
+        attachments.push((format!("base:{}", path.display()), name));
+    }
+
+    // `ImagesViewState` belongs to the shared training state file. Keep this
+    // generation-only editor separate without coupling it to training sessions.
+    type SharedAliases = Arc<Mutex<CanvasLoraAliasState>>;
+    let aliases = ui.data_mut(|data| {
+        data.get_temp_mut_or_default::<SharedAliases>(egui::Id::unique("canvas-lora-alias-state"))
+            .clone()
+    });
+    let mut aliases = aliases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    aliases.reconcile(&attachments);
+    let selections = attachments
+        .iter()
+        .map(|(key, name)| {
+            (
+                key.clone(),
+                name.clone(),
+                aliases.get(key).unwrap_or("lora").to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    ui.add_space(SPACE_2);
+    ui.label(
+        RichText::new(t(language, "LoRA aliases"))
+            .strong()
+            .color(TEXT_PRIMARY),
+    );
+    ui.label(
+        RichText::new(t(
+            language,
+            "Click @alias to insert it into the prompt; it expands to the trigger when generated",
+        ))
+        .small()
+        .color(TEXT_SECONDARY),
+    );
+    for (key, name, alias) in selections {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(name).small().color(TEXT_SECONDARY));
+            let mut edited = alias.clone();
+            let response = ui.add(TextEdit::singleline(&mut edited).desired_width(112.0));
+            if response.changed() {
+                aliases.set_alias(&key, &edited);
+            }
+            let insertion = aliases.get(&key).unwrap_or(&alias).to_owned();
+            let display = format!("@{insertion}");
+            if ui
+                .small_button(&display)
+                .on_hover_text(t(language, "Insert alias into prompt"))
+                .clicked()
+            {
+                if !state.job.prompt.is_empty() && !state.job.prompt.ends_with(char::is_whitespace)
+                {
+                    state.job.prompt.push(' ');
+                }
+                state.job.prompt.push('@');
+                state.job.prompt.push_str(&insertion);
+                state.job.prompt.push(' ');
+            }
+        });
+    }
+    aliases.reconcile(&attachments);
+    for lora in &mut state.job.loras {
+        let key = format!("lora:{}", lora.model_id);
+        lora.alias = aliases.get(&key).unwrap_or_default().to_owned();
+        if lora
+            .trigger_word
+            .as_deref()
+            .is_none_or(|trigger| trigger.trim().is_empty())
+        {
+            lora.trigger_word = state
+                .lora_library
+                .iter()
+                .find(|item| item.model_id == lora.model_id)
+                .and_then(|item| item.path.as_deref())
+                .and_then(lora_trigger_token);
+        }
+    }
+    if let Some(path) = &state.job.base_lora_path {
+        let key = format!("base:{}", path.display());
+        state.job.base_lora_alias = aliases.get(&key).unwrap_or_default().to_owned();
+        if state
+            .job
+            .base_lora_trigger
+            .as_deref()
+            .is_none_or(|trigger| trigger.trim().is_empty())
+        {
+            state.job.base_lora_trigger = lora_trigger_token(path);
+        }
+    } else {
+        state.job.base_lora_alias.clear();
+        state.job.base_lora_trigger = None;
+    }
 }
 
 fn base_lora_underlay(
