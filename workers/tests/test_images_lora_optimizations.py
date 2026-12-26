@@ -347,7 +347,7 @@ class BatchedLossProgressTests(TrainingHarness):
             )
         self.assertEqual(info["latent_cache_evictions"], 4)
         self.assertEqual(len(captured.output), 1)
-        self.assertIn("evicted 4", captured.output[0])
+        self.assertIn("spilled", captured.output[0])
 
         with self.assertNoLogs("images_worker", level="WARNING"):
             _loss, info, _progress, _added = self.run_fake_training(

@@ -419,8 +419,8 @@ class ImagePipelineCacheTests(unittest.TestCase):
 
             self.assertIs(images_worker._cached_diffusion_pipeline("m2", "text_to_image", {}), second)
             self.assertEqual(loader.call_count, 2)
-            self.assertNotIn(("m1", "text_to_image", "bf16", "staged"), images_worker._PIPELINE_CACHE)
-            self.assertIn(("m2", "text_to_image", "bf16", "staged"), images_worker._PIPELINE_CACHE)
+            self.assertNotIn(("m1", "bf16", "staged"), images_worker._PIPELINE_CACHE)
+            self.assertIn(("m2", "bf16", "staged"), images_worker._PIPELINE_CACHE)
 
     def test_cache_key_tracks_precision_and_offload_switches(self):
         pipes = [object() for _ in range(4)]
@@ -432,16 +432,16 @@ class ImagePipelineCacheTests(unittest.TestCase):
 
             fp8_pipe = images_worker._cached_diffusion_pipeline("m1", "text_to_image", {"precision": "fp8"})
             self.assertIs(fp8_pipe, pipes[1])
-            self.assertIn(("m1", "text_to_image", "fp8", "staged"), images_worker._PIPELINE_CACHE)
-            self.assertNotIn(("m1", "text_to_image", "bf16", "staged"), images_worker._PIPELINE_CACHE)
+            self.assertIn(("m1", "fp8", "staged"), images_worker._PIPELINE_CACHE)
+            self.assertNotIn(("m1", "bf16", "staged"), images_worker._PIPELINE_CACHE)
 
             seq_pipe = images_worker._cached_diffusion_pipeline("m1", "text_to_image", {"precision": "fp8", "offload": "sequential"})
             self.assertIs(seq_pipe, pipes[2])
-            self.assertIn(("m1", "text_to_image", "fp8", "sequential"), images_worker._PIPELINE_CACHE)
+            self.assertIn(("m1", "fp8", "sequential"), images_worker._PIPELINE_CACHE)
 
             model_offload = images_worker._cached_diffusion_pipeline("m1", "text_to_image", {"precision": "bf16", "offload": "model"})
             self.assertIs(model_offload, pipes[3])
-            self.assertIn(("m1", "text_to_image", "bf16", "model"), images_worker._PIPELINE_CACHE)
+            self.assertIn(("m1", "bf16", "model"), images_worker._PIPELINE_CACHE)
             self.assertEqual(loader.call_count, 4)
 
     def test_unload_pipelines_clears_cache_and_empties_cuda_cache(self):
@@ -1008,10 +1008,14 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
                     self.assertNotIn("base_model.model.", str(pipe.load_lora_weights.call_args))
 
                     pipe.load_lora_weights.reset_mock()
-                    images_worker._apply_loras(pipe, [{"model_id": str(weights_path)}])
-                    pipe.load_lora_weights.assert_called_once_with(expected_state, adapter_name="lora_0")
+                    pipe.set_adapters.reset_mock()
+                    images_worker._apply_loras(pipe, [{"model_id": str(weights_path), "strength": 0.5}])
+                    pipe.load_lora_weights.assert_not_called()
+                    images_worker._apply_loras(pipe, [{"model_id": str(weights_path), "strength": 0.8}])
+                    pipe.load_lora_weights.assert_not_called()
+                    pipe.set_adapters.assert_called_once_with(["lora_0"], adapter_weights=[0.8])
 
-    def test_apply_loras_reloads_on_warm_pipeline_after_unload(self):
+    def test_apply_loras_skips_reload_when_adapters_unchanged(self):
         class FakePipe:
             transformer = object()
 
@@ -1043,7 +1047,7 @@ class LoraTrainAndLoadCompatibilityTests(unittest.TestCase):
                 self.assertEqual(images_worker._apply_loras(pipe, entries), ["lora_0"])
 
         self.assertEqual(pipe.loaded, {"lora_0"})
-        self.assertEqual(pipe.events[:2], [("unload",), ("load", "lora_0")])
+        self.assertEqual(pipe.events, [])
 
     def test_apply_loras_empty_or_none_entries_unloads_stale_adapters(self):
         for empty in ([], None):

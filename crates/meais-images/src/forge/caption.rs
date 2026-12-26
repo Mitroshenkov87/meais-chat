@@ -1,12 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use meais_core::gpu_lock::GpuLock;
-use meais_core::worker::{
-    WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerLog, WorkerLogLevel, WorkerMessage,
-    WorkerProgress, WorkerRequest, WorkerSpec, WorkerSupervisor,
-};
+use meais_core::worker::{PersistentWorkerPool, WorkerProgress, WorkerRequest, WorkerSpec};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -149,7 +147,8 @@ pub struct CaptionBatchResult {
 
 #[derive(Debug, Clone)]
 pub struct CaptionWorkerBridge {
-    supervisor: WorkerSupervisor,
+    spec: WorkerSpec,
+    persistent_pool: Arc<PersistentWorkerPool>,
     model_id: String,
 }
 
@@ -167,7 +166,8 @@ impl CaptionWorkerBridge {
             spec.kill_timeout = Duration::from_secs(5);
         }
         Self {
-            supervisor: WorkerSupervisor::new(spec).with_gpu_lock(gpu_lock),
+            persistent_pool: Arc::new(PersistentWorkerPool::new().with_gpu_lock(gpu_lock)),
+            spec,
             model_id,
         }
     }
@@ -251,75 +251,30 @@ impl CaptionWorkerBridge {
         if cancellation.is_cancelled() {
             return Err(ImagesError::Cancelled);
         }
-        let envelope = WorkerEnvelope::request(task.worker_request(&self.model_id)?);
-        let mut handle = self.supervisor.spawn(envelope).await?;
-        let mut result = None;
-        loop {
-            let event = tokio::select! {
-                _ = cancellation.cancelled() => {
-                    let _ = handle.cancel_and_wait().await?;
-                    return Err(ImagesError::Cancelled);
-                }
-                event = handle.recv() => event,
-            };
-            match event {
-                Some(WorkerEvent::Message(envelope)) => match envelope.message {
-                    WorkerMessage::Progress(worker_progress) => {
-                        send_progress(
-                            &progress,
-                            caption_progress(
-                                queue_id,
-                                task.id,
-                                batch_index,
-                                batch_total,
-                                worker_progress,
-                            ),
-                        );
-                    }
-                    WorkerMessage::Log(log) => emit_log(log),
-                    WorkerMessage::Result(worker_result) => {
-                        result = Some(parse_caption(worker_result.output)?);
-                    }
-                    WorkerMessage::Error(error) => {
-                        return Err(ImagesError::Worker(format!(
-                            "{}: {}",
-                            error.code, error.message
-                        )));
-                    }
-                    WorkerMessage::Cancel(cancel) => {
-                        return Err(ImagesError::Worker(
-                            cancel
-                                .reason
-                                .unwrap_or_else(|| "the worker cancelled the request".into()),
-                        ));
-                    }
-                    WorkerMessage::Request(_) => {
-                        return Err(ImagesError::Worker(
-                            "the worker emitted an unexpected request".into(),
-                        ));
-                    }
-                },
-                Some(WorkerEvent::Exited(code)) => match code {
-                    WorkerExitCode::Ok => {
-                        return result.ok_or_else(|| {
-                            ImagesError::Worker("the worker exited without a caption".into())
-                        });
-                    }
-                    WorkerExitCode::Cancelled => return Err(ImagesError::Cancelled),
-                    code => {
-                        return Err(ImagesError::Worker(format!(
-                            "the worker exited with code {}",
-                            code.code()
-                        )));
-                    }
-                },
-                None => {
-                    return Err(ImagesError::Worker(
-                        "the worker event stream ended unexpectedly".into(),
-                    ));
-                }
+        let request = task.worker_request(&self.model_id)?;
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                self.persistent_pool.release_all().await;
+                return Err(ImagesError::Cancelled);
             }
-        }
+            response = self.persistent_pool.execute(self.spec.clone(), request) => response?,
+        };
+        send_progress(
+            &progress,
+            caption_progress(
+                queue_id,
+                task.id,
+                batch_index,
+                batch_total,
+                WorkerProgress {
+                    fraction: 1.0,
+                    stage: Some("captioning".into()),
+                    message: None,
+                },
+            ),
+        );
+        parse_caption(response.result.output)
     }
 }
 
@@ -403,22 +358,6 @@ fn send_progress(
 ) {
     if let Some(sender) = sender {
         let _ = sender.send(progress);
-    }
-}
-
-fn emit_log(log: WorkerLog) {
-    match log.level {
-        WorkerLogLevel::Trace => {
-            tracing::trace!(target: "meais_images::captions", "{}", log.message)
-        }
-        WorkerLogLevel::Debug => {
-            tracing::debug!(target: "meais_images::captions", "{}", log.message)
-        }
-        WorkerLogLevel::Info => tracing::info!(target: "meais_images::captions", "{}", log.message),
-        WorkerLogLevel::Warn => tracing::warn!(target: "meais_images::captions", "{}", log.message),
-        WorkerLogLevel::Error => {
-            tracing::error!(target: "meais_images::captions", "{}", log.message)
-        }
     }
 }
 

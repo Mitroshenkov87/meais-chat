@@ -1,6 +1,11 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+use super::safetensors;
 
 use meais_core::mdl::ModelDescriptor;
 use serde::{Deserialize, Serialize};
@@ -75,6 +80,43 @@ pub fn content_rating_from_value(descriptor: &Value) -> ContentRating {
     content_rating_from_tags(tags)
 }
 
+const MAX_CACHED_FILE_METADATA: usize = 8192;
+
+type FileSignatureKey = (PathBuf, Option<SystemTime>, u64);
+
+static SAFETENSORS_RATING_CACHE: OnceLock<Mutex<HashMap<FileSignatureKey, Option<ContentRating>>>> =
+    OnceLock::new();
+static DESCRIPTOR_VALUE_CACHE: OnceLock<Mutex<HashMap<FileSignatureKey, Option<Value>>>> =
+    OnceLock::new();
+
+fn cached_by_file_signature<T: Clone>(
+    slot: &'static OnceLock<Mutex<HashMap<FileSignatureKey, T>>>,
+    path: &Path,
+    compute: impl FnOnce(&Path) -> T,
+) -> T {
+    let key = fs::metadata(path)
+        .ok()
+        .map(|metadata| (path.to_path_buf(), metadata.modified().ok(), metadata.len()));
+    if let Some(key) = &key {
+        if let Ok(cache) = slot.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if let Some(value) = cache.get(key) {
+                return value.clone();
+            }
+        }
+    }
+    let value = compute(path);
+    if let Some(key) = key {
+        if let Ok(mut cache) = slot.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            cache.retain(|(cached_path, _, _), _| cached_path != path);
+            if cache.len() >= MAX_CACHED_FILE_METADATA {
+                cache.clear();
+            }
+            cache.insert(key, value.clone());
+        }
+    }
+    value
+}
+
 pub fn lora_content_rating(path: impl AsRef<Path>) -> ContentRating {
     let path = path.as_ref();
     if path.is_dir()
@@ -130,8 +172,10 @@ pub fn lora_content_rating(path: impl AsRef<Path>) -> ContentRating {
 }
 
 fn read_descriptor_value(path: &Path) -> Option<Value> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    cached_by_file_signature(&DESCRIPTOR_VALUE_CACHE, path, |path| {
+        let bytes = fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })
 }
 
 fn read_descriptor_rating(path: &Path) -> Option<ContentRating> {
@@ -196,20 +240,13 @@ fn directory_descriptor_applies(candidate: &Path, record: &Value) -> bool {
 }
 
 fn safetensors_metadata_rating(path: &Path) -> Option<ContentRating> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() < 8 {
-        return None;
-    }
-    let header_length = u64::from_le_bytes(bytes[0..8].try_into().ok()?) as usize;
-    if header_length == 0 || header_length > 128 * 1024 * 1024 || bytes.len() < 8 + header_length {
-        return None;
-    }
-    let header: Value = serde_json::from_slice(&bytes[8..8 + header_length]).ok()?;
-    let rating = header
-        .get("__metadata__")
-        .and_then(|metadata| metadata.get("meais.lora.content_rating"))
-        .and_then(Value::as_str)?;
-    ContentRating::parse(rating)
+    cached_by_file_signature(&SAFETENSORS_RATING_CACHE, path, |path| {
+        let header = safetensors::read_header(path).ok()?;
+        header
+            .metadata
+            .get("meais.lora.content_rating")
+            .and_then(|rating| ContentRating::parse(rating))
+    })
 }
 
 fn filename_marks_nsfw(path: &Path) -> bool {
@@ -443,6 +480,46 @@ mod tests {
         let named = directory.path().join("bob-nsfw.safetensors");
         fs::write(&named, b"weights").expect("named");
         assert_eq!(lora_content_rating(&named), ContentRating::Nsfw);
+    }
+
+    #[test]
+    fn safetensors_rating_reads_sparse_header_and_refreshes_on_signature_change() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        fn write_fixture(path: &Path, rating: &str, extra_byte: bool) {
+            let header = serde_json::to_vec(&json!({
+                "__metadata__": {"meais.lora.content_rating": rating},
+                "lora_A": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}
+            }))
+            .expect("header JSON");
+            let mut file = fs::File::create(path).expect("create fixture");
+            file.write_all(&(header.len() as u64).to_le_bytes())
+                .expect("write header length");
+            file.write_all(&header).expect("write header");
+            let length = 512 * 1024 * 1024 + if extra_byte { 4096 } else { 0 };
+            file.set_len(length).expect("sparse extend");
+            file.seek(SeekFrom::Start(length)).expect("seek");
+            if extra_byte {
+                file.write_all(&[0]).expect("append marker byte");
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("sparse.safetensors");
+        write_fixture(&path, "nsfw", false);
+        assert_eq!(
+            safetensors_metadata_rating(&path),
+            Some(ContentRating::Nsfw)
+        );
+        assert_eq!(
+            safetensors_metadata_rating(&path),
+            Some(ContentRating::Nsfw)
+        );
+        assert_eq!(lora_content_rating(&path), ContentRating::Nsfw);
+
+        write_fixture(&path, "sfw", true);
+        assert_eq!(safetensors_metadata_rating(&path), Some(ContentRating::Sfw));
+        assert_eq!(lora_content_rating(&path), ContentRating::Sfw);
     }
 
     #[test]

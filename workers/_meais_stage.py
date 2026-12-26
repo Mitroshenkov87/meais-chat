@@ -127,16 +127,35 @@ def text_encoder_names(pipe):
     return [name for name in pipeline_components(pipe) if name.startswith("text_encoder")]
 
 
-def select_staging_mode(_total_vram, _weight_bytes, override=None):
+RESIDENT_MIN_TOTAL_VRAM = 20 * GIB
+
+
+def select_staging_mode(total_vram, weight_bytes, override=None, free_vram=None):
     override = (override or os.environ.get("MEAIS_IMAGE_STAGING", "auto")).strip().lower()
     if override == "resident":
         return "resident"
-    return "staged"
+    if override != "auto":
+        return "staged"
+    if not total_vram or not weight_bytes or weight_bytes <= 0:
+        return "staged"
+    if total_vram < RESIDENT_MIN_TOTAL_VRAM:
+        return "staged"
+    available = free_vram if free_vram is not None and free_vram > 0 else total_vram
+    headroom = max(2 * GIB, int(total_vram * 0.2))
+    return "resident" if weight_bytes + headroom <= available else "staged"
 
 
 def total_vram_bytes(torch):
     try:
         return int(torch.cuda.get_device_properties(0).total_memory)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def free_vram_bytes(torch):
+    try:
+        free, _total = torch.cuda.mem_get_info()
+        return int(free)
     except (AttributeError, RuntimeError, TypeError, ValueError):
         return None
 
@@ -288,7 +307,11 @@ class ModelStaging:
         self.generation = generation
         self.components = pipeline_components(pipe)
         self.weight_bytes = sum(component_nbytes(component) for component in self.components.values())
-        self.mode = mode or select_staging_mode(total_vram_bytes(torch), self.weight_bytes)
+        self.mode = mode or select_staging_mode(
+            total_vram_bytes(torch),
+            self.weight_bytes,
+            free_vram=free_vram_bytes(torch),
+        )
         self._gpu = set()
         self._handles = []
         self._wrappers = []
@@ -352,7 +375,7 @@ class ModelStaging:
         released = False
         for name in list(offloaded):
             released = self._move(name, "cpu") or released
-        if released and self.mode != "resident":
+        if released and self.mode != "resident" and self._under_memory_pressure():
             self._sync_and_clear_cache()
         for name in names:
             if name in wanted:
@@ -363,8 +386,16 @@ class ModelStaging:
         released = False
         for name in list(targets):
             released = self._move(name, "cpu") or released
-        if released and self.mode != "resident":
+        if released and self.mode != "resident" and self._under_memory_pressure():
             self._sync_and_clear_cache()
+
+    def _under_memory_pressure(self):
+        free = free_vram_bytes(self.torch)
+        if free is None:
+            return False
+        total = total_vram_bytes(self.torch) or self.weight_bytes or GIB
+        threshold = max(512 * 1024 * 1024, int(total * 0.05))
+        return free < threshold
 
     def _sync_and_clear_cache(self):
         cuda = getattr(self.torch, "cuda", None)
@@ -413,10 +444,12 @@ class ModelStaging:
         if self._original_class is not None:
             self.pipe.__class__ = self._original_class
             self._original_class = None
-        for name in list(self.components):
-            self._move(name, "cpu", force=True)
+        if self.mode != "resident":
+            for name in list(self.components):
+                self._move(name, "cpu", force=True)
         self._release_all_leases()
-        self._sync_and_clear_cache()
+        if self.mode != "resident":
+            self._sync_and_clear_cache()
         self._active = False
 
     def _move(self, name, device, force=False):

@@ -793,7 +793,14 @@ impl ForgeTrainingBridge {
             job.updated_at = Utc::now();
             return Err(error);
         }
-        let dataset = match self.preflight(&job.config) {
+        let preflight_config = job.config.clone();
+        let age_estimator = std::sync::Arc::clone(&self.age_estimator);
+        let preflight = tokio::task::spawn_blocking(move || {
+            preflight_with_estimator(age_estimator.as_ref(), &preflight_config)
+        })
+        .await
+        .map_err(|error| ImagesError::Worker(format!("dataset preflight task failed: {error}")));
+        let dataset = match preflight.and_then(|result| result) {
             Ok(dataset) => dataset,
             Err(error) => {
                 job.state = TrainingJobState::Failed;
@@ -908,44 +915,61 @@ impl ForgeTrainingBridge {
         config: &LoraTrainingConfig,
         dataset: &DatasetManifest,
     ) -> Result<()> {
-        let adult_context = config.effective_adult_context();
-        if !adult_context.is_sexual() {
-            return Ok(());
-        }
-        let dataset_provided = !config.dataset_root.as_os_str().is_empty()
-            || dataset.training_images().next().is_some();
-        if dataset_provided {
-            let image_count = dataset.training_images().count();
-            if image_count < SEXUAL_MIN_DATASET_IMAGES {
-                return Err(ImagesError::DatasetSize {
-                    min: SEXUAL_MIN_DATASET_IMAGES,
-                    max: *config.dataset_mode.photo_range().end(),
-                    actual: image_count,
-                });
-            }
-        }
-        let mut checked = 0usize;
-        let mut flagged = 0usize;
-        for image_path in dataset.training_images() {
-            let decision = evaluate_image(
-                adult_context,
-                image_path,
-                self.age_estimator.as_ref(),
-                config.model_age,
-            )?;
-            checked += 1;
-            flagged += usize::from(!decision.is_allowed());
-        }
-        if flagged * 20 > checked * 3 {
-            return Err(ImagesError::invalid_input(
-                "training dataset",
-                format!(
-                    "age assessment flagged {flagged} of {checked} images; more than 15% were flagged"
-                ),
-            ));
-        }
-        Ok(())
+        check_dataset_policy_with_estimator(self.age_estimator.as_ref(), config, dataset)
     }
+}
+
+fn preflight_with_estimator(
+    age_estimator: &dyn crate::policy::AgeEstimator,
+    config: &LoraTrainingConfig,
+) -> Result<DatasetManifest> {
+    config.validate()?;
+    let dataset = if config.dataset_root.as_os_str().is_empty() {
+        DatasetManifest::empty(config.dataset_mode)
+    } else {
+        scan_dataset(&config.dataset_root, config.dataset_mode)?
+    };
+    check_dataset_policy_with_estimator(age_estimator, config, &dataset)?;
+    Ok(dataset)
+}
+
+fn check_dataset_policy_with_estimator(
+    age_estimator: &dyn crate::policy::AgeEstimator,
+    config: &LoraTrainingConfig,
+    dataset: &DatasetManifest,
+) -> Result<()> {
+    let adult_context = config.effective_adult_context();
+    if !adult_context.is_sexual() {
+        return Ok(());
+    }
+    let dataset_provided =
+        !config.dataset_root.as_os_str().is_empty() || dataset.training_images().next().is_some();
+    if dataset_provided {
+        let image_count = dataset.training_images().count();
+        if image_count < SEXUAL_MIN_DATASET_IMAGES {
+            return Err(ImagesError::DatasetSize {
+                min: SEXUAL_MIN_DATASET_IMAGES,
+                max: *config.dataset_mode.photo_range().end(),
+                actual: image_count,
+            });
+        }
+    }
+    let mut checked = 0usize;
+    let mut flagged = 0usize;
+    for image_path in dataset.training_images() {
+        let decision = evaluate_image(adult_context, image_path, age_estimator, config.model_age)?;
+        checked += 1;
+        flagged += usize::from(!decision.is_allowed());
+    }
+    if flagged * 20 > checked * 3 {
+        return Err(ImagesError::invalid_input(
+            "training dataset",
+            format!(
+                "age assessment flagged {flagged} of {checked} images; more than 15% were flagged"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

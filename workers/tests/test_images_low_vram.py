@@ -180,7 +180,7 @@ class GuardedPipelineHookTests(unittest.TestCase):
                 mock.patch.object(images_worker, "resolve_model_dir", return_value=Path("model")), \
                 mock.patch.object(images_worker, "has_cuda", return_value=False):
             images_worker._cached_diffusion_pipeline("m-low", "text_to_image", {})
-            self.assertIn(("m-low", "text_to_image", "bf16", "sequential"), images_worker._PIPELINE_CACHE)
+            self.assertIn(("m-low", "bf16", "sequential"), images_worker._PIPELINE_CACHE)
         pipe.enable_sequential_cpu_offload.assert_called_once_with()
         pipe.enable_model_cpu_offload.assert_not_called()
         images_worker._PIPELINE_CACHE.clear()

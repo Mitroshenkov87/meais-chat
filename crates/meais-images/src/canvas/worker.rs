@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use meais_core::gpu_lock::{GpuLock, GpuLockMetadata};
 use meais_core::worker::{
-    WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerLog, WorkerLogLevel, WorkerMessage,
-    WorkerProgress, WorkerRequest, WorkerSpec, WorkerSupervisor,
+    PersistentWorkerPool, WorkerEnvelope, WorkerMessage, WorkerProgress, WorkerRequest, WorkerSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -71,7 +70,8 @@ struct SdCppRun {
 }
 
 pub struct CanvasWorkerBridge {
-    supervisor: WorkerSupervisor,
+    spec: WorkerSpec,
+    persistent_pool: Arc<PersistentWorkerPool>,
     model_id: String,
     gpu_lock: GpuLock,
     vram_mb: u64,
@@ -108,13 +108,14 @@ impl CanvasWorkerBridge {
             spec.kill_timeout = Duration::from_secs(5);
         }
         Self {
-            supervisor: WorkerSupervisor::new(spec.clone()).with_gpu_lock(gpu_lock.clone()),
+            persistent_pool: Arc::new(PersistentWorkerPool::new().with_gpu_lock(gpu_lock.clone())),
             model_id,
             gpu_lock,
             vram_mb: spec.vram_mb,
             gpu_lock_timeout: spec.gpu_lock_timeout,
             gpu_priority: spec.gpu_priority,
             age_estimator,
+            spec,
         }
     }
 
@@ -161,9 +162,9 @@ impl CanvasWorkerBridge {
         if cancellation.is_cancelled() {
             return Err(ImagesError::Cancelled);
         }
-        self.check_job_inputs(job)?;
+        self.check_job_inputs(job).await?;
         let request = self.worker_request(job)?;
-        let envelope = WorkerEnvelope::request(request);
+        let envelope = WorkerEnvelope::request(request.clone());
         let request_id = envelope.request_id;
         let forced_python = std::env::var(IMAGE_BACKEND_ENV)
             .is_ok_and(|value| value.eq_ignore_ascii_case("python"));
@@ -201,7 +202,8 @@ impl CanvasWorkerBridge {
                         .await
                     {
                         Ok(result) => {
-                            self.check_images(job.adult_context, &result.artifacts)?;
+                            self.check_images(job.adult_context, &result.artifacts)
+                                .await?;
                             return Ok(result);
                         }
                         Err(ImagesError::Cancelled) => return Err(ImagesError::Cancelled),
@@ -217,81 +219,54 @@ impl CanvasWorkerBridge {
             }
         }
 
-        let mut handle = self.supervisor.spawn(envelope).await?;
-        let mut result = None;
-
-        loop {
-            let event = tokio::select! {
-                _ = cancellation.cancelled() => {
-                    let _ = handle.cancel_and_wait().await?;
-                    return Err(ImagesError::Cancelled);
-                }
-                event = handle.recv() => event,
-            };
-            match event {
-                Some(WorkerEvent::Message(envelope)) => match envelope.message {
-                    WorkerMessage::Progress(worker_progress) => {
-                        send_progress(
-                            &progress,
-                            CanvasProgressEvent::from_worker(job.id, request_id, worker_progress),
-                        );
-                    }
-                    WorkerMessage::Log(log) => emit_log(log),
-                    WorkerMessage::Result(worker_result) => {
-                        result = Some((worker_result.output, worker_result.artifacts));
-                    }
-                    WorkerMessage::Error(error) => {
-                        return Err(ImagesError::Worker(format!(
-                            "{}: {}",
-                            error.code, error.message
-                        )));
-                    }
-                    WorkerMessage::Cancel(cancel) => {
-                        return Err(ImagesError::Worker(
-                            cancel
-                                .reason
-                                .unwrap_or_else(|| "the worker cancelled the request".into()),
-                        ));
-                    }
-                    WorkerMessage::Request(_) => {
-                        return Err(ImagesError::Worker(
-                            "the worker emitted an unexpected request".into(),
-                        ));
-                    }
+        send_progress(
+            &progress,
+            CanvasProgressEvent::from_worker(
+                job.id,
+                request_id,
+                WorkerProgress {
+                    fraction: 0.05,
+                    stage: Some("generating".into()),
+                    message: Some("starting persistent worker".into()),
                 },
-                Some(WorkerEvent::Exited(code)) => match code {
-                    WorkerExitCode::Ok => {
-                        let (output, artifacts) = result.ok_or_else(|| {
-                            ImagesError::Worker("the worker exited without a result".into())
-                        })?;
-                        if artifacts.is_empty() {
-                            return Err(ImagesError::Worker(
-                                "the Canvas worker returned no image artifacts".into(),
-                            ));
-                        }
-                        self.check_images(job.adult_context, &artifacts)?;
-                        return Ok(CanvasJobResult {
-                            job_id: job.id,
-                            request_id,
-                            output,
-                            artifacts,
-                        });
-                    }
-                    WorkerExitCode::Cancelled => return Err(ImagesError::Cancelled),
-                    code => {
-                        return Err(ImagesError::Worker(format!(
-                            "the worker exited with code {}",
-                            code.code()
-                        )));
-                    }
-                },
-                None => {
-                    return Err(ImagesError::Worker(
-                        "the worker event stream ended unexpectedly".into(),
-                    ));
-                }
+            ),
+        );
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                self.persistent_pool.release_all().await;
+                return Err(ImagesError::Cancelled);
             }
+            response = self.persistent_pool.execute(self.spec.clone(), request) => response?,
+        };
+        if cancellation.is_cancelled() {
+            return Err(ImagesError::Cancelled);
         }
+        let artifacts = response.result.artifacts;
+        if artifacts.is_empty() {
+            return Err(ImagesError::Worker(
+                "the Canvas worker returned no image artifacts".into(),
+            ));
+        }
+        self.check_images(job.adult_context, &artifacts).await?;
+        send_progress(
+            &progress,
+            CanvasProgressEvent::from_worker(
+                job.id,
+                request_id,
+                WorkerProgress {
+                    fraction: 1.0,
+                    stage: Some("complete".into()),
+                    message: None,
+                },
+            ),
+        );
+        Ok(CanvasJobResult {
+            job_id: job.id,
+            request_id,
+            output: response.result.output,
+            artifacts,
+        })
     }
 
     async fn run_sd_cpp_generation(
@@ -406,28 +381,33 @@ impl CanvasWorkerBridge {
         })
     }
 
-    fn check_job_inputs(&self, job: &CanvasJobSpec) -> Result<()> {
+    async fn check_job_inputs(&self, job: &CanvasJobSpec) -> Result<()> {
         job.validate()?;
         if !job.adult_context.is_sexual() {
             return Ok(());
         }
-        for path in [job.source_image.as_deref(), job.mask_image.as_deref()]
+        let paths: Vec<PathBuf> = [job.source_image.as_deref(), job.mask_image.as_deref()]
             .into_iter()
             .flatten()
-        {
-            ensure_image_allowed(job.adult_context, path, self.age_estimator.as_ref(), None)?;
-        }
-        Ok(())
+            .map(Path::to_path_buf)
+            .collect();
+        self.check_images(job.adult_context, &paths).await
     }
 
-    fn check_images(&self, context: AdultContext, paths: &[PathBuf]) -> Result<()> {
-        if !context.is_sexual() {
+    async fn check_images(&self, context: AdultContext, paths: &[PathBuf]) -> Result<()> {
+        if !context.is_sexual() || paths.is_empty() {
             return Ok(());
         }
-        for path in paths {
-            ensure_image_allowed(context, path, self.age_estimator.as_ref(), None)?;
-        }
-        Ok(())
+        let estimator = Arc::clone(&self.age_estimator);
+        let paths = paths.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for path in &paths {
+                ensure_image_allowed(context, path, estimator.as_ref(), None)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| ImagesError::Worker(format!("age policy task failed: {error}")))?
     }
 }
 
@@ -822,16 +802,6 @@ fn send_progress(
     }
 }
 
-fn emit_log(log: WorkerLog) {
-    match log.level {
-        WorkerLogLevel::Trace => tracing::trace!(target: "meais_images::canvas", "{}", log.message),
-        WorkerLogLevel::Debug => tracing::debug!(target: "meais_images::canvas", "{}", log.message),
-        WorkerLogLevel::Info => tracing::info!(target: "meais_images::canvas", "{}", log.message),
-        WorkerLogLevel::Warn => tracing::warn!(target: "meais_images::canvas", "{}", log.message),
-        WorkerLogLevel::Error => tracing::error!(target: "meais_images::canvas", "{}", log.message),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1083,19 +1053,21 @@ mod tests {
         assert!(!*failed.lock().await);
     }
 
-    #[test]
-    fn adult_source_images_are_checked_before_dispatch() {
+    #[tokio::test]
+    async fn adult_source_images_are_checked_before_dispatch() {
         let mut job = CanvasJobSpec::new("edit a portrait");
         job.mode = crate::canvas::spec::GenerationMode::Img2Img;
         job.source_image = Some(PathBuf::from("source.webp"));
         job.adult_context = AdultContext::Sexual;
         bridge(30.0)
             .check_job_inputs(&job)
+            .await
             .expect("adult source accepted");
         bridge(17.0)
             .check_job_inputs(&job)
+            .await
             .expect("seventeen-year-old estimate accepted");
-        assert!(bridge(14.0).check_job_inputs(&job).is_err());
+        assert!(bridge(14.0).check_job_inputs(&job).await.is_err());
     }
 
     #[test]

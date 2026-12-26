@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc as std_mpsc;
+use std::sync::Mutex as StdMutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meais_core::python_runtime::resolve_python_for_worker;
 use meais_core::worker::{WorkerEnvelope, WorkerMessage, WorkerRequest, WorkerSpec};
@@ -145,6 +146,25 @@ pub struct WorkerAgeEstimator {
     models_dir: Option<PathBuf>,
     model_path: Option<PathBuf>,
     timeout: Duration,
+    worker: StdMutex<Option<PersistentAgeWorker>>,
+}
+
+struct PersistentAgeWorker {
+    child: Child,
+    stdin: ChildStdin,
+    lines: std_mpsc::Receiver<std::io::Result<String>>,
+}
+
+impl Drop for PersistentAgeWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum AgeExchangeError {
+    Transport,
+    Rejected,
 }
 
 impl fmt::Debug for WorkerAgeEstimator {
@@ -180,6 +200,7 @@ impl WorkerAgeEstimator {
             models_dir: None,
             model_path: None,
             timeout: DEFAULT_AGE_ESTIMATOR_TIMEOUT,
+            worker: StdMutex::new(None),
         }
     }
 
@@ -273,12 +294,7 @@ impl WorkerAgeEstimator {
         (self.spec.program.clone(), self.spec.args.clone())
     }
 
-    fn request_assessment(&self, image_path: &Path, model_id: &str) -> Result<ImageAgeAssessment> {
-        let request = self.worker_request(image_path, model_id);
-        let envelope = WorkerEnvelope::request(request);
-        let line = envelope
-            .to_json_line()
-            .map_err(|_| ImagesError::AgeEstimatorUnavailable)?;
+    fn spawn_persistent_worker(&self) -> Result<PersistentAgeWorker> {
         let (program, args) = self.command_program_and_args();
         let mut command = Command::new(program);
         command
@@ -286,6 +302,7 @@ impl WorkerAgeEstimator {
             .envs(&self.spec.env)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
+            .env("MEAIS_WORKER_KEEP_ALIVE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -295,97 +312,118 @@ impl WorkerAgeEstimator {
         if let Some(current_dir) = &self.spec.current_dir {
             command.current_dir(current_dir);
         }
-
         let mut child = command
             .spawn()
             .map_err(|_| ImagesError::AgeEstimatorUnavailable)?;
-        let outcome = self.read_worker_outcome(&mut child, &line, envelope.request_id);
-        match outcome {
-            Ok(output) => {
-                let status = child.wait();
-                if !status.is_ok_and(|status| status.success()) {
-                    return Err(ImagesError::AgeEstimatorUnavailable);
-                }
-                parse_age_assessment(&output)
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error)
-            }
-        }
-    }
-
-    fn read_worker_outcome(
-        &self,
-        child: &mut std::process::Child,
-        line: &str,
-        expected_request_id: uuid::Uuid,
-    ) -> Result<Value> {
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or(ImagesError::AgeEstimatorUnavailable)?;
-        if stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .is_err()
-        {
-            return Err(ImagesError::AgeEstimatorUnavailable);
-        }
-        drop(stdin);
-
         let stdout = child
             .stdout
             .take()
             .ok_or(ImagesError::AgeEstimatorUnavailable)?;
-        let (sender, receiver) = std_mpsc::channel();
+        let (sender, lines) = std_mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(line) => {
-                        if sender.send(Ok(line)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        break;
-                    }
+                let done = sender.send(line).is_err();
+                if done {
+                    break;
                 }
             }
         });
+        Ok(PersistentAgeWorker {
+            child,
+            stdin,
+            lines,
+        })
+    }
 
-        let mut output = None;
+    fn request_assessment(&self, image_path: &Path, model_id: &str) -> Result<ImageAgeAssessment> {
+        let request = self.worker_request(image_path, model_id);
+        let envelope = WorkerEnvelope::request(request);
+        let line = envelope
+            .to_json_line()
+            .map_err(|_| ImagesError::AgeEstimatorUnavailable)?;
+        let deadline = Instant::now() + self.timeout;
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| ImagesError::AgeEstimatorUnavailable)?;
+
+        for attempt in 0..2 {
+            let alive = matches!(
+                guard.as_mut().map(|worker| worker.child.try_wait()),
+                Some(Ok(None))
+            );
+            if !alive {
+                guard.take();
+                *guard = Some(self.spawn_persistent_worker()?);
+            }
+            let worker = guard.as_mut().expect("persistent age worker spawned");
+            match self.read_worker_outcome(worker, &line, envelope.request_id, deadline) {
+                Ok(output) => return parse_age_assessment(&output),
+                Err(AgeExchangeError::Rejected) => {
+                    return Err(ImagesError::AgeEstimatorUnavailable);
+                }
+                Err(AgeExchangeError::Transport) => {
+                    guard.take();
+                    if attempt == 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        Err(ImagesError::AgeEstimatorUnavailable)
+    }
+
+    fn read_worker_outcome(
+        &self,
+        worker: &mut PersistentAgeWorker,
+        line: &str,
+        expected_request_id: uuid::Uuid,
+        deadline: Instant,
+    ) -> std::result::Result<Value, AgeExchangeError> {
+        if worker
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| worker.stdin.write_all(b"\n"))
+            .and_then(|_| worker.stdin.flush())
+            .is_err()
+        {
+            return Err(AgeExchangeError::Transport);
+        }
+
         loop {
-            match receiver.recv_timeout(self.timeout) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AgeExchangeError::Transport);
+            }
+            match worker.lines.recv_timeout(remaining) {
                 Ok(Ok(line)) => {
                     let envelope = WorkerEnvelope::from_json_line(&line)
-                        .map_err(|_| ImagesError::AgeEstimatorUnavailable)?;
+                        .map_err(|_| AgeExchangeError::Transport)?;
                     if envelope.request_id != expected_request_id {
-                        return Err(ImagesError::AgeEstimatorUnavailable);
+                        return Err(AgeExchangeError::Transport);
                     }
                     match envelope.message {
                         WorkerMessage::Progress(_) | WorkerMessage::Log(_) => {}
-                        WorkerMessage::Result(result) => {
-                            output = Some(result.output);
-                        }
+                        WorkerMessage::Result(result) => return Ok(result.output),
                         WorkerMessage::Error(_)
                         | WorkerMessage::Cancel(_)
                         | WorkerMessage::Request(_) => {
-                            return Err(ImagesError::AgeEstimatorUnavailable);
+                            return Err(AgeExchangeError::Rejected);
                         }
                     }
                 }
-                Ok(Err(_)) => return Err(ImagesError::AgeEstimatorUnavailable),
-                Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(ImagesError::AgeEstimatorUnavailable);
+                Ok(Err(_)) | Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(AgeExchangeError::Transport);
                 }
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(AgeExchangeError::Transport);
+                }
             }
         }
-        output.ok_or(ImagesError::AgeEstimatorUnavailable)
     }
 }
 
@@ -874,6 +912,41 @@ esac
             missing_script.assess_image(Path::new("photo.png")),
             Err(ImagesError::AgeEstimatorUnavailable)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_estimator_reuses_persistent_worker_across_assessments() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let pid_log = directory.path().join("pids.log");
+        let script = fake_worker_script(
+            directory.path(),
+            "persistent.sh",
+            &format!(
+                r#"
+count=0
+while IFS= read -r line; do
+  count=$((count + 1))
+  if [ "$count" -eq 1 ]; then echo $$ >> "{}"; fi
+  request_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  printf '%s\n' "{{\"protocol\":\"meais-worker/1\",\"request_id\":\"$request_id\",\"timestamp\":\"2026-12-23T00:00:00.000Z\",\"type\":\"result\",\"payload\":{{\"output\":{{\"estimated_age\":$((30 + count)),\"confidence\":0.9}},\"artifacts\":[]}}}}"
+done
+"#,
+                pid_log.display()
+            ),
+        );
+        let estimator = fake_estimator(script).without_fallback_model();
+        let first = estimator
+            .assess_image(Path::new("one.png"))
+            .expect("first assessment");
+        let second = estimator
+            .assess_image(Path::new("two.png"))
+            .expect("second assessment");
+        assert_eq!(first.perceived_age_years, Some(31.0));
+        assert_eq!(second.perceived_age_years, Some(32.0));
+        drop(estimator);
+        let pids = std::fs::read_to_string(&pid_log).expect("pid log");
+        assert_eq!(pids.lines().count(), 1, "expected a single worker process");
     }
 
     #[test]

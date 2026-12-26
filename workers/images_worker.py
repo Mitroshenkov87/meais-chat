@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import gc
 import hashlib
 import inspect
@@ -42,6 +43,7 @@ FP8_WEIGHTS_FALLBACK_NOTE = "torch lacks float8_e4m3fn; using bfloat16 compute/w
 OFFLOAD_MODES = ("none", "model", "sequential", "staged")
 LOW_VRAM_MAX_MB = 8192
 MID_VRAM_MAX_MB = 16384
+HIGH_VRAM_DISABLE_VAE_MB = 24 * 1024
 HIGH_RES_VAE_MIN_PX = 1024
 DEFAULT_LATENT_CACHE_BUDGET_MB = 2048
 DEFAULT_CHARACTER_LORA_STEPS = 1200
@@ -137,10 +139,15 @@ def resolve_offload_mode(data=None, parameters=None):
     return mode
 
 
+def _default_vae_compression(vram_mb):
+    return vram_mb is None or vram_mb < HIGH_VRAM_DISABLE_VAE_MB
+
+
 def plan_low_vram(vram_mb, data=None, parameters=None, width=None, height=None):
     sources = (data, parameters)
-    tiling = _as_bool(_lookup_option(sources, "vae_tiling", "enable_vae_tiling", default=True), True)
-    slicing = _as_bool(_lookup_option(sources, "vae_slicing", "enable_vae_slicing", default=True), True)
+    vae_default = _default_vae_compression(vram_mb)
+    tiling = _as_bool(_lookup_option(sources, "vae_tiling", "enable_vae_tiling", default=vae_default), vae_default)
+    slicing = _as_bool(_lookup_option(sources, "vae_slicing", "enable_vae_slicing", default=vae_default), vae_default)
     explicit_offload = _has_explicit_offload(data, parameters)
     try:
         size = max(int(width or 0), int(height or 0))
@@ -195,11 +202,12 @@ def _apply_vae_hook(pipe, pipe_name, vae_name):
     return _call_hook(vae, vae_name)
 
 
-def _apply_vae_memory_options(pipe, data=None, parameters=None):
-    sources = (data, parameters)
-    if _as_bool(_lookup_option(sources, "vae_tiling", "enable_vae_tiling", default=True)):
+def _apply_vae_memory_options(pipe, data=None, parameters=None, vram_mb=None):
+    vram_mb = detect_vram_mb() if vram_mb is None else vram_mb
+    vae_plan = plan_low_vram(vram_mb, data, parameters)
+    if vae_plan["vae_tiling"]:
         _apply_vae_hook(pipe, "enable_vae_tiling", "enable_tiling")
-    if _as_bool(_lookup_option(sources, "vae_slicing", "enable_vae_slicing", default=True)):
+    if vae_plan["vae_slicing"]:
         _apply_vae_hook(pipe, "enable_vae_slicing", "enable_slicing")
 
 
@@ -271,26 +279,54 @@ def _raise_cuda_oom(context, error, torch_module=None):
 
 
 class LatentRamCache:
-    def __init__(self, budget_bytes=DEFAULT_LATENT_CACHE_BUDGET_MB * 1024 * 1024):
+    def __init__(self, budget_bytes=DEFAULT_LATENT_CACHE_BUDGET_MB * 1024 * 1024, spill_to_disk=False):
         self.budget_bytes = max(0, int(budget_bytes))
         self.total_bytes = 0
         self.peak_bytes = 0
         self.evictions = 0
         self._entries = []
+        self.spill_to_disk = bool(spill_to_disk)
+        self._spill_tempdir = tempfile.TemporaryDirectory(prefix="meais-latent-cache-") if self.spill_to_disk else None
 
     def __len__(self):
         return len(self._entries)
 
     def __getitem__(self, index):
-        return self._entries[index][0]
+        tag, value, _size = self._entries[index]
+        if tag == "disk":
+            import torch
+
+            try:
+                return torch.load(value, map_location="cpu", weights_only=False)
+            except TypeError:
+                return torch.load(value, map_location="cpu")
+        return value
 
     def add(self, item, size_bytes):
         size = max(0, int(size_bytes))
-        while self._entries and self.total_bytes + size > self.budget_bytes:
-            _old_item, old_size = self._entries.pop(0)
-            self.total_bytes -= old_size
-            self.evictions += 1
-        self._entries.append((item, size))
+        if not self.spill_to_disk:
+            while self._entries and self.total_bytes + size > self.budget_bytes:
+                _tag, _old_item, old_size = self._entries.pop(0)
+                self.total_bytes -= old_size
+                self.evictions += 1
+            self._entries.append(("ram", item, size))
+        else:
+            while self._entries and self.total_bytes + size > self.budget_bytes:
+                ram_position = next(
+                    (pos for pos, entry in enumerate(self._entries) if entry[0] == "ram"),
+                    None,
+                )
+                if ram_position is None:
+                    break
+                _tag, old_item, old_size = self._entries[ram_position]
+                import torch
+
+                spill_path = os.path.join(self._spill_tempdir.name, f"latent-{ram_position}.pt")
+                torch.save(old_item, spill_path)
+                self._entries[ram_position] = ("disk", spill_path, old_size)
+                self.total_bytes -= old_size
+                self.evictions += 1
+            self._entries.append(("ram", item, size))
         self.total_bytes += size
         self.peak_bytes = max(self.peak_bytes, self.total_bytes)
 
@@ -414,6 +450,8 @@ def _prepare_canvas_images(data, width, height):
 
 
 _PIPELINE_CACHE = {}
+_PIPELINE_MODE_CACHE = {}
+_PIPELINE_BASE_GROUPS = {}
 _PIPELINE_CACHE_LOCK = threading.RLock()
 
 
@@ -422,6 +460,10 @@ def unload_pipelines():
 
     with _PIPELINE_CACHE_LOCK:
         _PIPELINE_CACHE.clear()
+        _PIPELINE_MODE_CACHE.clear()
+        _PIPELINE_BASE_GROUPS.clear()
+        _CAPTION_MODEL_CACHE.clear()
+        _AGE_MODEL_CACHE.clear()
     flush_pinned_pool()
     gc.collect()
     if has_torch() and has_cuda():
@@ -433,22 +475,73 @@ def unload_pipelines():
             pass
 
 
+def _mode_group(mode):
+    if mode in ("inpaint", "region_refine", "outpaint"):
+        return "inpaint"
+    if mode in ("img2img", "restyle"):
+        return "img2img"
+    return "text_to_image"
+
+
+def _pipeline_candidates(mode):
+    group = _mode_group(mode)
+    if group == "inpaint":
+        return ["AutoPipelineForInpainting", "ZImagePipeline"]
+    if group == "img2img":
+        return ["AutoPipelineForImage2Image", "ZImagePipeline"]
+    return ["ZImagePipeline", "AutoPipelineForText2Image"]
+
+
 def _cached_diffusion_pipeline(model_id, mode, data, parameters=None):
     precision = resolve_precision_name(data, parameters)
     offload = resolve_offload_mode(data, parameters)
-    key = (model_id, mode, precision, offload)
+    base_key = (model_id, precision, offload)
+    mode_key = (model_id, mode, precision, offload)
+    group = _mode_group(mode)
     with _PIPELINE_CACHE_LOCK:
         check_cancelled()
-        cached = _PIPELINE_CACHE.get(key)
-        if cached is not None:
-            return cached
-        if _PIPELINE_CACHE:
-            unload_pipelines()
-        check_cancelled()
-        pipe = _load_diffusion_pipeline(model_id, mode, data, parameters)
-        check_cancelled()
-        _PIPELINE_CACHE[key] = pipe
-        return pipe
+        derived = _PIPELINE_MODE_CACHE.get(mode_key)
+        if derived is not None:
+            return derived
+        base = _PIPELINE_CACHE.get(base_key)
+        if base is None:
+            if _PIPELINE_CACHE:
+                unload_pipelines()
+            check_cancelled()
+            base = _load_diffusion_pipeline(model_id, mode, data, parameters)
+            check_cancelled()
+            _PIPELINE_CACHE[base_key] = base
+            _PIPELINE_BASE_GROUPS[base_key] = group
+            return base
+        if _PIPELINE_BASE_GROUPS.get(base_key) == group:
+            return base
+        import diffusers
+
+        for class_name in _pipeline_candidates(mode):
+            cls = getattr(diffusers, class_name, None)
+            if cls is None:
+                continue
+            try:
+                if isinstance(base, cls):
+                    _PIPELINE_MODE_CACHE[mode_key] = base
+                    return base
+            except TypeError:
+                pass
+            from_pipe = getattr(cls, "from_pipe", None)
+            if not callable(from_pipe):
+                continue
+            check_cancelled()
+            try:
+                pipe = from_pipe(base)
+            except (Cancelled, InvalidRequest):
+                raise
+            except Exception:
+                continue
+            _PIPELINE_MODE_CACHE[mode_key] = pipe
+            return pipe
+        fallback = _load_diffusion_pipeline(model_id, mode, data, parameters)
+        _PIPELINE_MODE_CACHE[mode_key] = fallback
+        return fallback
 
 
 def _load_diffusion_pipeline(model_id, mode, data=None, parameters=None):
@@ -461,18 +554,12 @@ def _load_diffusion_pipeline(model_id, mode, data=None, parameters=None):
     offload_mode = resolve_offload_mode(data, parameters)
     common = {"local_files_only": True, "torch_dtype": dtype}
     errors = []
-    if mode in ("inpaint", "region_refine", "outpaint"):
-        candidates = [("AutoPipelineForInpainting", "from_pretrained"), ("ZImagePipeline", "from_pretrained")]
-    elif mode in ("img2img", "restyle"):
-        candidates = [("AutoPipelineForImage2Image", "from_pretrained"), ("ZImagePipeline", "from_pretrained")]
-    else:
-        candidates = [("ZImagePipeline", "from_pretrained"), ("AutoPipelineForText2Image", "from_pretrained")]
-    for class_name, method in candidates:
+    for class_name in _pipeline_candidates(mode):
         cls = getattr(diffusers, class_name, None)
         if cls is None:
             continue
         try:
-            pipe = getattr(cls, method)(root, **common)
+            pipe = getattr(cls, "from_pretrained")(root, **common)
         except (Cancelled, InvalidRequest):
             raise
         except Exception as error:
@@ -650,15 +737,8 @@ def _apply_training_adapter(pipe, adapter_path, scale=1.0, load_file_fn=None):
 
 
 def _apply_loras(pipe, entries):
-    if hasattr(pipe, "unload_lora_weights"):
-        try:
-            pipe.unload_lora_weights()
-        except Exception:
-            pass
-    names = []
-    weights = []
-    denoiser_prefix = _lora_denoiser_prefix(pipe)
-    for index, entry in enumerate(entries or []):
+    resolved = []
+    for entry in entries or []:
         model_id = entry.get("model_id") if isinstance(entry, dict) else None
         path_value = entry.get("path") if isinstance(entry, dict) else None
         candidate = path_value or model_id
@@ -667,8 +747,35 @@ def _apply_loras(pipe, entries):
             weights_files = resolve_model_files(model_id, (".safetensors", ".bin")) if model_id else []
             if not model_id or not weights_files:
                 raise DomainError(f"LoRA model `{model_id}` is not present in the MDL store")
-            direct_file = weights_files[0]
-        adapter = f"lora_{index}"
+            direct_file = Path(weights_files[0])
+        weight = float(entry.get("strength", 1.0)) if isinstance(entry, dict) else 1.0
+        resolved.append((direct_file, weight))
+    names = [f"lora_{index}" for index in range(len(resolved))]
+    weights = [weight for _path, weight in resolved]
+    paths_key = tuple(str(path) for path, _weight in resolved)
+    signature = tuple(zip(paths_key, weights))
+    previous = getattr(pipe, "_meais_lora_signature", None)
+    if previous == signature:
+        return names
+    previous_paths = tuple(item[0] for item in previous) if previous is not None else None
+    if previous_paths == paths_key:
+        if names and hasattr(pipe, "set_adapters"):
+            pipe.set_adapters(names, adapter_weights=weights)
+        try:
+            pipe._meais_lora_signature = signature
+        except Exception:
+            pass
+        return names
+
+    if previous_paths or resolved:
+        if hasattr(pipe, "unload_lora_weights"):
+            try:
+                pipe.unload_lora_weights()
+            except Exception:
+                pass
+    denoiser_prefix = _lora_denoiser_prefix(pipe)
+    for index, (direct_file, _weight) in enumerate(resolved):
+        adapter = names[index]
         if direct_file.suffix.lower() == ".safetensors":
             from safetensors.torch import load_file
 
@@ -682,11 +789,13 @@ def _apply_loras(pipe, entries):
             pipe.load_lora_weights(state_dict, adapter_name=adapter)
         else:
             pipe.load_lora_weights(str(direct_file.parent), weight_name=direct_file.name, adapter_name=adapter, local_files_only=True)
-        names.append(adapter)
-        weights.append(float(entry.get("strength", 1.0)))
         check_cancelled()
     if names and hasattr(pipe, "set_adapters"):
         pipe.set_adapters(names, adapter_weights=weights)
+    try:
+        pipe._meais_lora_signature = signature
+    except Exception:
+        pass
     return names
 
 
@@ -717,7 +826,7 @@ def _canvas_model_generate(request_id, data, parameters, model_id):
         offload_mode = vram_plan["offload_mode"]
         pipe = _cached_diffusion_pipeline(model_id, mode, data, parameters)
         if vram_plan["tier"] == "low" or vram_plan["vae_high_res"]:
-            _apply_vae_memory_options(pipe, data, parameters)
+            _apply_vae_memory_options(pipe, data, parameters, vram_mb=vram_plan["vram_mb"])
         lora_entries = _collect_canvas_lora_entries(data)
         adapters = _apply_loras(pipe, lora_entries)
         sampler = data.get("sampler") or {}
@@ -823,6 +932,10 @@ def canvas_generate(request_id, data, parameters):
     }, [str(output_path)]
 
 
+_CAPTION_MODEL_CACHE = {}
+_AGE_MODEL_CACHE = {}
+
+
 def _caption_model(data, parameters):
     model_id = request_model_id(data, parameters, "model_id", default="qwen-vl-captioner")
     if force_cpu() or not has_torch() or not has_package("transformers") or not resolve_model_files(model_id):
@@ -832,6 +945,12 @@ def _caption_model(data, parameters):
         from transformers import AutoProcessor
 
         root = str(resolve_model_dir(model_id))
+        device = "cuda" if has_cuda() else "cpu"
+        cache_key = (model_id, root, device)
+        with _PIPELINE_CACHE_LOCK:
+            cached = _CAPTION_MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         processor = AutoProcessor.from_pretrained(root, local_files_only=True, trust_remote_code=True)
         errors = []
         model = None
@@ -848,9 +967,13 @@ def _caption_model(data, parameters):
                 errors.append(str(error))
         if model is None:
             raise RuntimeError("; ".join(errors))
-        device = "cuda" if has_cuda() else "cpu"
         model = model.to(device).eval()
-        return processor, model, device, model_id
+        loaded = (processor, model, device, model_id)
+        with _PIPELINE_CACHE_LOCK:
+            if _CAPTION_MODEL_CACHE and cache_key not in _CAPTION_MODEL_CACHE:
+                _CAPTION_MODEL_CACHE.clear()
+            _CAPTION_MODEL_CACHE[cache_key] = loaded
+        return loaded
     except (Cancelled, InvalidRequest):
         raise
     except Exception as error:
@@ -1523,15 +1646,17 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         network.train()
         trainable_parameters = [p for p in network.parameters() if p.requires_grad]
         optimizer, optimizer_label = _create_training_optimizer(config, trainable_parameters, torch, request_id)
+        training_vram_mb = detect_vram_mb()
+        gc_default = training_vram_mb is None or training_vram_mb <= MID_VRAM_MAX_MB
         gradient_checkpointing_targets = _apply_training_gradient_checkpointing(
             pipe,
             network,
             denoiser_module,
-            _as_bool(_lookup_option((config, data), "gradient_checkpointing", default=True), True),
+            _as_bool(_lookup_option((config, data), "gradient_checkpointing", default=None), gc_default),
         )
         scheduler = pipe.scheduler
         vae_dtype = next((parameter.dtype for parameter in pipe.vae.parameters()), torch.bfloat16)
-        cached = LatentRamCache(_latent_cache_budget_bytes(config, data))
+        cached = LatentRamCache(_latent_cache_budget_bytes(config, data), spill_to_disk=True)
         with ModelStaging(pipe, torch, generation=False) as parking:
             staging_info = parking.staging_info()
             if staging_info["mode"] == "staged" or staging_info["memory"] == "pageable":
@@ -1590,8 +1715,8 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
             if cached.evictions > 0:
                 logging.getLogger(__name__).warning(
                     "latent RAM cache budget (%d bytes) exceeded during caching: "
-                    "evicted %d oldest cached items (%d retained); "
-                    "increase latent_cache_budget_mb to cache the full dataset",
+                    "spilled %d oldest entries to disk (%d samples total retained for training); "
+                    "increase latent_cache_budget_mb to keep the full dataset in RAM",
                     cached.budget_bytes,
                     cached.evictions,
                     len(cached),
@@ -1772,6 +1897,15 @@ def train_lora(request_id, data, parameters=None):
     return output, list(output["checkpoints"])
 
 
+def _age_providers(ort):
+    installed = list(ort.get_available_providers())
+    available = set(installed)
+    priority = [name for name in ("TensorrtExecutionProvider", "CUDAExecutionProvider") if name in available]
+    if "CPUExecutionProvider" in available:
+        priority.append("CPUExecutionProvider")
+    return priority or installed
+
+
 def _age_model(data, parameters):
     model_id = request_model_id(data, parameters, "model_id", default="age-estimator")
     files = resolve_model_files(model_id, (".onnx",))
@@ -1779,11 +1913,21 @@ def _age_model(data, parameters):
         return None
     try:
         import onnxruntime as ort
-        from _meais_models import ort_providers
 
-        providers = ort_providers()
-        session = ort.InferenceSession(str(files[0]), providers=providers)
-        return session, providers[0], model_id
+        providers = _age_providers(ort)
+        model_path = str(files[0])
+        cache_key = (model_path, tuple(providers), model_id)
+        with _PIPELINE_CACHE_LOCK:
+            cached = _AGE_MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        session = ort.InferenceSession(model_path, providers=providers)
+        active_providers = session.get_providers() if callable(getattr(session, "get_providers", None)) else []
+        provider = active_providers[0] if active_providers else (providers[0] if providers else "CPUExecutionProvider")
+        loaded = (session, provider, model_id)
+        with _PIPELINE_CACHE_LOCK:
+            _AGE_MODEL_CACHE[cache_key] = loaded
+        return loaded
     except (Cancelled, InvalidRequest):
         raise
     except Exception as error:
@@ -1834,7 +1978,7 @@ def age_estimate(data, parameters=None):
 
 
 _CONTENT_RATINGS = ("auto", "sfw", "nsfw")
-_MERGE_DTYPES = ("bf16", "fp16", "fp32")
+_MERGE_DTYPES = ("bf16", "fp16")
 _KOHYA_PREFIXES = ("lora_unet_", "lora_transformer_")
 _MERGE_A_SUFFIXES = (
     ".lora_A.weight", ".lora_down.weight", ".lora.down.weight",
@@ -2125,7 +2269,7 @@ def _merge_alpha_scalar(tensor, key):
 
     if not isinstance(tensor, torch.Tensor) or tensor.numel() != 1:
         raise InvalidRequest(f"LoRA alpha tensor `{key}` must be a scalar")
-    value = float(tensor.detach().cpu().float().reshape(-1)[0].item())
+    value = float(tensor.detach().cpu().reshape(-1)[0].item())
     if not math.isfinite(value) or value <= 0:
         raise InvalidRequest(f"LoRA alpha tensor `{key}` must be a positive finite number")
     return value
@@ -2169,34 +2313,27 @@ def _merge_lora_options(data):
     dtype_raw = config.get("dtype", "bf16")
     dtype_name = dtype_raw.strip().lower() if isinstance(dtype_raw, str) else ""
     if dtype_name not in _MERGE_DTYPES:
-        raise InvalidRequest(f"dtype must be one of bf16, fp16, fp32; got {dtype_raw!r}")
+        raise InvalidRequest(f"dtype must be one of bf16, fp16; got {dtype_raw!r}")
     rating = _validate_content_rating(config.get("content_rating", "auto"))
     name = config.get("name")
     name = name.strip() if isinstance(name, str) and name.strip() else None
     return loras, output_path, rank, alpha, dtype_name, rating, name
 
 
-def _read_merge_lora_input(path, weight, torch):
-    from safetensors.torch import load_file
-
-    try:
-        state = load_file(str(path), device="cpu")
-        metadata = _read_safetensors_header(path)[0]
-    except WorkerFailure:
-        raise
-    except Exception as error:
-        raise DomainError(f"could not read input LoRA `{path}`: {error}") from error
+def _merge_lora_input_index(path, weight, handle):
+    keys = list(handle.keys())
+    metadata = handle.metadata() or {}
     modules = {}
     alphas = {}
-    for key, tensor in state.items():
+    for key in keys:
         parsed = _normalize_merge_lora_key(key)
         if parsed is None:
             continue
         module, role = parsed
         if role == "alpha":
-            alphas[module] = _merge_alpha_scalar(tensor, key)
+            alphas[module] = _merge_alpha_scalar(handle.get_tensor(key), key)
         else:
-            modules.setdefault(module, {})[role] = tensor
+            modules.setdefault(module, {})[role] = key
     if not modules:
         raise InvalidRequest(f"input LoRA `{path}` contains no supported LoRA A/B tensor pairs")
     global_alpha = None
@@ -2211,103 +2348,155 @@ def _read_merge_lora_input(path, weight, torch):
         if not math.isfinite(global_alpha) or global_alpha <= 0 or (global_rank is not None and global_rank <= 0):
             raise InvalidRequest(f"invalid global alpha metadata in `{path}`")
 
-    prepared = {}
+    index = {}
     for module, pair in modules.items():
         if "A" not in pair or "B" not in pair:
             raise InvalidRequest(f"LoRA module `{module}` in `{path}` is missing its lora_A or lora_B tensor")
-        a_tensor = pair["A"].detach().cpu().float()
-        b_tensor = pair["B"].detach().cpu().float()
-        if a_tensor.dim() == 2 and b_tensor.dim() == 2:
-            if a_tensor.shape[0] != b_tensor.shape[1]:
+        a_key, b_key = pair["A"], pair["B"]
+        a_shape = tuple(int(dim) for dim in handle.get_slice(a_key).get_shape())
+        b_shape = tuple(int(dim) for dim in handle.get_slice(b_key).get_shape())
+        if len(a_shape) == 2 and len(b_shape) == 2:
+            if a_shape[0] != b_shape[1]:
                 raise InvalidRequest(f"rank mismatch for module `{module}` in `{path}`")
-            factor_b, factor_a = b_tensor, a_tensor
             conv_shape = None
-        elif a_tensor.dim() == 4 and b_tensor.dim() == 4 and b_tensor.shape[2:] == (1, 1):
-            if a_tensor.shape[0] != b_tensor.shape[1]:
-                raise InvalidRequest(f"rank mismatch for conv module `{module}` in `{path}`")
-            factor_b = b_tensor.reshape(b_tensor.shape[0], a_tensor.shape[0])
-            factor_a = a_tensor.reshape(a_tensor.shape[0], -1)
-            conv_shape = (int(b_tensor.shape[0]), int(a_tensor.shape[1]), int(a_tensor.shape[2]), int(a_tensor.shape[3]))
+        elif len(a_shape) == 4 and len(b_shape) == 4 and b_shape[2:] == (1, 1):
+            if a_shape[0] != b_shape[1]:
+                raise InvalidRequest(f"rank mismatch for module `{module}` in `{path}`")
+            conv_shape = (b_shape[0], a_shape[1], a_shape[2], a_shape[3])
         else:
             raise InvalidRequest(
                 f"unsupported LoRA tensor shapes for module `{module}` in `{path}`: "
-                f"A={tuple(a_tensor.shape)}, B={tuple(b_tensor.shape)}"
+                f"A={a_shape}, B={b_shape}"
             )
-        r = int(a_tensor.shape[0])
+        r = int(a_shape[0])
         scale = weight
         if module in alphas:
             scale *= alphas[module] / float(r)
         elif global_alpha is not None:
             scale *= global_alpha / (global_rank if global_rank is not None else float(r))
-        prepared[module] = (factor_b @ factor_a * scale, conv_shape)
-    input_rating = "nsfw" if _lora_is_nsfw(path) else "sfw"
-    return prepared, metadata.get("meais.lora.base"), input_rating
+        index[module] = (a_key, b_key, conv_shape, scale)
+    return index, metadata.get("meais.lora.base")
+
+
+def _merge_module_factors(factor_a, factor_b, conv_shape):
+    if conv_shape is not None:
+        return factor_b.reshape(conv_shape[0], factor_a.shape[0]), factor_a.reshape(factor_a.shape[0], -1)
+    return factor_b, factor_a
+
+
+def _merge_svd(delta_2d, torch):
+    dtype = delta_2d.dtype
+    device = delta_2d.device
+    if device.type != "cpu":
+        try:
+            return torch.linalg.svd(delta_2d, full_matrices=False)
+        except RuntimeError:
+            pass
+    u, s, vh = torch.linalg.svd(delta_2d.to(device="cpu", dtype=torch.float64), full_matrices=False)
+    return (
+        u.to(device=device, dtype=dtype),
+        s.to(device=device, dtype=dtype),
+        vh.to(device=device, dtype=dtype),
+    )
 
 
 def merge_lora(request_id, data, parameters=None):
     import torch
+    from safetensors import safe_open
     from safetensors.torch import save_file
 
     loras, output_path, target_rank, alpha_out, dtype_name, rating_request, name = _merge_lora_options(data)
-    dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-    accumulated = {}
-    conv_shapes = {}
+    dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16}
+    out_dtype = dtype_map[dtype_name]
+    try:
+        use_cuda = bool(torch.cuda.is_available())
+    except Exception:
+        use_cuda = False
+    compute_device = "cuda" if use_cuda else "cpu"
+
     bases = []
     merged_from = []
     input_ratings = []
-    for path, weight in loras:
-        prepared, base_id, input_rating = _read_merge_lora_input(path, weight, torch)
-        bases.append(base_id)
-        input_ratings.append(input_rating)
-        merged_from.append({"name": path.name, "weight": weight, "content_rating": input_rating})
-        for module, (delta, conv_shape) in prepared.items():
-            if module in accumulated:
-                if tuple(accumulated[module].shape) != tuple(delta.shape):
-                    raise InvalidRequest(f"layer `{module}` has inconsistent output shapes across input LoRAs")
-                accumulated[module] += delta
-            else:
-                accumulated[module] = delta.clone()
-                conv_shapes[module] = conv_shape
+    indexes = []
+    handles = []
+    with contextlib.ExitStack() as stack:
+        for path, weight in loras:
+            handle = stack.enter_context(safe_open(str(path), framework="pt", device="cpu"))
+            index, base_id = _merge_lora_input_index(path, weight, handle)
+            handles.append(handle)
+            bases.append(base_id)
+            input_rating = "nsfw" if _lora_is_nsfw(path) else "sfw"
+            input_ratings.append(input_rating)
+            merged_from.append({"name": path.name, "weight": weight, "content_rating": input_rating})
+            indexes.append(index)
 
-    resolved_rating = ("nsfw" if "nsfw" in input_ratings else "sfw") if rating_request == "auto" else rating_request
-    out_metadata = {
-        "meais.lora.content_rating": resolved_rating,
-        "meais.lora.rank": str(target_rank),
-        "meais.lora.alpha": str(alpha_out),
-        "meais.lora.merged_from": json.dumps(merged_from, ensure_ascii=False),
-        "meais.lora.format": "peft-transformer",
-    }
-    if name:
-        out_metadata["meais.lora.name"] = name
-    if bases and all(base is not None and base == bases[0] for base in bases):
-        out_metadata["meais.lora.base"] = str(bases[0])
+        resolved_rating = ("nsfw" if "nsfw" in input_ratings else "sfw") if rating_request == "auto" else rating_request
+        out_metadata = {
+            "meais.lora.content_rating": resolved_rating,
+            "meais.lora.rank": str(target_rank),
+            "meais.lora.alpha": str(alpha_out),
+            "meais.lora.merged_from": json.dumps(merged_from, ensure_ascii=False),
+            "meais.lora.format": "peft-transformer",
+        }
+        if name:
+            out_metadata["meais.lora.name"] = name
+        if bases and all(base is not None and base == bases[0] for base in bases):
+            out_metadata["meais.lora.base"] = str(bases[0])
 
-    # Factors are stored divided by sqrt(alpha_out / target_rank) so a loader applying
-    # (alpha_out / rank_out) * (B @ A) reconstructs the compressed dense delta exactly.
-    # Layers with effective rank below target_rank are zero-padded up to target_rank.
-    out_dtype = dtype_map[dtype_name]
-    factor_divisor = math.sqrt(float(alpha_out) / float(target_rank))
-    state_dict = {}
-    for module in sorted(accumulated):
-        delta_2d = accumulated[module]
-        u, s, vh = torch.linalg.svd(delta_2d, full_matrices=False)
-        k = min(target_rank, int(s.numel()))
-        sqrt_s = torch.sqrt(s[:k].clamp_min(0))
-        b_new = u[:, :k] * sqrt_s[None, :]
-        a_new = sqrt_s[:, None] * vh[:k, :]
-        if k < target_rank:
-            b_new = torch.cat([b_new, torch.zeros(b_new.shape[0], target_rank - k, dtype=torch.float32)], dim=1)
-            a_new = torch.cat([a_new, torch.zeros(target_rank - k, a_new.shape[1], dtype=torch.float32)], dim=0)
-        b_new = b_new / factor_divisor
-        a_new = a_new / factor_divisor
-        conv_shape = conv_shapes[module]
-        if conv_shape is not None:
-            out_c, in_c, kh, kw = conv_shape
-            b_new = b_new.reshape(out_c, target_rank, 1, 1)
-            a_new = a_new.reshape(target_rank, in_c, kh, kw)
-        prefix = f"transformer.{module}"
-        state_dict[f"{prefix}.lora_A.weight"] = a_new.contiguous().to(dtype=out_dtype)
-        state_dict[f"{prefix}.lora_B.weight"] = b_new.contiguous().to(dtype=out_dtype)
+        factor_divisor = math.sqrt(float(alpha_out) / float(target_rank))
+        state_dict = {}
+        all_modules = sorted(set().union(*(set(index) for index in indexes)))
+        for module in all_modules:
+            check_cancelled()
+            delta_2d = None
+            conv_shape = None
+            for handle, index in zip(handles, indexes):
+                entry = index.get(module)
+                if entry is None:
+                    continue
+                a_key, b_key, module_conv_shape, scale = entry
+                if conv_shape is None:
+                    conv_shape = module_conv_shape
+                elif conv_shape != module_conv_shape:
+                    raise InvalidRequest(f"layer `{module}` has inconsistent convolution shapes across input LoRAs")
+                a_tensor = handle.get_tensor(a_key).to(device=compute_device, dtype=out_dtype)
+                b_tensor = handle.get_tensor(b_key).to(device=compute_device, dtype=out_dtype)
+                factor_b, factor_a = _merge_module_factors(a_tensor, b_tensor, module_conv_shape)
+                layer_delta = (factor_b @ factor_a) * scale
+                del a_tensor, b_tensor, factor_a, factor_b
+                if delta_2d is None:
+                    delta_2d = layer_delta
+                else:
+                    delta_2d = delta_2d + layer_delta
+                    del layer_delta
+            if delta_2d is None:
+                continue
+            u, s, vh = _merge_svd(delta_2d, torch)
+            del delta_2d
+            k = min(target_rank, int(s.numel()))
+            sqrt_s = torch.sqrt(s[:k].clamp_min(0))
+            b_new = u[:, :k] * sqrt_s[None, :]
+            a_new = sqrt_s[:, None] * vh[:k, :]
+            del u, s, vh, sqrt_s
+            if k < target_rank:
+                b_new = torch.cat(
+                    [b_new, torch.zeros((b_new.shape[0], target_rank - k), dtype=out_dtype, device=b_new.device)],
+                    dim=1,
+                )
+                a_new = torch.cat(
+                    [a_new, torch.zeros((target_rank - k, a_new.shape[1]), dtype=out_dtype, device=a_new.device)],
+                    dim=0,
+                )
+            b_new = b_new / factor_divisor
+            a_new = a_new / factor_divisor
+            if conv_shape is not None:
+                out_c, in_c, kh, kw = conv_shape
+                b_new = b_new.reshape(out_c, target_rank, 1, 1)
+                a_new = a_new.reshape(target_rank, in_c, kh, kw)
+            prefix = f"transformer.{module}"
+            state_dict[f"{prefix}.lora_A.weight"] = a_new.contiguous().to(device="cpu", dtype=out_dtype)
+            state_dict[f"{prefix}.lora_B.weight"] = b_new.contiguous().to(device="cpu", dtype=out_dtype)
+            del a_new, b_new
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -2324,7 +2513,7 @@ def merge_lora(request_id, data, parameters=None):
         "content_rating": resolved_rating,
         "base_model_id": out_metadata.get("meais.lora.base"),
         "merged_from": merged_from,
-        "layers": len(accumulated),
+        "layers": len(all_modules),
     }
 
 

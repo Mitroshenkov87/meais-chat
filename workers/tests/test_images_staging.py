@@ -311,6 +311,7 @@ class FakeFlowScheduler:
 class FakeCuda:
     def __init__(self, total=12 * GIB, timeline=None):
         self.total = total
+        self.free = total
         self.timeline = timeline
         self.empty_calls = 0
         self.sync_calls = 0
@@ -320,6 +321,9 @@ class FakeCuda:
 
     def get_device_properties(self, _index):
         return types.SimpleNamespace(total_memory=self.total)
+
+    def mem_get_info(self):
+        return self.free, self.total
 
     def synchronize(self):
         self.sync_calls += 1
@@ -350,6 +354,13 @@ class FakeTorch:
         self.Generator = FakeGenerator
         self.optim = types.SimpleNamespace(AdamW=FakeOptimizer)
         self.no_grad = FakeNoGrad
+        self._spilled = {}
+
+    def save(self, item, path):
+        self._spilled[path] = item
+
+    def load(self, path, **_kwargs):
+        return self._spilled[path]
 
     @staticmethod
     def from_numpy(_array):
@@ -756,8 +767,16 @@ class TrainingMemoryControlTests(unittest.TestCase):
         pipe.transformer.enable_gradient_checkpointing = mock.Mock()
         pipe.text_encoder.enable_gradient_checkpointing = mock.Mock()
         pipe.text_encoder_2.enable_gradient_checkpointing = mock.Mock()
-        _loss, info, _dtypes, _saved, _inputs = self._run_training(pipe, FakeTorch())
+        with mock.patch.object(images_worker, "detect_vram_mb", return_value=16 * 1024):
+            _loss, info, _dtypes, _saved, _inputs = self._run_training(pipe, FakeTorch())
         pipe.transformer.enable_gradient_checkpointing.assert_called_once_with()
+
+        high_vram_pipe = FakePipeline()
+        high_vram_pipe.transformer.enable_gradient_checkpointing = mock.Mock()
+        with mock.patch.object(images_worker, "detect_vram_mb", return_value=24 * 1024):
+            _loss, high_info, _d, _s, _i = self._run_training(high_vram_pipe, FakeTorch())
+        high_vram_pipe.transformer.enable_gradient_checkpointing.assert_not_called()
+        self.assertNotIn("denoiser", high_info["gradient_checkpointing"])
         pipe.text_encoder.enable_gradient_checkpointing.assert_called_once_with()
         pipe.text_encoder_2.enable_gradient_checkpointing.assert_called_once_with()
         self.assertIn("denoiser", info["gradient_checkpointing"])
@@ -993,7 +1012,7 @@ class PinnedBufferPoolTests(unittest.TestCase):
             self.assertGreaterEqual(pool.reuse_count, 3)
         self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
 
-    def test_staged_offload_clears_cache_and_flush_cache_remains_explicit(self):
+    def test_staged_offload_clears_cache_only_under_pressure_and_flush_is_explicit(self):
         pipe = FakePipeline()
         torch = FakeTorch()
         pool = stage.PinnedBufferPool()
@@ -1001,10 +1020,28 @@ class PinnedBufferPoolTests(unittest.TestCase):
             parking.stage("vae")
             self.assertEqual(torch.cuda.empty_calls, 0)
             parking.offload("vae")
+            self.assertEqual(torch.cuda.empty_calls, 0)
+            self.assertEqual(torch.cuda.sync_calls, 0)
+            torch.cuda.free = 128 * 1024 * 1024
+            parking.stage("vae")
+            parking.offload("vae")
             self.assertEqual(torch.cuda.empty_calls, 1)
+            self.assertEqual(torch.cuda.sync_calls, 1)
             parking.flush_cache()
             self.assertEqual(torch.cuda.empty_calls, 2)
-        self.assertGreater(torch.cuda.empty_calls, 2)
+        self.assertEqual(torch.cuda.empty_calls, 3)
+
+    def test_routine_staged_steps_skip_cache_clears_without_memory_pressure(self):
+        pipe = FakePipeline()
+        timeline = []
+        torch = FakeTorch(timeline=timeline)
+        with stage.ModelStaging(pipe, torch) as parking:
+            parking.stage("vae")
+            parking.offload("vae")
+            parking.stage("transformer")
+            parking.offload("transformer")
+            self.assertEqual(torch.cuda.empty_calls, 0)
+            self.assertEqual(torch.cuda.sync_calls, 0)
 
 
 class StageByStageHardeningTests(unittest.TestCase):
@@ -1032,6 +1069,7 @@ class StageByStageHardeningTests(unittest.TestCase):
         pipe = FakePipeline()
         timeline = []
         torch = FakeTorch(timeline=timeline)
+        torch.cuda.free = 128 * 1024 * 1024
         self._record_moves(pipe, timeline)
 
         original_encode_prompt = pipe.encode_prompt
@@ -1130,6 +1168,7 @@ class StageByStageHardeningTests(unittest.TestCase):
         pipe = FakePipeline()
         timeline = []
         torch = FakeTorch(timeline=timeline)
+        torch.cuda.free = 128 * 1024 * 1024
         self._record_moves(pipe, timeline)
 
         original_vae_encode = pipe.vae.encode
@@ -1199,7 +1238,12 @@ class StageByStageHardeningTests(unittest.TestCase):
             self.assertEqual(parking.staging_info()["mode"], "resident")
             self.assertTrue(all(device == "cuda" for device in pipe.devices().values()))
             self.assertEqual(torch.cuda.empty_calls, 0)
-        self.assertTrue(all(device == "cpu" for device in pipe.devices().values()))
+        self.assertTrue(all(device == "cuda" for device in pipe.devices().values()))
+        with stage.ModelStaging(pipe, torch, mode="resident") as second:
+            self.assertTrue(all(device == "cuda" for device in pipe.devices().values()))
+            self.assertEqual(second.staging_info()["mode"], "resident")
+        self.assertTrue(all(device == "cuda" for device in pipe.devices().values()))
+        self.assertEqual(torch.cuda.empty_calls, 0)
         self.assertEqual(stage.select_staging_mode(16 * GIB, 4 * GIB), "staged")
         self.assertEqual(stage.select_staging_mode(48 * GIB, 4 * GIB, override="resident"), "resident")
 
@@ -1217,9 +1261,11 @@ class TierTests(unittest.TestCase):
     def test_vram_tiers_and_fit(self):
         self.assertEqual(stage.select_staging_mode(12 * GIB, 4 * GIB), "staged")
         self.assertEqual(stage.select_staging_mode(16 * GIB, 4 * GIB), "staged")
-        self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "staged")
+        self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "resident")
         self.assertEqual(stage.select_staging_mode(24 * GIB, 20 * GIB), "staged")
+        self.assertEqual(stage.select_staging_mode(32 * GIB, 20 * GIB), "resident")
         self.assertEqual(stage.select_staging_mode(48 * GIB, 40 * GIB), "staged")
+        self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB, free_vram=16 * GIB), "staged")
         self.assertEqual(stage.select_staging_mode(None, 0), "staged")
 
     def test_environment_override(self):
@@ -1228,7 +1274,8 @@ class TierTests(unittest.TestCase):
         with mock.patch.dict(stage.os.environ, {"MEAIS_IMAGE_STAGING": "staged"}):
             self.assertEqual(stage.select_staging_mode(48 * GIB, 1 * GIB), "staged")
         with mock.patch.dict(stage.os.environ, {"MEAIS_IMAGE_STAGING": "auto"}):
-            self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "staged")
+            self.assertEqual(stage.select_staging_mode(24 * GIB, 18 * GIB), "resident")
+            self.assertEqual(stage.select_staging_mode(16 * GIB, 4 * GIB), "staged")
 
 
 if __name__ == "__main__":

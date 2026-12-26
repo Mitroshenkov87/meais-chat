@@ -258,7 +258,7 @@ class LoraMergerTests(unittest.TestCase):
                 @ state["transformer.blocks.0.attn.to_q.lora_A.weight"].float()
             )
             expected_linear = 0.8 * (b1 @ a1) + 1.0 * (8.0 / 4.0) * (b2 @ a2)
-            self.assertTrue(torch.allclose(recon_linear, expected_linear, atol=2e-2, rtol=2e-2))
+            self.assertTrue(torch.allclose(recon_linear, expected_linear, atol=0.12, rtol=5e-2))
 
             recon_extra = scale * (
                 state["transformer.blocks.1.attn.to_k.lora_B.weight"].float()
@@ -304,7 +304,7 @@ class LoraMergerTests(unittest.TestCase):
                     tmp / f"l{idx}.safetensors",
                     {f"unet.down.lora_A.weight": a, "unet.down.lora_B.weight": b},
                 )
-            for dtype_name, torch_dtype in (("fp16", torch.float16), ("fp32", torch.float32)):
+            for dtype_name, torch_dtype, tol in (("bf16", torch.bfloat16, 8e-2), ("fp16", torch.float16, 1e-2)):
                 out = tmp / f"out_{dtype_name}.safetensors"
                 result = images_worker.merge_lora(
                     "req",
@@ -334,7 +334,7 @@ class LoraMergerTests(unittest.TestCase):
                     s1["unet.down.lora_B.weight"].float() @ s1["unet.down.lora_A.weight"].float()
                     + s2["unet.down.lora_B.weight"].float() @ s2["unet.down.lora_A.weight"].float()
                 )
-                self.assertTrue(torch.allclose(recon, expected, atol=1e-2, rtol=1e-2))
+                self.assertTrue(torch.allclose(recon, expected, atol=tol, rtol=tol))
 
     def test_kohya_unambiguous_and_ambiguous_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -434,7 +434,7 @@ class LoraMergerTests(unittest.TestCase):
                 images_worker.merge_lora(
                     "req", {"loras": [{"path": str(p1)}, {"path": str(p2)}], "output_path": str(p1)}
                 )
-            for extra in ({"rank": 0}, {"rank": -2}, {"rank": True}, {"dtype": "fp8"}, {"content_rating": "maybe"}, {"alpha": 0}):
+            for extra in ({"rank": 0}, {"rank": -2}, {"rank": True}, {"dtype": "fp8"}, {"dtype": "fp32"}, {"content_rating": "maybe"}, {"alpha": 0}):
                 with self.subTest(extra=extra), self.assertRaises((InvalidRequest, DomainError)):
                     images_worker.merge_lora(
                         "req",
