@@ -558,25 +558,40 @@ mod tests {
             directory.path().join("dataset"),
             directory.path().join("out"),
         );
-        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Sfw);
+        assert_eq!(
+            LoraManifest::from_config(&config).content_rating,
+            ContentRating::Sfw
+        );
 
         config.nsfw_enabled = true;
         config.content_rating = ContentRating::Sfw;
-        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
+        assert_eq!(
+            LoraManifest::from_config(&config).content_rating,
+            ContentRating::Nsfw
+        );
 
         config.nsfw_enabled = false;
         config.adult_context = crate::policy::AdultContext::Sexual;
-        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
+        assert_eq!(
+            LoraManifest::from_config(&config).content_rating,
+            ContentRating::Nsfw
+        );
 
         config.adult_context = crate::policy::AdultContext::General;
         config.mode = crate::forge::LoraTrainingMode::MakeUncensored;
-        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
+        assert_eq!(
+            LoraManifest::from_config(&config).content_rating,
+            ContentRating::Nsfw
+        );
 
         config.mode = crate::forge::LoraTrainingMode::Continue;
         let source = directory.path().join("source.safetensors");
         fs::write(&source, b"weights").expect("source weights");
         write_lora_rating_sidecar(&source, ContentRating::Nsfw, "Source").expect("source sidecar");
         config.source_lora = source;
-        assert_eq!(LoraManifest::from_config(&config).content_rating, ContentRating::Nsfw);
+        assert_eq!(
+            LoraManifest::from_config(&config).content_rating,
+            ContentRating::Nsfw
+        );
     }
 }

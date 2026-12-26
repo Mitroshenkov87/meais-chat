@@ -166,7 +166,8 @@ pub fn show(
     show_card(ui, |ui| {
         ScrollArea::vertical()
             .id_salt("model-manager-sections")
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
+            .min_scrolled_height(520.0)
             .max_height(680.0)
             .show(ui, |ui| {
                 section_header(
@@ -442,6 +443,47 @@ fn available_models(state: &ModelsViewState) -> Vec<AvailableModel> {
                     }
                 }),
         );
+    }
+    // Bundled LoRA presets (compact NSFW base underlay, training adapter) are not
+    // part of the signed suite index, so list them explicitly under Bundled LoRAs.
+    for preset in [
+        meais_images::forge::z_image_turbo_nsfw_base_lora_preset(),
+        meais_images::forge::catalog::ZIMAGE_TURBO_TRAINING_ADAPTER,
+    ] {
+        if models.iter().any(|model| model.descriptor.id == preset.id) {
+            continue;
+        }
+        let mut metadata = std::collections::BTreeMap::new();
+        let nsfw = preset.rating == meais_images::forge::ContentRating::Nsfw;
+        metadata.insert(
+            "content_rating".to_owned(),
+            serde_json::Value::String(if nsfw { "nsfw" } else { "sfw" }.to_owned()),
+        );
+        let installed = meais_images::forge::standard_lora_dir()
+            .join(preset.id)
+            .exists();
+        models.push(AvailableModel {
+            descriptor: ModelDescriptor {
+                schema: "meais-model/1".to_owned(),
+                id: preset.id.to_owned(),
+                name: preset.name.to_owned(),
+                version: "1.0.0".to_owned(),
+                description: Some(preset.role.to_owned()),
+                kind: meais_core::mdl::ModelKind::Lora,
+                license: meais_core::mdl::LicenseInfo {
+                    spdx: preset.license.to_owned(),
+                    name: None,
+                    url: None,
+                },
+                files: Vec::new(),
+                tags: vec!["bundled-lora".to_owned()],
+                metadata,
+            },
+            detail: preset.role.to_owned(),
+            group: ModelCatalogGroup::BundledLora,
+            installed,
+            downloadable: false,
+        });
     }
     models.sort_by(|left, right| {
         left.descriptor

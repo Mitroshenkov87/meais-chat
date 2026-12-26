@@ -2205,7 +2205,9 @@ mod tests {
         state.auto_dataset.blur_filter_enabled = false;
         let disabled_config = state.build_auto_dataset_config().expect("disabled config");
         assert_eq!(disabled_config.blur_threshold, Some(0.0));
-        disabled_config.validate().expect("zero threshold disables blur");
+        disabled_config
+            .validate()
+            .expect("zero threshold disables blur");
 
         state.auto_dataset.blur_filter_enabled = true;
         state.auto_dataset.blur_threshold = 35.0;
@@ -2231,7 +2233,10 @@ mod tests {
             ..Default::default()
         };
         state.set_nsfw_enabled(true);
-        assert_eq!(state.training.content_rating, meais_images::forge::ContentRating::Nsfw);
+        assert_eq!(
+            state.training.content_rating,
+            meais_images::forge::ContentRating::Nsfw
+        );
         state.training.dataset_root = dataset;
         state.training.adult_context = meais_images::policy::AdultContext::General;
         state.training.content_rating = meais_images::forge::ContentRating::Sfw;
@@ -2243,11 +2248,13 @@ mod tests {
             job.config.content_rating,
             meais_images::forge::ContentRating::Nsfw
         );
-        let manifest = meais_images::forge::LoraManifest::read_for_lora(
-            job.config.resolved_output_path(),
-        )
-        .expect("manifest");
-        assert_eq!(manifest.content_rating, meais_images::forge::ContentRating::Nsfw);
+        let manifest =
+            meais_images::forge::LoraManifest::read_for_lora(job.config.resolved_output_path())
+                .expect("manifest");
+        assert_eq!(
+            manifest.content_rating,
+            meais_images::forge::ContentRating::Nsfw
+        );
         assert_eq!(
             crate::i18n::t(crate::i18n::Language::Russian, "Individual LoRA"),
             "Индивидуальная LoRA"
