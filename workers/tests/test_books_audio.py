@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import types
 import unittest
 import wave
 from pathlib import Path
@@ -10,6 +11,42 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import books_worker
 from _meais_wire import DomainError
+
+
+class FakeSpeakerTensor:
+    def __init__(self, name, device="cpu", dtype="bfloat16"):
+        self.name = name
+        self.device = device
+        self.dtype = dtype
+        self.ndim = 1
+
+    def numel(self):
+        return 4
+
+    def to(self, device, dtype):
+        self.device = device
+        self.dtype = dtype
+        return self
+
+
+class CentroidCloneModel:
+    def __init__(self):
+        self.original_embedding = FakeSpeakerTensor("reference", device="cuda")
+        self.prompt_item = types.SimpleNamespace(
+            ref_code="reference-code",
+            ref_spk_embedding=self.original_embedding,
+            x_vector_only_mode=False,
+            icl_mode=True,
+            ref_text="Reference transcript",
+        )
+        self.generated_prompt = None
+
+    def create_voice_clone_prompt(self, **_kwargs):
+        return [self.prompt_item]
+
+    def generate_voice_clone(self, **kwargs):
+        self.generated_prompt = kwargs["voice_clone_prompt"]
+        return [[0.1]], 24000
 
 
 class BooksVoiceAudioTests(unittest.TestCase):
@@ -154,6 +191,81 @@ class BooksVoiceAudioTests(unittest.TestCase):
             centroid, reference_index = books_worker._voice_centroid(object(), rows, "cpu", "float32")
         self.assertEqual(reference_index, 1)
         self.assertEqual(centroid.shape, (2,))
+
+    def test_speaker_centroid_is_used_for_adapter_inference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ref_sample.wav").write_bytes(b"reference")
+            (root / "speaker_centroid.safetensors").write_bytes(b"tensor")
+            (root / "training_meta.json").write_text(
+                '{"ref_sample_text":"Reference transcript"}', encoding="utf-8"
+            )
+            centroid = FakeSpeakerTensor("centroid")
+            torch = types.ModuleType("torch")
+            torch.isfinite = lambda _value: types.SimpleNamespace(all=lambda: True)
+            safetensors = types.ModuleType("safetensors")
+            safetensors_torch = types.ModuleType("safetensors.torch")
+            safetensors_torch.load_file = mock.Mock(return_value={"speaker_embedding": centroid})
+            model = CentroidCloneModel()
+            with mock.patch.dict(sys.modules, {
+                "torch": torch,
+                "safetensors": safetensors,
+                "safetensors.torch": safetensors_torch,
+            }), mock.patch.object(books_worker, "resolve_model_dir", return_value=root), \
+                    mock.patch.object(books_worker, "emit_progress"):
+                result = books_worker._generate_with_references(
+                    model,
+                    {"language": "ru", "voice_model_id": "voice"},
+                    "Текст",
+                    "Russian",
+                    [],
+                    request_id="request",
+                )
+
+            self.assertEqual(result[1], 24000)
+            item = model.generated_prompt[0]
+            self.assertIs(item.ref_spk_embedding, centroid)
+            self.assertEqual((centroid.device, centroid.dtype), ("cuda", "bfloat16"))
+            self.assertIsNone(item.ref_code)
+            self.assertTrue(item.x_vector_only_mode)
+            self.assertFalse(item.icl_mode)
+            self.assertIsNone(item.ref_text)
+
+    def test_unreadable_speaker_centroid_falls_back_to_reference_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ref_sample.wav").write_bytes(b"reference")
+            (root / "speaker_centroid.safetensors").write_bytes(b"corrupt")
+            (root / "training_meta.json").write_text(
+                '{"ref_sample_text":"Reference transcript"}', encoding="utf-8"
+            )
+            torch = types.ModuleType("torch")
+            safetensors = types.ModuleType("safetensors")
+            safetensors_torch = types.ModuleType("safetensors.torch")
+            safetensors_torch.load_file = mock.Mock(side_effect=ValueError("invalid tensor"))
+            model = CentroidCloneModel()
+            with mock.patch.dict(sys.modules, {
+                "torch": torch,
+                "safetensors": safetensors,
+                "safetensors.torch": safetensors_torch,
+            }), mock.patch.object(books_worker, "resolve_model_dir", return_value=root), \
+                    mock.patch.object(books_worker, "emit_log") as log:
+                books_worker._generate_with_references(
+                    model,
+                    {"language": "ru", "voice_model_id": "voice"},
+                    "Текст",
+                    "Russian",
+                    [],
+                    request_id="request",
+                )
+
+            item = model.generated_prompt[0]
+            self.assertIs(item.ref_spk_embedding, model.original_embedding)
+            self.assertEqual(item.ref_code, "reference-code")
+            self.assertFalse(item.x_vector_only_mode)
+            self.assertTrue(item.icl_mode)
+            self.assertEqual(item.ref_text, "Reference transcript")
+            self.assertIn("falling back to the reference clip", log.call_args.args[2])
 
     def test_voice_adapter_manifest_base_mismatch_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

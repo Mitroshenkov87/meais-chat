@@ -177,6 +177,7 @@ class DubbingWorkerTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         mock.patch.object(dubbing_worker, "emit_progress").start()
+        mock.patch.object(dubbing_worker, "emit_log").start()
 
     def tearDown(self):
         mock.patch.stopall()
@@ -278,7 +279,7 @@ class DubbingWorkerTests(unittest.TestCase):
                 mock.patch.object(dubbing_worker, "_duration_ms", return_value=1200), \
                 mock.patch.object(dubbing_worker, "_speaker_turns", return_value=[]), \
                 mock.patch.object(dubbing_worker, "_assign_speakers", side_effect=assign_speakers):
-            raw, _words, info, _device, model_id, _used_diarization = dubbing_worker._real_asr(
+            raw, _words, info, _device, model_id, _used_diarization, _warnings = dubbing_worker._real_asr(
                 "request", {"vocals_path": "input.wav", "source_language": "en"}, {}
             )
         self.assertEqual([segment["text"] for segment in raw], ["A real transcript.", "Another sentence."])
@@ -317,12 +318,18 @@ class DubbingWorkerTests(unittest.TestCase):
             audio.writeframes(b"\x01\x00\xff\xff" * 1600)
         vocals = self.root / "vocals.wav"
         accompaniment = self.root / "accompaniment.wav"
-        output, artifacts = dubbing_worker.stem_separate("request", {
-            "input_audio": str(source),
-            "vocals_output": str(vocals),
-            "accompaniment_output": str(accompaniment),
-        })
+        with mock.patch.object(dubbing_worker, "emit_log") as log:
+            output, artifacts = dubbing_worker.stem_separate("request", {
+                "input_audio": str(source),
+                "vocals_output": str(vocals),
+                "accompaniment_output": str(accompaniment),
+            })
         self.assertTrue(output["passthrough"])
+        self.assertTrue(output["separation_fallback"])
+        self.assertIn("TIGER-DnR separation unavailable", output["warning"])
+        self.assertIn("look2hear", output["warning"])
+        self.assertEqual(log.call_args.args[1], "warn")
+        self.assertIn("original-audio passthrough", log.call_args.args[2])
         self.assertIsNone(output["accompaniment_path"])
         self.assertEqual(artifacts, [str(vocals)])
         self.assertFalse(accompaniment.exists())
@@ -482,6 +489,59 @@ class DubbingDurationAndDiarizationTests(unittest.TestCase):
                 self.assertEqual(dubbing_worker._duration_ms(wav_path), 1000)
             self.assertEqual(dubbing_worker._duration_ms(Path(directory) / "missing.flac"), 500)
 
+    def test_pyannote_runtime_error_falls_back_to_mfcc_without_aborting_asr(self):
+        import numpy as np
+
+        class WhisperModel:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def transcribe(self, *_args, **_kwargs):
+                segment = types.SimpleNamespace(
+                    start=0.0, end=1.0, text="Real transcript", words=[]
+                )
+                return [segment], types.SimpleNamespace(language="en")
+
+        pipeline = types.SimpleNamespace(
+            from_pretrained=mock.Mock(
+                side_effect=RuntimeError("pyannote-embedding checkpoint is incompatible")
+            )
+        )
+        pyannote_audio = types.ModuleType("pyannote.audio")
+        pyannote_audio.Pipeline = pipeline
+        faster_whisper = types.ModuleType("faster_whisper")
+        faster_whisper.WhisperModel = WhisperModel
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(sys.modules, {
+                    "faster_whisper": faster_whisper,
+                    "pyannote.audio": pyannote_audio,
+                    "torch": types.ModuleType("torch"),
+                }), \
+                mock.patch.object(dubbing_worker, "force_cpu", return_value=False), \
+                mock.patch.object(dubbing_worker, "has_torch", return_value=True), \
+                mock.patch.object(dubbing_worker, "has_cuda", return_value=False), \
+                mock.patch.object(dubbing_worker, "has_package", return_value=True), \
+                mock.patch.object(dubbing_worker, "resolve_model_files", return_value=[Path("model.bin")]), \
+                mock.patch.object(dubbing_worker, "resolve_model_dir", return_value=Path(directory)), \
+                mock.patch.object(dubbing_worker, "read_audio_samples", return_value=(np.arange(16000) / 16000, 16000)), \
+                mock.patch.object(dubbing_worker, "_duration_ms", return_value=1000), \
+                mock.patch.object(dubbing_worker, "_attach_reference_clips"), \
+                mock.patch.object(dubbing_worker, "emit_progress"), \
+                mock.patch.object(dubbing_worker, "emit_log") as log:
+            result = dubbing_worker.asr_diarize("request", {
+                "vocals_path": str(Path(directory) / "vocals.wav"),
+                "model_id": "faster-whisper-test",
+                "source_language": "en",
+            })
+
+        self.assertEqual(result["segments"][0]["text"], "Real transcript")
+        self.assertEqual(result["segments"][0]["speaker"], "speaker-0")
+        self.assertEqual(result["diarization_runtime"], "mfcc_clustering")
+        self.assertEqual(result["diarization_fallback"], "mfcc_clustering")
+        self.assertIn("pyannote-embedding", result["warning"])
+        self.assertIn("MFCC clustering", result["warning"])
+        self.assertEqual(log.call_args.args[1], "warn")
+
     def test_secondary_model_id_resolution(self):
         self.assertEqual(
             dubbing_worker._secondary_model_id({}, {"_model_id": "mirror-qwen3-asr-0.6b"}, "diarization_model_id", "pyannote-speaker-diarization-community-1"),
@@ -513,7 +573,7 @@ class DubbingDurationAndDiarizationTests(unittest.TestCase):
             def fake_qwen(_request_id, _data, asr_id, diar_id, aligner_id):
                 captured["ids"] = (asr_id, diar_id, aligner_id)
                 segment = {"start": 0.0, "end": 1.0, "text": "Привет", "words": []}
-                return [segment], [], types.SimpleNamespace(language="ru"), "cpu", asr_id, False
+                return [segment], [], types.SimpleNamespace(language="ru"), "cpu", asr_id, False, []
 
             with mock.patch.object(dubbing_worker, "_qwen_asr", side_effect=fake_qwen):
                 result = dubbing_worker.asr_diarize("request", data, parameters)

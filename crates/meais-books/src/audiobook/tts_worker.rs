@@ -15,9 +15,40 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::audiobook::model::{AudioSegmentRef, Chapter, NarrationStatus, Paragraph};
+use crate::audiobook::voice_training::DEFAULT_ACCENTOR_MODEL;
 use crate::{BooksError, Result};
 
 pub const TTS_OPERATION: &str = "qwen3_tts.synthesize";
+pub const ACCENTUATE_OPERATION: &str = "books.accentuate";
+
+pub fn accentuation_request(text: &str) -> WorkerRequest {
+    WorkerRequest {
+        operation: ACCENTUATE_OPERATION.into(),
+        model_id: Some(DEFAULT_ACCENTOR_MODEL.into()),
+        input: serde_json::json!({"text": text, "model_id": DEFAULT_ACCENTOR_MODEL}),
+        parameters: Default::default(),
+    }
+}
+
+pub fn accentuated_text(output: &Value) -> Result<String> {
+    output
+        .get("accentuated_text")
+        .or_else(|| output.get("text"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| BooksError::Worker("RUAccent worker returned no accentuated text".into()))
+}
+
+pub async fn accentuate_russian(
+    pool: &PersistentWorkerPool,
+    spec: &WorkerSpec,
+    text: String,
+) -> Result<String> {
+    let mut spec = spec.clone();
+    spec.model_id = Some(DEFAULT_ACCENTOR_MODEL.into());
+    let response = pool.execute(spec, accentuation_request(&text)).await?;
+    accentuated_text(&response.result.output)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TtsSynthesisRequest {
@@ -695,5 +726,19 @@ for raw in sys.stdin:
         assert_eq!(pool.warm_pid().await, None);
         assert!(!process_alive(pid), "cancelled worker was reaped");
         fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn accentuation_uses_shared_operation_model_and_response_parser() {
+        let request = accentuation_request("молоко");
+        assert_eq!(request.operation, ACCENTUATE_OPERATION);
+        assert_eq!(request.model_id.as_deref(), Some(DEFAULT_ACCENTOR_MODEL));
+        assert_eq!(request.input["model_id"], DEFAULT_ACCENTOR_MODEL);
+        assert_eq!(
+            accentuated_text(&serde_json::json!({"accentuated_text": "молоко\u{301}"}))
+                .expect("accentuated response"),
+            "молоко\u{301}"
+        );
+        assert!(accentuated_text(&serde_json::json!({})).is_err());
     }
 }

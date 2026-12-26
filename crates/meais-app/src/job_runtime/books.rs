@@ -4,9 +4,10 @@ use meais_books::audiobook::assembly::AssemblySpec;
 use meais_books::audiobook::cleanup::cleanup_intermediate_files;
 use meais_books::audiobook::export_run::execute_export;
 use meais_books::audiobook::playback::PlaybackStatus;
+use meais_books::audiobook::russian::RussianStressProcessor;
 use meais_books::audiobook::text_prep::{prepare_chapters_with_sidecar, TextPrepOptions};
 use meais_books::audiobook::tts_worker::{
-    NarrationBatchResult, NarrationProgress, NarrationQueue, Qwen3TtsAdapter,
+    accentuate_russian, NarrationBatchResult, NarrationProgress, NarrationQueue, Qwen3TtsAdapter,
 };
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -56,6 +57,7 @@ impl JobRuntime {
                 queue,
                 model_id,
                 chapter,
+                russian_stress,
             } => {
                 parameters = serde_json::json!({
                     "operation":"narration", "queue_id":queue.id,
@@ -127,15 +129,11 @@ impl JobRuntime {
                             return Ok::<(), String>(());
                         }
                     }
-                    // Text preparation has returned and stopped its sidecar. Only TTS remains.
+                    // Text preparation has returned and stopped its sidecar; speech worker calls remain.
                     let pool = Arc::new(PersistentWorkerPool::new().with_gpu_lock(lock.clone()));
-                    let bridge = Qwen3TtsAdapter::new(
-                        python_worker_spec("books_worker.py"),
-                        &model_id,
-                        lock,
-                        0,
-                    )
-                    .with_persistent_pool(pool.clone());
+                    let worker_spec = python_worker_spec("books_worker.py");
+                    let bridge = Qwen3TtsAdapter::new(worker_spec.clone(), &model_id, lock, 0)
+                        .with_persistent_pool(pool.clone());
                     for job in &mut queue.jobs_mut() {
                         if let Some(voice) =
                             voices.iter().find(|voice| voice.id == job.request.voice_id)
@@ -157,6 +155,12 @@ impl JobRuntime {
                                 );
                             }
                         }
+                    }
+                    if russian_stress {
+                        prepare_russian_narration(&mut queue, |text| {
+                            accentuate_russian(&pool, &worker_spec, text)
+                        })
+                        .await;
                     }
                     let (progress, mut updates) = mpsc::unbounded_channel::<NarrationProgress>();
                     tokio::spawn(async move {
@@ -525,6 +529,21 @@ pub(super) fn register_trained_voice_lora_mdl(
     Ok(Some(dir))
 }
 
+async fn prepare_russian_narration<F, Fut>(queue: &mut NarrationQueue, mut accentuate: F)
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = meais_books::Result<String>> + Send,
+{
+    let mut stress = RussianStressProcessor::new();
+    for job in queue.jobs_mut() {
+        let (text, fallback) = stress.apply(&job.request.text, &mut accentuate).await;
+        job.request.text = text;
+        if let Some(error) = fallback {
+            tracing::warn!("RUAccent is unavailable; using the Russian stress dictionary: {error}");
+        }
+    }
+}
+
 fn map_segments(queue: &NarrationQueue) -> Vec<(Uuid, Uuid)> {
     queue
         .jobs()
@@ -849,7 +868,9 @@ fn audio_filter(speed: f32, volume: f32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_narration_results, audio_filter, map_segments, JobRuntime};
+    use super::{
+        apply_narration_results, audio_filter, map_segments, prepare_russian_narration, JobRuntime,
+    };
     use crate::jobs::{BooksJobRequest, JobsState};
     use crate::state::{AppState, BooksViewState};
     use meais_books::audiobook::assembly::{AssemblyPlanner, AssemblySpec};
@@ -1060,6 +1081,59 @@ mod tests {
         assert!(state.notice.as_deref().is_some_and(
             |notice| notice.contains("Select the chapter whose narration was cancelled")
         ));
+    }
+
+    #[tokio::test]
+    async fn gui_russian_queue_uses_shared_neural_stress_and_dictionary_fallback() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let chapter = Chapter::new(
+            "Русская глава",
+            vec![
+                Paragraph::new("Он сказал замо\u{301}к"),
+                Paragraph::new("молоко и звонит"),
+            ],
+        );
+        let mut queue = NarrationQueue::new();
+        queue
+            .enqueue_chapter(&chapter, Uuid::new_v4(), "ru", directory.path())
+            .expect("queue Russian narration");
+
+        prepare_russian_narration(&mut queue, |text| async move {
+            Ok(if text.starts_with("Он") {
+                "О\u{301}н сказа\u{301}л замок".into()
+            } else {
+                "Молоко\u{301} и звони\u{301}т".into()
+            })
+        })
+        .await;
+        let texts = queue
+            .jobs()
+            .map(|job| job.request.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts[0], "О\u{301}н сказа\u{301}л замо\u{301}к");
+        assert!(texts[1].contains("Молоко\u{301}"));
+
+        let mut fallback_queue = NarrationQueue::new();
+        fallback_queue
+            .enqueue_chapter(&chapter, Uuid::new_v4(), "ru", directory.path())
+            .expect("queue fallback narration");
+        let mut calls = 0;
+        prepare_russian_narration(&mut fallback_queue, |_text| {
+            calls += 1;
+            async {
+                Err(meais_books::BooksError::Worker(
+                    "accentuator unavailable".into(),
+                ))
+            }
+        })
+        .await;
+        assert_eq!(calls, 1);
+        let texts = fallback_queue
+            .jobs()
+            .map(|job| job.request.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts[0], "Он сказал замо\u{301}к");
+        assert_eq!(texts[1], "молоко\u{301} и звони\u{301}т");
     }
 
     #[test]

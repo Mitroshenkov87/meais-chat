@@ -27,7 +27,7 @@ from _meais_models import (
     valid_model_id,
     write_wav_samples,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_progress, run_worker_main
+from _meais_wire import Cancelled, DomainError, InvalidRequest, check_cancelled, emit_log, emit_progress, run_worker_main
 
 
 VOICE_DATASET_SUFFIXES = (".flac", ".opus", ".wav")
@@ -95,6 +95,61 @@ def _adapter_reference_text(root):
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def _load_speaker_centroid(root, request_id=None):
+    if root is None:
+        return None
+    path = Path(root) / "speaker_centroid.safetensors"
+    if not path.is_file():
+        return None
+    try:
+        import torch
+        from safetensors.torch import load_file
+
+        centroid = load_file(str(path), device="cpu").get("speaker_embedding")
+        if centroid is None or centroid.ndim != 1 or centroid.numel() == 0:
+            raise ValueError("missing or invalid speaker_embedding tensor")
+        if not bool(torch.isfinite(centroid).all()):
+            raise ValueError("speaker_embedding contains non-finite values")
+        return centroid
+    except Exception as error:
+        warning = f"Could not read speaker centroid {path}; falling back to the reference clip: {error}"
+        if request_id is not None:
+            emit_log(request_id, "warn", warning, target="books.voice_clone")
+        return None
+
+
+def _create_voice_clone_prompt(model, reference, reference_text, adapter_root=None, request_id=None):
+    prompt = model.create_voice_clone_prompt(
+        ref_audio=str(reference), ref_text=reference_text,
+        x_vector_only_mode=not bool(reference_text),
+    )
+    centroid = _load_speaker_centroid(adapter_root, request_id)
+    if centroid is None:
+        return prompt
+    try:
+        items = prompt if isinstance(prompt, list) else [prompt]
+        embeddings = [
+            centroid.to(
+                device=item.ref_spk_embedding.device,
+                dtype=item.ref_spk_embedding.dtype,
+            )
+            for item in items
+        ]
+        for item, embedding in zip(items, embeddings):
+            item.ref_spk_embedding = embedding
+            item.ref_code = None
+            item.x_vector_only_mode = True
+            item.icl_mode = False
+            item.ref_text = None
+        if request_id is not None:
+            emit_progress(request_id, 0.4, "loading_voice", "speaker centroid")
+    except Exception as error:
+        warning = f"Could not apply speaker centroid; falling back to the reference clip: {error}"
+        if request_id is not None:
+            emit_log(request_id, "warn", warning, target="books.voice_clone")
+    return prompt
 
 
 def _condition_synth_samples(samples, sample_rate):
@@ -320,18 +375,18 @@ def _default_reference_voice(request_id=None):
             break
     if request_id is not None:
         emit_progress(request_id, 0.4, "loading_voice", f"default reference voices-ru/{voice.name}")
-    return _find_ref_sample(voice), reference_text
+    return _find_ref_sample(voice), reference_text, voice
 
 
 def _generate_without_reference(model, data, text, language, kwargs, request_id=None):
     model_type = _tts_model_type(model)
     if model_type == "base" and hasattr(model, "generate_voice_clone"):
-        reference, reference_text = _default_reference_voice(request_id)
+        reference, reference_text, voice_root = _default_reference_voice(request_id)
         with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
             reference = _normalize_ref_audio(reference, Path(temporary))
-            prompt = model.create_voice_clone_prompt(
-                ref_audio=str(reference), ref_text=reference_text,
-                x_vector_only_mode=not bool(reference_text),
+            prompt = _create_voice_clone_prompt(
+                model, reference, reference_text,
+                adapter_root=voice_root, request_id=request_id,
             )
         return model.generate_voice_clone(
             text=text, language=language, voice_clone_prompt=prompt, **kwargs
@@ -416,10 +471,9 @@ def _generate_with_references(model, data, text, language, references, request_i
                 resolved_ref_text = (ref_text or "").strip() or _adapter_reference_text(adapter_root)
                 with tempfile.TemporaryDirectory(prefix="meais-books-reference-") as temporary:
                     reference = _normalize_ref_audio(reference, Path(temporary))
-                    prompt = model.create_voice_clone_prompt(
-                        ref_audio=str(reference),
-                        ref_text=resolved_ref_text,
-                        x_vector_only_mode=not bool(resolved_ref_text),
+                    prompt = _create_voice_clone_prompt(
+                        model, reference, resolved_ref_text,
+                        adapter_root=adapter_root, request_id=request_id,
                     )
         if prompt is None and not references:
             return _generate_without_reference(model, data, text, language, kwargs, request_id)

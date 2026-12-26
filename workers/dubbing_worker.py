@@ -23,7 +23,7 @@ from _meais_models import (
     resolve_model_files,
     runtime_info,
 )
-from _meais_wire import Cancelled, DomainError, InvalidRequest, ModelMissing, check_cancelled, emit_progress, run_worker_main
+from _meais_wire import Cancelled, DomainError, InvalidRequest, ModelMissing, check_cancelled, emit_log, emit_progress, run_worker_main
 
 
 def _path(value, name):
@@ -175,24 +175,39 @@ def stem_separate(request_id, data, parameters=None):
         or not has_package("look2hear")
         or not resolve_model_files(model_id, (".json", ".safetensors"))
     ) if model_id else True
-    real = _tiger_separate(request_id, data, model_id) if model_id and not unavailable else None
+    warning = None
+    real = None
+    if model_id and not unavailable:
+        try:
+            real = _tiger_separate(request_id, data, model_id)
+        except DomainError as error:
+            if model_id != "mirror-tiger-dnr":
+                raise
+            warning = f"TIGER-DnR separation failed ({error}); using original-audio passthrough"
     if real is None:
         if model_id and model_id != "mirror-tiger-dnr":
             raise DomainError(
                 f"stem separation model `{model_id}` is unavailable; no output was written"
             )
-        detail = f" (`{model_id}` is unavailable)" if model_id else ""
-        emit_progress(request_id, 0.25, "separating", f"original audio passthrough{detail}; background will be preserved during mixing")
+        if warning is None:
+            detail = f"model `{model_id}` or its look2hear runtime is unavailable" if model_id else "no separation model is configured"
+            warning = f"TIGER-DnR separation unavailable: {detail}; using original-audio passthrough"
+        emit_log(request_id, "warn", warning, target="dubbing.separation")
+        emit_progress(request_id, 0.25, "separating", f"WARNING: {warning}; background will be preserved during mixing")
         samples, rate = read_audio_samples(data.get("input_audio"), 44100)
         _write_audio_samples(vocals, samples, rate)
         accompaniment.unlink(missing_ok=True)
-        mode = runtime_info("original_audio_passthrough", "cpu") | {"passthrough": True}
+        mode = runtime_info("original_audio_passthrough", "cpu") | {
+            "passthrough": True,
+            "separation_fallback": True,
+            "warning": warning,
+        }
         return {"vocals_path": str(vocals), "accompaniment_path": None, **mode}, [str(vocals)]
     speech, background, rate, mode = real
     _write_audio_samples(vocals, speech, rate)
     check_cancelled()
     _write_audio_samples(accompaniment, background, rate)
-    return {"vocals_path": str(vocals), "accompaniment_path": str(accompaniment), "passthrough": False, **mode}, [str(vocals), str(accompaniment)]
+    return {"vocals_path": str(vocals), "accompaniment_path": str(accompaniment), "passthrough": False, "separation_fallback": False, **mode}, [str(vocals), str(accompaniment)]
 
 
 def _pyannote_audio_input(path):
@@ -211,8 +226,22 @@ def _pyannote_audio_input(path):
     return {"waveform": tensor, "sample_rate": int(rate)}
 
 
-def _speaker_turns(path, model_id, device):
-    if force_cpu() or not has_torch() or not has_package("pyannote.audio") or not resolve_model_files(model_id):
+def _speaker_turns(path, model_id, device, request_id=None, warning_messages=None):
+    missing = []
+    if force_cpu():
+        missing.append("CPU-only mode")
+    if not has_torch():
+        missing.append("torch")
+    if not has_package("pyannote.audio"):
+        missing.append("pyannote.audio")
+    if not resolve_model_files(model_id):
+        missing.append(f"model `{model_id}`")
+    if missing:
+        warning = f"Speaker diarization unavailable ({', '.join(missing)}); falling back to MFCC clustering"
+        if warning_messages is not None:
+            warning_messages.append(warning)
+        if request_id is not None:
+            emit_log(request_id, "warn", warning, target="dubbing.diarization")
         return None
     try:
         import torch
@@ -238,7 +267,12 @@ def _speaker_turns(path, model_id, device):
     except (Cancelled, InvalidRequest):
         raise
     except Exception as error:
-        raise DomainError(f"speaker diarization failed: {error}") from error
+        warning = f"Speaker diarization failed ({error}); falling back to MFCC clustering"
+        if warning_messages is not None:
+            warning_messages.append(warning)
+        if request_id is not None:
+            emit_log(request_id, "warn", warning, target="dubbing.diarization")
+        return None
 
 
 def _mfcc_features(samples, rate, start, end):
@@ -420,11 +454,15 @@ def _qwen_asr(request_id, data, asr_id, diar_id, forced_aligner_id):
             inner.to("cpu")
             torch.cuda.empty_cache()
         model = None
-        turns = _speaker_turns(data["vocals_path"], diar_id, device)
+        diarization_warnings = []
+        turns = _speaker_turns(
+            data["vocals_path"], diar_id, device,
+            request_id=request_id, warning_messages=diarization_warnings,
+        )
         _snap_segments_to_turns(raw, turns)
         _assign_speakers(data["vocals_path"], raw, turns)
         emit_progress(request_id, 0.8, "transcribing", asr_id)
-        return raw, [], types.SimpleNamespace(language=detected), device, asr_id, turns is not None
+        return raw, [], types.SimpleNamespace(language=detected), device, asr_id, turns is not None, diarization_warnings
     except (Cancelled, InvalidRequest):
         raise
     except Exception as error:
@@ -468,9 +506,13 @@ def _real_asr(request_id, data, parameters):
                 "words": segment_words, "avg_logprob": float(getattr(item, "avg_logprob", -0.2)),
             })
             emit_progress(request_id, min(0.8, float(item.end) / max(1.0, _duration_ms(Path(data["vocals_path"])) / 1000)), "transcribing")
-        turns = _speaker_turns(data["vocals_path"], diar_id, device)
+        diarization_warnings = []
+        turns = _speaker_turns(
+            data["vocals_path"], diar_id, device,
+            request_id=request_id, warning_messages=diarization_warnings,
+        )
         _assign_speakers(data["vocals_path"], segments, turns)
-        return segments, words, info, device, asr_id, turns is not None
+        return segments, words, info, device, asr_id, turns is not None, diarization_warnings
     except DomainError:
         raise
     except (Cancelled, InvalidRequest):
@@ -507,13 +549,17 @@ def asr_diarize(request_id, data, parameters=None):
     vocals_path = _path(data.get("vocals_path"), "vocals_path")
     real = _real_asr(request_id, data, parameters)
     if real is not None:
-        raw, words, info, device, model_id, used_pyannote = real
+        raw, words, info, device, model_id, used_pyannote, diarization_warnings = real
         raw = [segment for segment in raw if segment["text"].strip()]
         if not raw:
             raise DomainError("ASR returned no transcript segments")
         runtime = "qwen_asr" if model_id == "mirror-qwen3-asr-0.6b" else "faster_whisper"
         mode = runtime_info(runtime, device, model_id)
         mode["diarization_runtime"] = "pyannote" if used_pyannote else "mfcc_clustering"
+        if diarization_warnings:
+            mode["diarization_fallback"] = "mfcc_clustering"
+            mode["warnings"] = diarization_warnings
+            mode["warning"] = " ".join(diarization_warnings)
         output = _transcript_output(vocals_path, getattr(info, "language", data.get("source_language")), raw, words, mode)
         clips_dir = Path(data.get("work_dir") or (Path(vocals_path).parent / "reference-clips"))
         _attach_reference_clips(output["transcript"], vocals_path, clips_dir)
@@ -576,6 +622,7 @@ def _qwen_clone(request_id, data, model_id):
         from books_worker import (
             _adapter_reference_text,
             _apply_voice_adapter,
+            _create_voice_clone_prompt,
             _find_ref_sample,
             _generate_tts,
             _generated_samples,
@@ -599,9 +646,11 @@ def _qwen_clone(request_id, data, model_id):
         reference_clip = data.get("reference_clip") or {}
 
         adapter_id = None
+        adapter_root = None
         speaker_name = None
         if voice_model_id:
             adapter_id = _apply_voice_adapter(model, {"voice_model_id": voice_model_id, "model_id": model_id})
+            adapter_root = resolve_model_dir(adapter_id)
         elif isinstance(voice, str) and voice.strip():
             speaker_name = voice.strip()
 
@@ -611,7 +660,6 @@ def _qwen_clone(request_id, data, model_id):
             if not reference.is_file():
                 raise DomainError(f"reference audio {reference} does not exist")
         elif adapter_id:
-            adapter_root = resolve_model_dir(adapter_id)
             sample = _find_ref_sample(adapter_root) if adapter_root is not None else None
             if sample is not None:
                 reference = sample
@@ -630,9 +678,9 @@ def _qwen_clone(request_id, data, model_id):
         if reference:
             with tempfile.TemporaryDirectory(prefix="meais-dub-ref-") as temporary:
                 ref_path = _normalize_ref_audio(Path(reference), Path(temporary))
-                prompt = model.create_voice_clone_prompt(
-                    ref_audio=str(ref_path), ref_text=reference_text,
-                    x_vector_only_mode=not bool(reference_text),
+                prompt = _create_voice_clone_prompt(
+                    model, ref_path, reference_text,
+                    adapter_root=adapter_root, request_id=request_id,
                 )
             waveforms, rate = model.generate_voice_clone(text=text, language=language, voice_clone_prompt=prompt)
             samples = waveforms[0]

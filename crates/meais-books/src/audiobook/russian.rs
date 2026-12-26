@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use meais_chat_engine::client::{ChatRequestMessage, ChatRole};
@@ -12,6 +13,17 @@ use crate::{BooksError, Result};
 
 pub const STRESS_ACUTE: char = '\u{0301}';
 const RUSSIAN_VOWELS: &str = "аеёиоуыэюяАЕЁИОУЫЭЮЯ";
+
+pub fn is_russian_language(language: &str) -> bool {
+    language
+        .split(['-', '_'])
+        .next()
+        .is_some_and(|language| language.eq_ignore_ascii_case("ru"))
+}
+
+pub fn russian_stress_enabled(language: &str, legacy_flag: bool, disabled: bool) -> bool {
+    !disabled && (legacy_flag || is_russian_language(language))
+}
 
 pub fn to_plus(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
@@ -270,6 +282,51 @@ impl StressDictionary {
 
 pub fn normalize_explicit_stress(text: &str) -> String {
     map_word_tokens(text, normalize_stress_token)
+}
+
+fn apply_dictionary_stress(dictionary: &StressDictionary, text: &str) -> String {
+    from_plus(&normalize_explicit_stress(&dictionary.apply_stress(text)))
+}
+
+pub fn dictionary_stress(text: &str) -> String {
+    apply_dictionary_stress(&StressDictionary::russian_defaults(), text)
+}
+
+pub struct RussianStressProcessor {
+    dictionary: StressDictionary,
+    use_neural_stress: bool,
+}
+
+impl Default for RussianStressProcessor {
+    fn default() -> Self {
+        Self {
+            dictionary: StressDictionary::russian_defaults(),
+            use_neural_stress: true,
+        }
+    }
+}
+
+impl RussianStressProcessor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn apply<F, Fut>(&mut self, text: &str, accentuate: F) -> (String, Option<BooksError>)
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<String>>,
+    {
+        if self.use_neural_stress {
+            match accentuate(text.to_owned()).await {
+                Ok(accentuated) => return (preserve_user_stress(text, &accentuated), None),
+                Err(error) => {
+                    self.use_neural_stress = false;
+                    return (apply_dictionary_stress(&self.dictionary, text), Some(error));
+                }
+            }
+        }
+        (apply_dictionary_stress(&self.dictionary, text), None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -619,5 +676,42 @@ mod tests {
             preserve_user_stress(original, worker),
             "О\u{301}н сказа\u{301}л замо\u{301}к, а\u{301} не\u{301} замо\u{301}к."
         );
+    }
+
+    #[test]
+    fn stress_defaults_follow_language_and_explicit_controls() {
+        assert!(russian_stress_enabled("ru", false, false));
+        assert!(russian_stress_enabled("ru-RU", false, false));
+        assert!(!russian_stress_enabled("ru", false, true));
+        assert!(!russian_stress_enabled("en", false, false));
+        assert!(russian_stress_enabled("en", true, false));
+    }
+
+    #[tokio::test]
+    async fn shared_processor_preserves_user_stress_and_falls_back_once() {
+        let mut processor = RussianStressProcessor::new();
+        let (text, fallback) = processor
+            .apply("Он сказал замо\u{301}к", |_| async {
+                Ok("О\u{301}н сказа\u{301}л замок".into())
+            })
+            .await;
+        assert!(fallback.is_none());
+        assert_eq!(text, "О\u{301}н сказа\u{301}л замо\u{301}к");
+
+        let (text, fallback) = processor
+            .apply("молоко и звонит", |_| async {
+                Err(BooksError::Worker("accentuator unavailable".into()))
+            })
+            .await;
+        assert!(fallback.is_some());
+        assert_eq!(text, "молоко\u{301} и звони\u{301}т");
+
+        let (text, fallback) = processor
+            .apply("творог", |_| async {
+                panic!("neural stress must remain disabled")
+            })
+            .await;
+        assert!(fallback.is_none());
+        assert_eq!(text, "творо\u{301}г");
     }
 }

@@ -18,13 +18,13 @@ use meais_books::audiobook::narration::{
     narrate_chapter_with, ChunkSynthesizer, NarrationCache, NarrationRunResult, NarrationSettings,
 };
 use meais_books::audiobook::russian::{
-    from_plus, normalize_explicit_stress, preserve_user_stress, StressDictionary,
+    dictionary_stress, russian_stress_enabled, RussianStressProcessor,
 };
 use meais_books::audiobook::text_prep::{prepare_chapters_with_sidecar, TextPrepOptions};
-use meais_books::audiobook::tts_worker::{TtsSynthesisRequest, TtsSynthesisResult};
-use meais_books::audiobook::voice_training::{
-    is_russian_language, select_voice_tts_model, DEFAULT_ACCENTOR_MODEL, DEFAULT_RUSSIAN_TTS_MODEL,
+use meais_books::audiobook::tts_worker::{
+    accentuate_russian, TtsSynthesisRequest, TtsSynthesisResult,
 };
+use meais_books::audiobook::voice_training::{select_voice_tts_model, DEFAULT_RUSSIAN_TTS_MODEL};
 use meais_books::plotweaver::bible::PlotProject;
 use meais_books::plotweaver::continuity::ContinuityChecker;
 use meais_books::plotweaver::export::render_markdown;
@@ -33,7 +33,7 @@ use meais_books::BooksError;
 use meais_chat_engine::client::CancellationToken;
 use meais_core::gpu_lock::GpuLock;
 use meais_core::mdl::ModelStore;
-use meais_core::worker::{PersistentWorkerPool, WorkerRequest, WorkerSpec};
+use meais_core::worker::{PersistentWorkerPool, WorkerSpec};
 use meais_core::MeaisPaths;
 use serde_json::json;
 use uuid::Uuid;
@@ -604,9 +604,7 @@ fn audiobook_existing(options: AudiobookOptions, json_output: bool) -> Result<()
         .and_then(|chapter| chapter.paragraphs.first())
         .map(|paragraph| {
             if russian_stress {
-                from_plus(&normalize_explicit_stress(
-                    &StressDictionary::russian_defaults().apply_stress(&paragraph.text),
-                ))
+                dictionary_stress(&paragraph.text)
             } else {
                 paragraph.text.clone()
             }
@@ -837,41 +835,6 @@ impl ChunkSynthesizer for PoolTtsSynthesizer {
     }
 }
 
-fn russian_stress_enabled(language: &str, legacy_flag: bool, disabled: bool) -> bool {
-    !disabled && (legacy_flag || is_russian_language(language))
-}
-
-fn dictionary_stress(dictionary: &StressDictionary, text: &str) -> String {
-    from_plus(&normalize_explicit_stress(&dictionary.apply_stress(text)))
-}
-
-fn accentuation_request(text: &str) -> WorkerRequest {
-    WorkerRequest {
-        operation: "books.accentuate".into(),
-        model_id: Some(DEFAULT_ACCENTOR_MODEL.into()),
-        input: json!({"text": text, "model_id": DEFAULT_ACCENTOR_MODEL}),
-        parameters: Default::default(),
-    }
-}
-
-async fn accentuate_russian(
-    pool: &PersistentWorkerPool,
-    spec: &WorkerSpec,
-    text: &str,
-) -> Result<String> {
-    let mut spec = spec.clone();
-    spec.model_id = Some(DEFAULT_ACCENTOR_MODEL.into());
-    let response = pool.execute(spec, accentuation_request(text)).await?;
-    response
-        .result
-        .output
-        .get("accentuated_text")
-        .or_else(|| response.result.output.get("text"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("RUAccent worker returned no accentuated text"))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_book_narration(
     paths: &MeaisPaths,
@@ -943,8 +906,7 @@ async fn run_book_narration(
         pool: pool.clone(),
     };
     let cache = NarrationCache::new(cache_dir);
-    let stress = StressDictionary::russian_defaults();
-    let mut use_neural_stress = russian_stress;
+    let mut stress = RussianStressProcessor::new();
 
     let narration_result: Result<Vec<(String, NarrationRunResult)>> = async {
         let mut results = Vec::new();
@@ -955,21 +917,17 @@ async fn run_book_narration(
                 .retain(|paragraph| !paragraph.text.trim().is_empty());
             if russian_stress {
                 for paragraph in &mut chapter.paragraphs {
-                    if use_neural_stress {
-                        match accentuate_russian(&pool, &spec, &paragraph.text).await {
-                            Ok(accentuated) => {
-                                paragraph.text = preserve_user_stress(&paragraph.text, &accentuated);
-                                continue;
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "RUAccent is unavailable; using the Russian stress dictionary: {error}"
-                                );
-                                use_neural_stress = false;
-                            }
-                        }
+                    let (text, fallback) = stress
+                        .apply(&paragraph.text, |text| {
+                            accentuate_russian(&pool, &spec, text)
+                        })
+                        .await;
+                    paragraph.text = text;
+                    if let Some(error) = fallback {
+                        eprintln!(
+                            "RUAccent is unavailable; using the Russian stress dictionary: {error}"
+                        );
                     }
-                    paragraph.text = dictionary_stress(&stress, &paragraph.text);
                 }
             }
             if chapter.paragraphs.is_empty() {
@@ -1155,6 +1113,9 @@ fn safe_file_stem(value: &str) -> String {
 mod tests {
     use super::*;
     use clap::Parser;
+    use meais_books::audiobook::russian::preserve_user_stress;
+    use meais_books::audiobook::tts_worker::{accentuation_request, ACCENTUATE_OPERATION};
+    use meais_books::audiobook::voice_training::DEFAULT_ACCENTOR_MODEL;
 
     #[derive(Parser)]
     #[command(name = "books")]
@@ -1250,13 +1211,10 @@ mod tests {
     #[test]
     fn ruaccent_request_and_dictionary_fallback_use_combining_acute() {
         let request = accentuation_request("молоко");
-        assert_eq!(request.operation, "books.accentuate");
+        assert_eq!(request.operation, ACCENTUATE_OPERATION);
         assert_eq!(request.model_id.as_deref(), Some(DEFAULT_ACCENTOR_MODEL));
         assert_eq!(request.input["model_id"], DEFAULT_ACCENTOR_MODEL);
-        let stressed = dictionary_stress(
-            &StressDictionary::russian_defaults(),
-            "молоко и замо\u{301}к",
-        );
+        let stressed = dictionary_stress("молоко и замо\u{301}к");
         assert_eq!(stressed, "молоко\u{301} и замо\u{301}к");
         let worker = "О\u{301}н сказа\u{301}л замок";
         assert_eq!(

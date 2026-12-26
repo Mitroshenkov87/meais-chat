@@ -1,6 +1,6 @@
 [package]
 name = "meais-books"
-description = "BookCraft audiobook production and Plotweaver drafting for MEAIS Chat"
+description = "Audiobook production and Plotweaver drafting for MEAIS Chat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -74,6 +74,7 @@ pub enum BooksJobRequest {
         queue: NarrationQueue,
         model_id: String,
         chapter: meais_books::audiobook::model::Chapter,
+        russian_stress: bool,
     },
     Assemble(AssemblyPlan),
 }

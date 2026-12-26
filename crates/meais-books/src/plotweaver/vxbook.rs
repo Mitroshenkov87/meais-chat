@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use regex::Regex;
@@ -24,6 +25,42 @@ const MAX_JSON: u64 = 4 * 1024 * 1024;
 const MAX_COVER: u64 = 20 * 1024 * 1024;
 const MAX_NOTE: u64 = 8 * 1024 * 1024;
 const MAX_PARAGRAPH: usize = 20_000;
+
+static NEWLINE_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^\S\n]*\n[^\S\n]*").expect("newline expression"));
+static ENTITY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"&(?:#x[0-9A-Fa-f]+|#\d+|[A-Za-z][A-Za-z0-9]+);").expect("entity expression")
+});
+static ORDERED_LIST_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d{1,9})([.)]) ").expect("ordered-list expression"));
+static UNORDERED_LIST_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[-+*] ").expect("list expression"));
+static LANGUAGE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$").expect("language expression")
+});
+static DIRECTIVE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^<!-- vx:([a-z][a-z0-9_]*)((?: [a-z][a-z0-9_]*="[^"<>]*")*) -->$"#)
+        .expect("directive expression")
+});
+static ATTRIBUTE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#" ([a-z][a-z0-9_]*)="([^"<>]*)""#).expect("attribute expression")
+});
+static LIST_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[-+*] |^\d{1,9}[.)] ").expect("list expression"));
+static OPEN_SPAN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<span data-vx-speaker="([^"]*)"(?: data-vx-src="([^"]*)")?(?: data-vx-conf="([^"]*)")?>"#)
+        .expect("span expression")
+});
+static STRIP_SPAN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"</?span(?: data-vx-[a-z]+="[^"]*")*>"#).expect("span strip expression")
+});
+static DOMINANT_SPAN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<span data-vx-speaker="([^"]+)"[^>]*>(.*?)</span>"#).expect("span expression")
+});
+static CONFIDENCE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:0(?:\.\d{1,2})?|1(?:\.0{1,2})?)$").expect("confidence expression")
+});
+
 type ArchiveRead = (BTreeMap<String, Vec<u8>>, Vec<VxbookIssue>, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -860,9 +897,7 @@ fn render_inline(block: &VxBlock, language: &str) -> String {
 
 fn sanitize_prose(text: &str, language: &str, strip: bool) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let flattened = Regex::new(r"[^\S\n]*\n[^\S\n]*")
-        .expect("the newline expression is valid")
-        .replace_all(&normalized, " ");
+    let flattened = NEWLINE_REGEX.replace_all(&normalized, " ");
     let flattened = if language == "ru" {
         restore_yo(&flattened)
     } else {
@@ -919,8 +954,7 @@ fn keep_legal_marks(text: &str, language: &str) -> String {
 }
 
 fn escape_text(text: &str, leading: bool) -> String {
-    let entity = Regex::new(r"&(?:#x[0-9A-Fa-f]+|#\d+|[A-Za-z][A-Za-z0-9]+);")
-        .expect("the entity expression is valid");
+    let entity = &*ENTITY_REGEX;
     let mut output = String::new();
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0;
@@ -948,7 +982,7 @@ fn escape_text(text: &str, leading: bool) -> String {
     if !leading || output.is_empty() {
         return output;
     }
-    let ordered = Regex::new(r"^(\d{1,9})([.)]) ").expect("the ordered-list expression is valid");
+    let ordered = &*ORDERED_LIST_REGEX;
     if let Some(captures) = ordered.captures(&output) {
         let found = captures.get(0).expect("whole match");
         let number = captures.get(1).expect("number").as_str();
@@ -967,9 +1001,7 @@ fn needs_leading_escape(line: &str) -> bool {
     ]
     .iter()
     .any(|prefix| line.starts_with(prefix))
-        || Regex::new(r"^[-+*] ")
-            .expect("list expression")
-            .is_match(line)
+        || UNORDERED_LIST_REGEX.is_match(line)
         || {
             let compact = line.replace(' ', "");
             !compact.is_empty()
@@ -1283,10 +1315,7 @@ fn check_manifest_shape(
         .get("language")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !Regex::new(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
-        .expect("language expression")
-        .is_match(language)
-    {
+    if !LANGUAGE_REGEX.is_match(language) {
         issues.push(VxbookIssue::error("language must be a BCP 47 tag"));
     }
     for key in ["created_by", "generator"] {
@@ -1803,12 +1832,8 @@ fn leading_directive(
 }
 
 fn parse_directive(line: &str) -> Option<(String, Map<String, Value>)> {
-    let captures =
-        Regex::new(r#"^<!-- vx:([a-z][a-z0-9_]*)((?: [a-z][a-z0-9_]*="[^"<>]*")*) -->$"#)
-            .expect("directive expression")
-            .captures(line)?;
-    let attrs = Regex::new(r#" ([a-z][a-z0-9_]*)="([^"<>]*)""#)
-        .expect("attribute expression")
+    let captures = DIRECTIVE_REGEX.captures(line)?;
+    let attrs = ATTRIBUTE_REGEX
         .captures_iter(captures.get(2).map_or("", |value| value.as_str()))
         .map(|captures| {
             (
@@ -1830,10 +1855,7 @@ fn forbidden_line(line: &str) -> Option<&'static str> {
     if line.starts_with("```") || line.starts_with("~~~") || line.starts_with("    ") {
         return Some("a code block");
     }
-    if Regex::new(r"^[-+*] |^\d{1,9}[.)] ")
-        .expect("list expression")
-        .is_match(line)
-    {
+    if LIST_REGEX.is_match(line) {
         return Some("a list");
     }
     if line.starts_with('#') {
@@ -1878,8 +1900,7 @@ fn check_attrs(attrs: &Map<String, Value>, issues: &mut Vec<VxbookIssue>) {
 fn scan_spans(line: &str, issues: &mut Vec<VxbookIssue>) -> Vec<(String, usize)> {
     let mut spans = Vec::new();
     let mut rest = line;
-    let open_span = Regex::new(r#"<span data-vx-speaker="([^"]*)"(?: data-vx-src="([^"]*)")?(?: data-vx-conf="([^"]*)")?>"#)
-        .expect("span expression");
+    let open_span = &*OPEN_SPAN_REGEX;
     while let Some(start) = rest.find("<span") {
         if rest[..start].contains('<') {
             issues.push(VxbookIssue::error(
@@ -1954,10 +1975,7 @@ fn scan_spans(line: &str, issues: &mut Vec<VxbookIssue>) -> Vec<(String, usize)>
 }
 
 fn strip_spans(line: &str) -> String {
-    Regex::new(r#"</?span(?: data-vx-[a-z]+="[^"]*")*>"#)
-        .expect("span strip expression")
-        .replace_all(line, "")
-        .into_owned()
+    STRIP_SPAN_REGEX.replace_all(line, "").into_owned()
 }
 
 fn at_text_plain(line: &str) -> String {
@@ -2123,8 +2141,7 @@ fn section7(
 
 fn dominant_span_speaker(line: &str) -> Option<String> {
     let mut lengths = HashMap::<String, usize>::new();
-    let regex = Regex::new(r#"<span data-vx-speaker="([^"]+)"[^>]*>(.*?)</span>"#)
-        .expect("span expression");
+    let regex = &*DOMINANT_SPAN_REGEX;
     for captures in regex.captures_iter(line) {
         *lengths
             .entry(captures.get(1).expect("id").as_str().into())
@@ -2234,9 +2251,7 @@ fn valid_age(age: &str) -> bool {
 }
 
 fn valid_conf(conf: &str) -> bool {
-    Regex::new(r"^(?:0(?:\.\d{1,2})?|1(?:\.0{1,2})?)$")
-        .expect("confidence expression")
-        .is_match(conf)
+    CONFIDENCE_REGEX.is_match(conf)
 }
 
 fn version_pair(version: &str) -> Option<(u32, u32)> {

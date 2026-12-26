@@ -328,12 +328,15 @@ impl<G> CheckedGenerator<G> {
     }
 
     pub fn events(&self) -> Vec<OutputEvent> {
-        self.events.lock().expect("output event lock").clone()
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn counts(&self) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
-        for event in self.events.lock().expect("output event lock").iter() {
+        for event in self.events.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             *counts.entry(event.code.clone()).or_insert(0) += 1;
         }
         counts
@@ -359,7 +362,10 @@ impl<G: TextGenerator> TextGenerator for CheckedGenerator<G> {
                 model_id: first.model_id,
                 retry_code: retry.map(|code| code.as_str().into()),
             };
-            self.events.lock().expect("output event lock").push(event);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event);
             Ok(second)
         })
     }

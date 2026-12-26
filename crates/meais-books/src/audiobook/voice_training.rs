@@ -17,16 +17,11 @@ use meais_core::worker::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use crate::audiobook::russian::is_russian_language;
+
 pub const DEFAULT_BASE_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-base";
 pub const DEFAULT_RUSSIAN_TTS_MODEL: &str = "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf";
 pub const DEFAULT_ACCENTOR_MODEL: &str = "mirror-ruaccent-accentuator";
-
-pub fn is_russian_language(language: &str) -> bool {
-    language
-        .split(['-', '_'])
-        .next()
-        .is_some_and(|language| language.eq_ignore_ascii_case("ru"))
-}
 
 pub fn default_tts_model_for_language(language: &str) -> &'static str {
     if is_russian_language(language) {

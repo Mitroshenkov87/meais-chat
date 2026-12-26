@@ -953,77 +953,6 @@ pub async fn mix_ducked_dialogue(
     Ok(())
 }
 
-pub fn mux_dub_command(
-    program: impl Into<PathBuf>,
-    source: impl AsRef<Path>,
-    dubbed_audio: impl AsRef<Path>,
-    output: impl AsRef<Path>,
-    probe: &MediaProbeResult,
-    target_language: &LanguageCode,
-    title: &str,
-) -> Result<CommandSpec> {
-    probe.validate_for_dubbing()?;
-    if title.trim().is_empty() {
-        return Err(DubbingError::invalid_input(
-            "muxing",
-            "the audio title must not be empty",
-        ));
-    }
-    let original_audio_count = probe.audio_streams.len();
-    let container = MuxContainer::for_output(output.as_ref());
-    let duration = format!("{:.3}", probe.duration_ms as f64 / 1_000.0);
-    let mut command = CommandSpec::new(program);
-    command.argv = vec![
-        "-nostdin".into(),
-        "-y".into(),
-        "-i".into(),
-        source.as_ref().as_os_str().into(),
-        "-i".into(),
-        dubbed_audio.as_ref().as_os_str().into(),
-        "-map".into(),
-        "0:v".into(),
-        "-map".into(),
-        "1:a:0".into(),
-        "-map".into(),
-        "0:a?".into(),
-        "-map".into(),
-        "0:s?".into(),
-        "-map_metadata".into(),
-        "0".into(),
-        "-c:v".into(),
-        "copy".into(),
-    ];
-    command.argv.extend(mux_codec_arguments(container, None));
-    command.argv.extend([
-        "-metadata:s:a:0".into(),
-        format!("language={}", target_language.as_str()).into(),
-        "-metadata:s:a:0".into(),
-        format!("title={title}").into(),
-        "-disposition:a:0".into(),
-        "default".into(),
-    ]);
-    for index in 0..original_audio_count {
-        let output_index = index + 1;
-        command.argv.extend([
-            format!("-metadata:s:a:{output_index}").into(),
-            "title=Original".into(),
-            format!("-disposition:a:{output_index}").into(),
-            "0".into(),
-        ]);
-    }
-    if container.faststart {
-        command
-            .argv
-            .extend(["-movflags".into(), "+faststart".into()]);
-    }
-    command.argv.extend([
-        "-t".into(),
-        duration.into(),
-        output.as_ref().as_os_str().into(),
-    ]);
-    Ok(command)
-}
-
 pub fn preview_clip_command(
     program: impl Into<PathBuf>,
     source: impl AsRef<Path>,
@@ -1193,8 +1122,8 @@ mod tests {
     use super::{
         assemble_dialogue_timeline, audio_extraction_command, encode_f32_flac_command,
         extract_subtitle_command, find_embedded_subtitle_stream, mix_ducked_pcm, mkv_mux_command,
-        mux_dub_command, parse_ffprobe_json, pick_original_audio_track, poster_frame_command,
-        preview_clip_command, stem_mix_command, write_dialogue_timeline, SubtitleStreamInfo,
+        parse_ffprobe_json, pick_original_audio_track, poster_frame_command, preview_clip_command,
+        stem_mix_command, write_dialogue_timeline, SubtitleStreamInfo,
     };
     use crate::{
         audio::{DialogueMixWindow, WavAudio},
@@ -1367,14 +1296,16 @@ mod tests {
 
     #[test]
     fn mov_muxing_uses_mov_text_without_faststart() {
-        let command = mux_dub_command(
+        let command = mkv_mux_command(
             "ffmpeg",
             "source.mkv",
             "dub.wav",
+            "dubbed.srt",
             "output.mov",
             &probe(),
             &LanguageCode::new("ru").expect("language"),
             "Dubbed dialogue",
+            SubtitleFormat::Srt,
         )
         .expect("mux");
         let args: Vec<_> = command
@@ -1641,14 +1572,16 @@ mod tests {
     #[test]
     fn dub_mux_preview_and_poster_commands_cover_delivery_paths() {
         let probe = probe();
-        let mux = mux_dub_command(
+        let mux = mkv_mux_command(
             "ffmpeg",
             "source.mkv",
             "dub.wav",
+            "dubbed.ass",
             "out.mkv",
             &probe,
             &LanguageCode::new("ru").expect("language"),
             "Dubbed dialogue",
+            SubtitleFormat::Ass,
         )
         .expect("mux");
         let args: Vec<_> = mux.argv.iter().map(|arg| arg.to_string_lossy()).collect();

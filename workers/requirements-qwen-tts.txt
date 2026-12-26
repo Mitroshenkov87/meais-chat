@@ -8,3 +8,5 @@ transformers>=4.57.3,<4.58
 peft>=0.14,<1.0
 huggingface-hub==0.36.2
 soundfile>=0.13,<1
+# MIT-licensed neural Russian stress marking.
+ruaccent>=1.6,<2

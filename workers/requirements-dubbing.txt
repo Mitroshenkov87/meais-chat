@@ -1,0 +1,15 @@
+# Dubbing worker environment. Install an appropriate CUDA torch build first when using a GPU.
+torch<2.16
+numpy>=1.26,<3
+soundfile>=0.13,<1
+safetensors>=0.4,<1
+onnxruntime>=1.17,<2
+huggingface-hub==0.36.2
+transformers>=4.57.3,<4.58
+qwen-tts==0.1.1
+qwen-asr==0.0.6
+peft>=0.14,<1.0
+faster-whisper>=1.1,<2
+pyannote.audio>=4,<5
+# MIT-licensed TIGER-DnR implementation; imported as look2hear.
+look2hear @ git+https://github.com/JusperLee/Look2Hear.git

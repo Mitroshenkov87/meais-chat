@@ -7,10 +7,10 @@ use meais_books::audiobook::model::BookProject;
 use meais_books::audiobook::model::ExportFormat;
 use meais_books::audiobook::playback::PlaybackState;
 use meais_books::audiobook::playback::PlaybackStatus;
-use meais_books::audiobook::russian::from_plus;
-use meais_books::audiobook::russian::normalize_explicit_stress;
-use meais_books::audiobook::russian::StressDictionary;
+use meais_books::audiobook::russian::dictionary_stress;
+use meais_books::audiobook::russian::russian_stress_enabled;
 use meais_books::audiobook::tts_worker::NarrationQueue;
+use meais_books::audiobook::voice_training::default_tts_model_for_language;
 use meais_books::audiobook::voices::VoiceProfile;
 use meais_books::audiobook::voices::VoiceRegistry;
 use meais_books::plotweaver::bible::CharacterSheet;
@@ -45,8 +45,6 @@ use serde::Serialize;
 use std::path::Path;
 use std::path::PathBuf;
 use uuid::Uuid;
-
-const TTS_MODEL_ID: &str = "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,9 +185,7 @@ impl BooksViewState {
             text.to_owned()
         };
         if self.apply_russian_stress {
-            from_plus(&normalize_explicit_stress(
-                &StressDictionary::russian_defaults().apply_stress(&text),
-            ))
+            dictionary_stress(&text)
         } else {
             text
         }
@@ -289,10 +285,18 @@ impl BooksViewState {
             }
         }
         let chapter_id = chapter.id;
+        let language = self
+            .book
+            .as_ref()
+            .map(|book| book.metadata.language.as_str())
+            .unwrap_or_default();
+        let model_id = default_tts_model_for_language(language).to_owned();
+        let russian_stress = russian_stress_enabled(language, false, !self.apply_russian_stress);
         match jobs.start_books(crate::jobs::BooksJobRequest::Narration {
             queue: queue.clone(),
-            model_id: TTS_MODEL_ID.into(),
+            model_id,
             chapter,
+            russian_stress,
         }) {
             Ok(_) => {
                 if !resume {
@@ -875,6 +879,39 @@ mod live_execution_tests {
     }
 
     #[test]
+    fn russian_narration_request_uses_shared_model_and_stress_wiring() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = MeaisPaths::from_home(directory.path());
+        let mut state = BooksViewState::new(&paths);
+        let mut russian_book = book();
+        russian_book.metadata.language = "ru-RU".into();
+        russian_book.chapters[0].paragraphs[0].text = "молоко и звонит".into();
+        state.book = Some(russian_book);
+        state.selected_voice = Some(Uuid::new_v4());
+        let mut jobs = crate::jobs::JobsState::default();
+
+        state.start_queue_chapter(&mut jobs);
+
+        let Some(crate::jobs::BooksJobRequest::Narration {
+            queue,
+            model_id,
+            russian_stress,
+            ..
+        }) = jobs.books.pending.as_ref()
+        else {
+            panic!("expected narration request");
+        };
+        assert_eq!(
+            model_id,
+            meais_books::audiobook::voice_training::DEFAULT_RUSSIAN_TTS_MODEL
+        );
+        assert!(*russian_stress);
+        assert_eq!(queue.jobs().next().unwrap().request.text, "молоко и звонит");
+        assert_eq!(state.normalized_preview(), "молоко\u{301} и звони\u{301}т");
+        jobs.cancel_books();
+    }
+
+    #[test]
     fn dubbing_launch_persists_a_new_job_before_execution() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let mut state = DubbingViewState {
@@ -955,12 +992,16 @@ mod live_execution_tests {
 
 #[cfg(test)]
 mod model_default_tests {
+    use meais_books::audiobook::voice_training::{
+        default_tts_model_for_language, DEFAULT_RUSSIAN_TTS_MODEL,
+    };
+
     #[test]
-    fn narration_uses_the_russian_stress_clone_model() {
+    fn narration_uses_the_shared_russian_stress_clone_default() {
         assert_eq!(
-            super::TTS_MODEL_ID,
-            "mirror-qwen3-tts-12hz-1.7b-ru-stress-cf"
+            default_tts_model_for_language("ru"),
+            DEFAULT_RUSSIAN_TTS_MODEL
         );
-        assert!(!super::TTS_MODEL_ID.contains("0.6b"));
+        assert!(!default_tts_model_for_language("ru").contains("0.6b"));
     }
 }
