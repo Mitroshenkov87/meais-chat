@@ -299,10 +299,14 @@ mod tests {
 
     fn dead_owner(path: &Path) {
         write_ownership(path, u32::MAX).expect("ownership");
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .open(path)
-            .expect("open directory");
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0200_0000);
+        }
+        let file = options.open(path).expect("open directory");
         file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
             .expect("age directory");
     }
