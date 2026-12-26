@@ -1,10 +1,14 @@
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex as StdMutex, OnceLock},
-    time::{Duration, SystemTime},
+    sync::Arc,
+    time::Duration,
 };
+
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
+#[cfg(any(target_os = "linux", test))]
+use std::{collections::HashMap, sync::Mutex as StdMutex, time::SystemTime};
 
 use meais_core::{
     gpu_lock::{GpuLockGuard, GpuLockMetadata},
@@ -25,6 +29,7 @@ use crate::{
     vram_plan::{plan_server, preflight_memory_with_cache_type, vram_budget_gb, ServerPlan},
 };
 
+#[cfg(target_os = "linux")]
 fn glibc_requirement(stderr: &str) -> Option<String> {
     let start = stderr.find("GLIBC_")?;
     let version = stderr[start..]
@@ -916,6 +921,7 @@ mod tests {
         assert_eq!(sidecar.status(), SidecarStatus::Stopped);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn glibc_version_probe_classifies_incompatible_and_normal_output() {
         assert_eq!(

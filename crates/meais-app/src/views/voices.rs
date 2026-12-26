@@ -7,7 +7,9 @@ use crate::i18n::{t, Language};
 use crate::icons::{icon_text_button, primary_icon_text_button, OrbIcon};
 use crate::jobs::JobsState;
 use crate::state::VoiceTrainingState;
-use crate::theme::{pill, section_header, show_card, HONEY, SPACE_2, SPACE_3, TEXT_SECONDARY};
+use crate::theme::{
+    pill, section_header, show_card, HONEY, SPACE_2, SPACE_3, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use crate::ui::{training_dashboard, ThumbnailCache};
 use crate::views::{error, format_duration, notice, path_editor};
 
@@ -244,7 +246,8 @@ pub fn show(
                                 RichText::new(
                                     clip.audio.file_name().unwrap_or_default().to_string_lossy(),
                                 )
-                                .strong(),
+                                .strong()
+                                .color(TEXT_PRIMARY),
                             );
                             ui.label(
                                 RichText::new(format_duration(clip.duration_ms))

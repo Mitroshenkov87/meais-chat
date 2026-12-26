@@ -139,7 +139,7 @@ fn hardware_summary(
         if let Some(profile) = &hardware.profile {
             let capacity = HardwareCapacity::from_profile(profile);
             if let Some(gpu) = profile.gpus.iter().max_by_key(|gpu| gpu.total_vram_mb) {
-                ui.add(Label::new(RichText::new(&gpu.name).strong()).wrap());
+                ui.add(Label::new(RichText::new(&gpu.name).strong().color(TEXT_PRIMARY)).wrap());
                 ui.label(format!(
                     "VRAM: {:.1} GiB total · {:.1} GiB free",
                     gpu.total_vram_mb as f64 / 1024.0,
@@ -158,7 +158,11 @@ fn hardware_summary(
             ui.add_space(SPACE_1);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t(language, "Live inference")).strong());
+            ui.label(
+                RichText::new(t(language, "Live inference"))
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
             if let Some(rate) = chat.tokens_per_second {
                 ui.label(format!("{rate:.1} tok/s"));
             }

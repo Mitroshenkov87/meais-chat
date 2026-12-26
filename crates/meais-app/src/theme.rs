@@ -171,7 +171,8 @@ fn graphite_style() -> egui::Style {
     visuals.dark_mode = true;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.weak_text_color = Some(TEXT_SECONDARY);
-    visuals.disabled_alpha = 0.88;
+    // Keep disabled controls readable against graphite instead of fading their text toward it.
+    visuals.disabled_alpha = 1.0;
     visuals.panel_fill = CANVAS;
     visuals.window_fill = PANEL;
     visuals.extreme_bg_color = CANVAS;
@@ -434,6 +435,22 @@ mod tests {
         }
         assert!(contrast_ratio(CANVAS, HONEY) >= 4.5);
         assert!(contrast_ratio(CANVAS, DEEP_HONEY) >= 4.5);
+    }
+
+    #[test]
+    fn disabled_widget_text_has_sufficient_contrast() {
+        let style = graphite_style();
+        assert_eq!(style.visuals.disabled_alpha, 1.0);
+        assert!(style.visuals.widgets.noninteractive.fg_stroke.color.r() >= 0x8E);
+        for (text, fill) in [
+            (
+                style.visuals.widgets.noninteractive.fg_stroke.color,
+                style.visuals.widgets.noninteractive.bg_fill,
+            ),
+            (TEXT_DISABLED, ELEVATED),
+        ] {
+            assert!(contrast_ratio(text, fill) >= 4.5);
+        }
     }
 
     #[test]

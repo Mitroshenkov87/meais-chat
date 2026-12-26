@@ -272,11 +272,9 @@ impl MeaisApp {
                     self.state.toggle_overlay(Overlay::Settings);
                 }
                 ui.add_space(SPACE_2);
-                let gpu_tooltip = format!(
-                    "{}\n{}",
-                    self.state.gpu_lock.label(language),
-                    self.state.hardware.summary(language)
-                );
+                let full_gpu_name = self.state.hardware.summary(language);
+                let gpu_tooltip =
+                    format!("{}\n{}", self.state.gpu_lock.label(language), full_gpu_name);
                 if collapsed {
                     ui.vertical_centered(|ui| {
                         icon_button(
@@ -302,11 +300,13 @@ impl MeaisApp {
                                 ui.label(
                                     RichText::new(self.state.gpu_lock.label(language)).size(11.0),
                                 );
-                                ui.label(
-                                    RichText::new(self.state.hardware.summary(language))
-                                        .small()
-                                        .color(TEXT_SECONDARY),
-                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&full_gpu_name).small().color(TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(full_gpu_name);
                             });
                         });
                     });

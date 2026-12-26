@@ -5,8 +5,8 @@ use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Ui, Vec
 
 use crate::i18n::{message, t, Language};
 use crate::theme::{
-    secondary_button, show_card, TypeRole, BORDER, ELEVATED, ERROR, HONEY, SUCCESS, TEXT_SECONDARY,
-    WARNING,
+    secondary_button, show_card, TypeRole, BORDER, ELEVATED, ERROR, HONEY, SUCCESS, TEXT_PRIMARY,
+    TEXT_SECONDARY, WARNING,
 };
 use crate::ui::job_progress::{format_job_duration, progress_bar};
 use crate::ui::thumbnail::thumbnail_tile;
@@ -255,7 +255,11 @@ pub fn training_dashboard(
             message(language, &humanize_stage(&telemetry.stage))
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{} {step} / {total}", t(language, "Step"))).strong());
+            ui.label(
+                RichText::new(format!("{} {step} / {total}", t(language, "Step")))
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
             ui.label(
                 RichText::new(format!("{}: {stage}", t(language, "Stage"))).color(TEXT_SECONDARY),
             );
@@ -348,7 +352,7 @@ pub fn training_dashboard(
 }
 
 fn section_label(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).strong());
+    ui.label(RichText::new(text).strong().color(TEXT_PRIMARY));
 }
 
 fn loss_curve(ui: &mut Ui, language: Language, losses: &[LossPoint]) {

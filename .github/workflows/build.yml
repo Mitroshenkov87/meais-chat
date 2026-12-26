@@ -21,13 +21,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
+  test-linux:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -35,10 +31,29 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Linux desktop libraries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy lints
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Python worker tests
+        run: |
+          python3 -m pip install --upgrade pip numpy pillow
+          python3 -m unittest discover -s workers/tests
+
+  test-windows:
+    name: Test (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy lints
@@ -56,51 +71,64 @@ jobs:
             python -m unittest discover -s workers/tests
           fi
 
-  build:
-    name: Build (${{ matrix.os }})
-    needs: test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            exe: .exe
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            exe: ""
+  build-linux:
+    name: Build (ubuntu-latest)
+    needs: test-linux
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Linux desktop libraries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
       - name: Build release
         run: cargo build --release --locked -p meais-app -p meais-cli
-      - name: Package
+      - name: Package Linux release
+        run: |
+          mkdir -p dist/meais-chat
+          cp target/release/meais-app dist/meais-chat/
+          cp target/release/meais dist/meais-chat/
+          cp -r assets dist/meais-chat/
+          cp -r workers dist/meais-chat/
+          cp LICENSE README.md ATTRIBUTION.md dist/meais-chat/
+          tar -C dist -czf dist/meais-chat-x86_64-unknown-linux-gnu.tar.gz meais-chat
+          ls -la dist
+      - name: Upload Linux release
+        uses: actions/upload-artifact@v4
+        with:
+          name: meais-chat-x86_64-unknown-linux-gnu
+          path: dist/meais-chat-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  build-windows:
+    name: Build (windows-latest)
+    needs: test-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release
+        run: cargo build --release --locked -p meais-app -p meais-cli
+      - name: Package Windows release
         shell: bash
         run: |
           mkdir -p dist/meais-chat
-          cp "target/release/meais-app${{ matrix.exe }}" dist/meais-chat/
-          cp "target/release/meais${{ matrix.exe }}" dist/meais-chat/
+          cp target/release/meais-app.exe dist/meais-chat/
+          cp target/release/meais.exe dist/meais-chat/
           cp -r assets dist/meais-chat/
           cp -r workers dist/meais-chat/
           cp LICENSE README.md ATTRIBUTION.md dist/meais-chat/
           cd dist
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a "meais-chat-${{ matrix.target }}.zip" meais-chat >/dev/null
-          else
-            tar -czf "meais-chat-${{ matrix.target }}.tar.gz" meais-chat
-          fi
+          7z a meais-chat-x86_64-pc-windows-msvc.zip meais-chat >/dev/null
           ls -la
-      - uses: actions/upload-artifact@v4
+      - name: Upload Windows release
+        uses: actions/upload-artifact@v4
         with:
-          name: meais-chat-${{ matrix.target }}
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
+          name: meais-chat-x86_64-pc-windows-msvc
+          path: dist/meais-chat-x86_64-pc-windows-msvc.zip
           if-no-files-found: error
+          retention-days: 30

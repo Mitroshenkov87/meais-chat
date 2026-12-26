@@ -149,7 +149,7 @@ fn gpu_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUiActio
         }
         for gpu in &profile.gpus {
             show_card(ui, |ui| {
-                ui.label(RichText::new(&gpu.name).strong());
+                ui.label(RichText::new(&gpu.name).strong().color(TEXT_PRIMARY));
                 ui.label(format!(
                     "{}: {:.1} GiB · {}: {:.1} GiB",
                     tr("Total VRAM"),
@@ -277,7 +277,7 @@ fn recommendations_step(ui: &mut egui::Ui, state: &AppState) {
         meais_core::setup::VramTier::From16To23 => tr("16–23 GB VRAM: balanced local setup"),
         meais_core::setup::VramTier::AtLeast24 => tr("24 GB or more VRAM: extra quality headroom"),
     };
-    ui.label(RichText::new(tier).heading());
+    ui.label(RichText::new(tier).heading().color(TEXT_PRIMARY));
     for note in &recommendation.notes {
         ui.label(message(language, note));
     }
@@ -329,7 +329,7 @@ fn downloads_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardU
     for model in &state.wizard.models {
         show_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&model.id).strong());
+                ui.label(RichText::new(&model.id).strong().color(TEXT_PRIMARY));
                 ui.label(match model.purpose.as_str() {
                     "Chat" => tr("Chat"),
                     "Dub Studio" => tr("Dub Studio"),
@@ -377,7 +377,7 @@ fn downloads_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardU
     }
     show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("ffmpeg").strong());
+            ui.label(RichText::new("ffmpeg").strong().color(TEXT_PRIMARY));
             ui.label(if state.wizard.ffmpeg_path.is_some() {
                 RichText::new(tr("Installed")).color(SUCCESS)
             } else {
@@ -423,7 +423,11 @@ fn examples_step(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<WizardUi
             WizardExample::Viewer => tr("Generate and open a small local sample image in Viewer."),
         };
         show_card(ui, |ui| {
-            ui.label(RichText::new(example.tab().title(language)).strong());
+            ui.label(
+                RichText::new(example.tab().title(language))
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
             ui.label(description);
             if secondary_button(ui, tr("Open example")).clicked() {
                 actions.push(WizardUiAction::Example(example));

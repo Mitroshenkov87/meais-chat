@@ -98,6 +98,55 @@ pub fn show(
     egui::CentralPanel::default()
         .frame(nested_panel_frame().fill(CANVAS))
         .show(ui, |ui| {
+            if expert_mode {
+                egui::Panel::bottom("chat-handoff-dock")
+                    .resizable(false)
+                    .frame(nested_panel_frame())
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr("Handoff")).small().color(TEXT_SECONDARY),
+                            );
+                            if icon_text_button(ui, OrbIcon::Books, tr("Send to Books")).clicked() {
+                                if let Some(text) = handoff_text(state, &state.active_messages()) {
+                                    commands.push(CrossTabCommand::SendToPlotweaverOutline { text });
+                                }
+                            }
+                            if icon_text_button(ui, OrbIcon::Images, tr("Send to Canvas")).clicked() {
+                                if let Some(prompt) = handoff_text(state, &state.active_messages()) {
+                                    commands.push(CrossTabCommand::SendToCanvasPrompt {
+                                        prompt,
+                                        reference_asset: None,
+                                    });
+                                }
+                            }
+                            if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dub Studio")).clicked() {
+                                if let Some(text) = handoff_text(state, &state.active_messages()) {
+                                    commands.push(CrossTabCommand::SendToDubbingTranslate {
+                                        text,
+                                        source_language: None,
+                                        target_language: "ru".into(),
+                                    });
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if icon_text_button(ui, OrbIcon::Viewer, tr("Open in Viewer")).clicked()
+                                && !state.viewer_asset_path.trim().is_empty()
+                            {
+                                commands.push(CrossTabCommand::OpenInViewer {
+                                    asset_path: state.viewer_asset_path.trim().into(),
+                                });
+                            }
+                            ui.add(
+                                TextEdit::singleline(&mut state.viewer_asset_path)
+                                    .hint_text(tr("Image path for Viewer"))
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                    });
+            }
+
             egui::Panel::bottom("chat-composer-dock")
                 .resizable(false)
                 .frame(nested_panel_frame())
@@ -364,48 +413,6 @@ pub fn show(
                     }
                 });
 
-            if expert_mode {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tr("Handoff")).small().color(TEXT_SECONDARY));
-                    if icon_text_button(ui, OrbIcon::Books, tr("Send to Books")).clicked() {
-                        if let Some(text) = handoff_text(state, &messages) {
-                            commands.push(CrossTabCommand::SendToPlotweaverOutline { text });
-                        }
-                    }
-                    if icon_text_button(ui, OrbIcon::Images, tr("Send to Canvas")).clicked() {
-                        if let Some(prompt) = handoff_text(state, &messages) {
-                            commands.push(CrossTabCommand::SendToCanvasPrompt {
-                                prompt,
-                                reference_asset: None,
-                            });
-                        }
-                    }
-                    if icon_text_button(ui, OrbIcon::Dubbing, tr("Send to Dub Studio")).clicked() {
-                        if let Some(text) = handoff_text(state, &messages) {
-                            commands.push(CrossTabCommand::SendToDubbingTranslate {
-                                text,
-                                source_language: None,
-                                target_language: "ru".into(),
-                            });
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if icon_text_button(ui, OrbIcon::Viewer, tr("Open in Viewer")).clicked()
-                        && !state.viewer_asset_path.trim().is_empty()
-                    {
-                        commands.push(CrossTabCommand::OpenInViewer {
-                            asset_path: state.viewer_asset_path.trim().into(),
-                        });
-                    }
-                    ui.add(
-                        TextEdit::singleline(&mut state.viewer_asset_path)
-                            .hint_text(tr("Image path for Viewer"))
-                            .desired_width(ui.available_width()),
-                    );
-                });
-            }
             if copied {
                 state.notice = Some("Message copied to clipboard".into());
             }

@@ -49,19 +49,24 @@ pub fn show(
                     ui.checkbox(&mut state.inspector_open, tr("Inspector"));
                 });
             });
-            crate::views::text_edit_row(ui, &mut state.folder_path, tr("Image folder"), |ui| {
+            ui.label(RichText::new(tr("Image folder")).color(TEXT_PRIMARY));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.folder_path)
+                        .hint_text(tr("Image folder"))
+                        .desired_width(320.0),
+                );
                 if primary_icon_text_button(ui, OrbIcon::Folder, tr("Open folder")).clicked() {
                     action = Some(Action::Scan);
                 }
+                if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
+                    if let Some(folder) = crate::views::native_pick_folder(std::path::Path::new(
+                        state.folder_path.trim(),
+                    )) {
+                        state.open_folder(folder);
+                    }
+                }
             });
-            if let Some(folder) = folder_picker_row(
-                ui,
-                language,
-                tr("Image folder"),
-                std::path::Path::new(state.folder_path.trim()),
-            ) {
-                state.open_folder(folder);
-            }
             if expert_mode {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut state.scan_options.include_videos, tr("Video"));
