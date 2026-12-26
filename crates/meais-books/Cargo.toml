@@ -8,6 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+bytemuck = "1"
 base64.workspace = true
 chrono.workspace = true
 claxon.workspace = true

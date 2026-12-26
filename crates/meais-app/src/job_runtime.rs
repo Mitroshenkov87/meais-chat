@@ -10,8 +10,8 @@ use meais_core::export::{export_project_with_progress, ExportError, ExportProgre
 use meais_core::gpu_lock::GpuLock;
 use meais_core::mdl::{DownloadJob, DownloadProgress};
 use meais_core::worker::{
-    WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerMessage, WorkerRequest, WorkerSpec,
-    WorkerSupervisor,
+    PersistentWorkerPool, WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerMessage,
+    WorkerRequest, WorkerSpec, WorkerSupervisor,
 };
 use meais_dubbing::{
     DubbingJobState, DubbingPipeline, DubbingProgressEvent, DubbingTranslator, DubbingWorkerBridge,
@@ -695,10 +695,10 @@ impl JobRuntime {
             checkpoint_path: checkpoint.clone(),
         })
         .unwrap_or(Value::Null);
-        let worker = DubbingWorkerBridge::new(
-            python_worker_spec("dubbing_worker.py"),
-            GpuLock::from_paths(&state.paths),
-        );
+        let gpu_lock = GpuLock::from_paths(&state.paths);
+        let pool = Arc::new(PersistentWorkerPool::new().with_gpu_lock(gpu_lock.clone()));
+        let worker = DubbingWorkerBridge::new(python_worker_spec("dubbing_worker.py"), gpu_lock)
+            .with_persistent_pool(pool.clone());
         let translator = DubbingTranslator::local_or_worker(
             format!(
                 "http://{}:{}",
@@ -732,8 +732,9 @@ impl JobRuntime {
                 .resume_with_progress(checkpoint, cancellation, move |event| {
                     let _ = progress.send(DubbingEvent::Progress(event));
                 })
-                .await
-                .map_err(|error| error.to_string());
+                .await;
+            pool.release_all().await;
+            let result = result.map_err(|error| error.to_string());
             let _ = sender.send(DubbingEvent::Finished(Box::new(result)));
         });
         self.dubbing = Some(ActiveJob {

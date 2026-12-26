@@ -3586,6 +3586,7 @@ name = "meais-books"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytemuck",
  "chrono",
  "claxon",
  "flacenc",
@@ -3675,6 +3676,7 @@ dependencies = [
 name = "meais-dubbing"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "chrono",
  "claxon",
  "hex",

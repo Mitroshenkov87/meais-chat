@@ -146,6 +146,12 @@ impl DubbingWorkerBridge {
         self
     }
 
+    pub async fn release_persistent_worker(&self) {
+        if let Some(pool) = &self.persistent_pool {
+            pool.release_all().await;
+        }
+    }
+
     pub fn with_voice_options(
         mut self,
         voice: Option<String>,
@@ -480,8 +486,37 @@ impl DubbingWorkerBridge {
         spec.model_id = Some(lock_model_id);
         spec.requires_gpu = true;
         if let Some(pool) = &self.persistent_pool {
-            let response = pool.execute(spec, worker_request).await?;
-            return serde_json::from_value(response.result.output).map_err(Into::into);
+            spec.env
+                .insert("MEAIS_WORKER_KEEP_ALIVE".into(), "1".into());
+            let task_pool = Arc::clone(pool);
+            let mut task = tokio::spawn(async move {
+                let response = task_pool.execute(spec, worker_request).await?;
+                serde_json::from_value::<serde_json::Value>(response.result.output)
+                    .map_err(Into::into)
+            });
+            let result = tokio::select! {
+                result = &mut task => result
+                    .map_err(|error| DubbingError::Worker(format!("persistent worker task failed: {error}")))
+                    .and_then(|result| result),
+                _ = cancellation.cancelled() => {
+                    task.abort();
+                    let _ = task.await;
+                    pool.release_all().await;
+                    return Err(DubbingError::Cancelled);
+                }
+            };
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    pool.release_all().await;
+                    return Err(error);
+                }
+            };
+            let decoded = serde_json::from_value(result);
+            if decoded.is_err() {
+                pool.release_all().await;
+            }
+            return decoded.map_err(Into::into);
         }
         let envelope = WorkerEnvelope::request(worker_request);
         let supervisor = WorkerSupervisor::new(spec).with_gpu_lock(self.gpu_lock.clone());
@@ -887,5 +922,123 @@ mod tests {
             .await;
         assert!(matches!(result, Err(DubbingError::Cancelled)));
         assert!(!directory.path().join("gpu.lock").exists());
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            Path::new("/proc").join(pid.to_string()).exists()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_is_reused_within_stage_and_released_between_stages() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use meais_core::worker::PersistentWorkerPool;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let script = r#"
+import datetime, json, os, sys, time
+with open(os.environ["MIRROR_DUB_PID"], "w") as pid_file:
+    pid_file.write(str(os.getpid()))
+for raw in sys.stdin:
+    envelope = json.loads(raw)
+    data = envelope["payload"]["input"]
+    if data.get("texts") == ["wait"]:
+        with open(os.environ["MIRROR_DUB_WAIT"], "w") as started:
+            started.write(str(os.getpid()))
+        time.sleep(60)
+    response = {
+        "protocol": "meais-worker/1",
+        "request_id": envelope["request_id"],
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "type": "result",
+        "payload": {"output": {"translations": [text.upper() for text in data["texts"]], "pid": os.getpid()}, "artifacts": []},
+    }
+    sys.stdout.write(json.dumps(response) + "\n")
+    sys.stdout.flush()
+"#;
+        let mut spec = WorkerSpec::new("python3");
+        spec.env.insert(
+            "MIRROR_DUB_PID".into(),
+            directory.path().join("pid").to_string_lossy().into_owned(),
+        );
+        spec.env.insert(
+            "MIRROR_DUB_WAIT".into(),
+            directory
+                .path()
+                .join("waiting")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        spec.args = vec!["-c".into(), script.into()];
+        let pool = Arc::new(
+            PersistentWorkerPool::new()
+                .with_gpu_lock(GpuLock::new(directory.path().join("gpu.lock"))),
+        );
+        let bridge =
+            DubbingWorkerBridge::new(spec, GpuLock::new(directory.path().join("unused.lock")))
+                .with_persistent_pool(pool.clone());
+        let request = |text: &str| TranslateRequest {
+            model_id: "mirror-opus-mt-en-ru".into(),
+            source_language: Some(LanguageCode::new("en").expect("language")),
+            target_language: LanguageCode::new("ru").expect("language"),
+            texts: vec![text.into()],
+        };
+        bridge
+            .translate(request("first"), CancellationToken::new())
+            .await
+            .expect("first translation");
+        let first_pid = pool.warm_pid().await.expect("warm worker");
+        bridge
+            .translate(request("second"), CancellationToken::new())
+            .await
+            .expect("second translation");
+        assert_eq!(pool.warm_pid().await, Some(first_pid));
+
+        bridge.release_persistent_worker().await;
+        assert_eq!(pool.warm_pid().await, None);
+        assert!(!process_alive(first_pid));
+        bridge
+            .translate(request("next stage"), CancellationToken::new())
+            .await
+            .expect("next stage starts a fresh worker");
+        let next_pid = pool.warm_pid().await.expect("fresh worker");
+        assert_ne!(next_pid, first_pid);
+
+        let cancellation = CancellationToken::new();
+        let waiting_cancellation = cancellation.clone();
+        let waiting = tokio::spawn(async move {
+            bridge
+                .translate(request("wait"), waiting_cancellation)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let started = directory.path().join("waiting");
+            loop {
+                if std::fs::read_to_string(&started).ok().as_deref() == Some(&next_pid.to_string())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("waiting worker stayed warm");
+        cancellation.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("cancellation completed")
+            .expect("task joined");
+        assert!(matches!(result, Err(DubbingError::Cancelled)));
+        assert_eq!(pool.warm_pid().await, None);
+        assert!(!process_alive(next_pid));
     }
 }

@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use meais_chat_engine::client::CancellationToken;
 use meais_core::gpu_lock::GpuLock;
 use meais_core::worker::{
-    WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerMessage, WorkerRequest, WorkerSpec,
-    WorkerSupervisor,
+    PersistentWorkerPool, WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerMessage,
+    WorkerRequest, WorkerSpec, WorkerSupervisor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -218,7 +219,9 @@ pub struct NarrationBatchResult {
 #[derive(Debug, Clone)]
 pub struct Qwen3TtsAdapter {
     supervisor: WorkerSupervisor,
+    spec: WorkerSpec,
     model_id: String,
+    persistent_pool: Option<Arc<PersistentWorkerPool>>,
 }
 
 impl Qwen3TtsAdapter {
@@ -241,11 +244,27 @@ impl Qwen3TtsAdapter {
             spec.kill_timeout = Duration::from_secs(5);
         }
         Self {
-            supervisor: WorkerSupervisor::new(spec).with_gpu_lock(gpu_lock),
+            supervisor: WorkerSupervisor::new(spec.clone()).with_gpu_lock(gpu_lock),
+            spec,
             model_id,
+            persistent_pool: None,
         }
     }
 
+    pub fn with_persistent_pool(mut self, pool: Arc<PersistentWorkerPool>) -> Self {
+        self.persistent_pool = Some(pool);
+        self
+    }
+
+    pub fn persistent_pool(&self) -> Option<&Arc<PersistentWorkerPool>> {
+        self.persistent_pool.as_ref()
+    }
+
+    pub async fn release_pool(&self) {
+        if let Some(pool) = &self.persistent_pool {
+            pool.release_all().await;
+        }
+    }
     pub fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -348,6 +367,49 @@ impl Qwen3TtsAdapter {
         queue_id: Uuid,
     ) -> Result<TtsSynthesisResult> {
         let worker_request = request.worker_request(&self.model_id)?;
+        if let Some(pool) = &self.persistent_pool {
+            let mut spec = self.spec.clone();
+            spec.env
+                .insert("MEAIS_WORKER_KEEP_ALIVE".into(), "1".into());
+            let task_pool = Arc::clone(pool);
+            let request_id = request.id;
+            let chapter_id = request.chapter_id;
+            let paragraph_id = request.paragraph_id;
+            let voice_id = request.voice_id;
+            let mut task = tokio::spawn(async move {
+                let response = task_pool.execute(spec, worker_request).await?;
+                let mut parsed: TtsSynthesisResult =
+                    serde_json::from_value(response.result.output)?;
+                if parsed.request_id != request_id {
+                    return Err(BooksError::Worker(format!(
+                        "result request ID {} does not match {}",
+                        parsed.request_id, request_id
+                    )));
+                }
+                parsed.audio.chapter_id = Some(chapter_id);
+                parsed.audio.paragraph_id = Some(paragraph_id);
+                parsed.audio.voice_id = Some(voice_id);
+                Ok::<_, BooksError>(parsed)
+            });
+            let result = tokio::select! {
+                result = &mut task => result
+                    .map_err(|error| BooksError::Worker(error.to_string()))
+                    .and_then(|result| result),
+                _ = cancellation.cancelled() => {
+                    task.abort();
+                    let _ = task.await;
+                    pool.release_all().await;
+                    return Err(BooksError::Cancelled);
+                }
+            };
+            match result {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    pool.release_all().await;
+                    return Err(error);
+                }
+            }
+        }
         let envelope = WorkerEnvelope::request(worker_request);
         let mut handle = self.supervisor.spawn(envelope).await?;
         let mut result = None;
@@ -462,5 +524,175 @@ fn send_progress(
 ) {
     if let Some(sender) = sender {
         let _ = sender.send(progress);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::*;
+
+    const WORKER_HELPERS: &str = r#"
+import datetime, json, os, sys
+
+def emit(req_id, payload):
+    envelope = {
+        "protocol": "meais-worker/1",
+        "request_id": req_id,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "type": "result",
+        "payload": {"output": payload, "artifacts": []},
+    }
+    sys.stdout.write(json.dumps(envelope) + "\n")
+    sys.stdout.flush()
+"#;
+
+    fn script_spec(script: &str) -> WorkerSpec {
+        let mut spec = WorkerSpec::new("python3");
+        spec.args = vec!["-c".into(), script.into()];
+        spec
+    }
+
+    fn synthesis_request(id: Uuid, text: &str) -> TtsSynthesisRequest {
+        TtsSynthesisRequest {
+            id,
+            chapter_id: Uuid::new_v4(),
+            paragraph_id: Uuid::new_v4(),
+            text: text.into(),
+            voice_id: Uuid::new_v4(),
+            reference_audio: Vec::new(),
+            language: "en".into(),
+            speed: 1.0,
+            sample_rate: 24_000,
+            output_path: format!("{id}.flac").into(),
+            parameters: BTreeMap::new(),
+        }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            Path::new("/proc").join(pid.to_string()).exists()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_adapter_reuses_pid_and_release_all_terminates_worker() {
+        let directory = std::env::temp_dir().join(format!("meais-tts-pool-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).expect("test directory");
+        let script = format!(
+            "{WORKER_HELPERS}\n{}",
+            r#"
+for raw in sys.stdin:
+    envelope = json.loads(raw)
+    data = envelope["payload"]["input"]
+    emit(envelope["request_id"], {
+        "request_id": data["id"],
+        "audio": {
+            "id": data["id"],
+            "path": data["output_path"],
+            "duration_ms": 1000,
+            "sample_rate": data["sample_rate"],
+            "channels": 1,
+        },
+        "pid": os.getpid(),
+    })
+"#
+        );
+        let pool = Arc::new(
+            PersistentWorkerPool::new().with_gpu_lock(GpuLock::new(directory.join("gpu.lock"))),
+        );
+        let adapter = Qwen3TtsAdapter::new(
+            script_spec(&script),
+            "test-tts",
+            GpuLock::new(directory.join("unused.lock")),
+            0,
+        )
+        .with_persistent_pool(pool.clone());
+        let request = synthesis_request(Uuid::new_v4(), "first line");
+        let first = adapter
+            .synthesize(&request, CancellationToken::new())
+            .await
+            .expect("first synthesis");
+        let pid = pool.warm_pid().await.expect("warm worker");
+        assert_eq!(first.audio.chapter_id, Some(request.chapter_id));
+        adapter
+            .synthesize(
+                &synthesis_request(Uuid::new_v4(), "second line"),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("second synthesis");
+        assert_eq!(pool.warm_pid().await, Some(pid));
+
+        pool.release_all().await;
+        assert_eq!(pool.warm_pid().await, None);
+        assert!(!process_alive(pid), "released worker was reaped");
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn persistent_adapter_cancellation_releases_worker() {
+        let directory = std::env::temp_dir().join(format!("meais-tts-cancel-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).expect("test directory");
+        let pid_path = directory.join("worker.pid");
+        let script = format!(
+            "{WORKER_HELPERS}\nimport pathlib\npathlib.Path({:?}).write_text(str(os.getpid()))\n{}",
+            pid_path.to_string_lossy(),
+            r#"
+import time
+for raw in sys.stdin:
+    time.sleep(60)
+"#
+        );
+        let pool = Arc::new(
+            PersistentWorkerPool::new().with_gpu_lock(GpuLock::new(directory.join("gpu.lock"))),
+        );
+        let adapter = Qwen3TtsAdapter::new(
+            script_spec(&script),
+            "test-tts",
+            GpuLock::new(directory.join("unused.lock")),
+            0,
+        )
+        .with_persistent_pool(pool.clone());
+        let cancellation = CancellationToken::new();
+        let task_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move {
+            adapter
+                .synthesize(
+                    &synthesis_request(Uuid::new_v4(), "slow line"),
+                    task_cancellation,
+                )
+                .await
+        });
+        let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = fs::read_to_string(&pid_path) {
+                    if let Ok(pid) = pid.trim().parse() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker spawned");
+        cancellation.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("cancellation completed")
+            .expect("task joined");
+        assert!(matches!(result, Err(BooksError::Cancelled)));
+        assert_eq!(pool.warm_pid().await, None);
+        assert!(!process_alive(pid), "cancelled worker was reaped");
+        fs::remove_dir_all(directory).expect("remove test directory");
     }
 }

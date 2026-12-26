@@ -1,18 +1,15 @@
+#[path = "export_stream.rs"]
+mod export_stream;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use uuid::Uuid;
 
-use crate::audiobook::assembly::{
-    ffmpeg_loudness_filter, AssemblyPlanner, AssemblySpec, ChapterMarker,
-};
-use crate::audiobook::audio::{
-    concat_buffers, normalize_loudness, read_audio, silence_ms, write_audio, write_flac,
-    AudioBuffer,
-};
+use crate::audiobook::assembly::{AssemblyPlanner, AssemblySpec, ChapterMarker};
 use crate::audiobook::cleanup::IntermediateLease;
 use crate::audiobook::model::ExportFormat;
 use crate::{BooksError, Result};
@@ -184,34 +181,17 @@ fn execute_chapter_export_with_ffmpeg(
         ));
     }
     let staging = IntermediateLease::create(output)?;
-    let mut staged_chapters = Vec::with_capacity(chapters.len());
-    for (chapter_index, chapter) in chapters.iter().enumerate() {
-        let mut paths = Vec::with_capacity(chapter.wav_files.len());
-        for (audio_index, input) in chapter.wav_files.iter().enumerate() {
-            let path = staging
-                .directory()
-                .join(format!("{chapter_index:08}-{audio_index:08}.flac"));
-            // Convert both legacy WAV and new FLAC inputs into files owned by
-            // this export. Caller sources are never cleanup candidates.
-            write_flac(&path, &read_audio(input)?)?;
-            paths.push(path);
-        }
-        staged_chapters.push(ExportChapter::new(chapter.title.clone(), paths));
-    }
-    let (joined, markers) = assemble_chapters(&staged_chapters, &options)?;
+    // Each source clip is decoded and converted exactly once into a raw PCM
+    // staging file. No per-clip re-encoding and no whole-book AudioBuffer.
+    let (raw_audio, markers, duration_ms) =
+        export_stream::assemble_chapters(chapters, staging.directory(), &options)?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| BooksError::io(format!("creating {}", parent.display()), error))?;
     }
     let used_ffmpeg = format != ExportFormat::Wav;
-    let duration_ms = joined.duration_ms();
     if format == ExportFormat::Wav {
-        let joined = if options.normalize {
-            normalize_loudness(&joined, options.loudness_target_lufs)
-        } else {
-            joined
-        };
-        write_audio(output, &joined)?;
+        export_stream::write_wav(&raw_audio, output, &options, duration_ms)?;
     } else {
         let ffmpeg = ffmpeg_override.or_else(discover_ffmpeg).ok_or_else(|| {
             BooksError::InvalidState(format!(
@@ -219,7 +199,15 @@ fn execute_chapter_export_with_ffmpeg(
                 format.extension()
             ))
         })?;
-        run_ffmpeg(&ffmpeg, &joined, &markers, output, format, &options)?;
+        export_stream::run_ffmpeg(
+            &ffmpeg,
+            staging.directory(),
+            &raw_audio,
+            &markers,
+            output,
+            format,
+            &options,
+        )?;
     }
     staging.finish()?;
     let bytes_written = fs::metadata(output)
@@ -259,158 +247,6 @@ pub fn execute_wav_files(
     execute_chapter_export(&chapters, output, format, options)
 }
 
-fn assemble_chapters(
-    chapters: &[ExportChapter],
-    options: &ExportOptions,
-) -> Result<(AudioBuffer, Vec<ChapterMarker>)> {
-    let mut output = AudioBuffer::silence(0, options.sample_rate, options.channels);
-    let mut markers = Vec::new();
-    for (chapter_index, chapter) in chapters.iter().enumerate() {
-        if chapter.wav_files.is_empty() {
-            return Err(BooksError::invalid_input(
-                "audio export",
-                format!("chapter `{}` has no audio", chapter.title),
-            ));
-        }
-        let start_ms = output.duration_ms();
-        let mut clips = Vec::with_capacity(chapter.wav_files.len());
-        for path in &chapter.wav_files {
-            if !path.is_file() {
-                return Err(BooksError::NotFound {
-                    kind: "input audio file".into(),
-                    id: path.display().to_string(),
-                });
-            }
-            clips.push(read_audio(path).or_else(|error| {
-                let legacy = path.with_extension("wav");
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == "flac")
-                    && legacy.is_file()
-                {
-                    read_audio(legacy)
-                } else {
-                    Err(error)
-                }
-            })?);
-        }
-        let gaps = vec![options.paragraph_silence_ms; clips.len().saturating_sub(1)];
-        let chapter_audio = concat_buffers(&clips, &gaps, options.sample_rate, options.channels)?;
-        output.samples.extend(chapter_audio.samples);
-        markers.push(ChapterMarker {
-            chapter_id: Uuid::new_v4(),
-            title: chapter.title.clone(),
-            start_ms,
-            end_ms: output.duration_ms(),
-        });
-        if chapter_index + 1 < chapters.len() {
-            output.samples.extend(
-                silence_ms(
-                    options.chapter_silence_ms,
-                    options.sample_rate,
-                    options.channels,
-                )
-                .samples,
-            );
-        }
-    }
-    Ok((output, markers))
-}
-
-fn run_ffmpeg(
-    ffmpeg: &Path,
-    joined: &AudioBuffer,
-    markers: &[ChapterMarker],
-    output: &Path,
-    format: ExportFormat,
-    options: &ExportOptions,
-) -> Result<()> {
-    let parent = output.parent().unwrap_or_else(|| Path::new("."));
-    let token = Uuid::new_v4();
-    let temporary_audio = parent.join(format!(".meais-export-{token}.flac"));
-    let metadata = parent.join(format!(".meais-export-{token}.ffmeta"));
-    write_flac(&temporary_audio, joined)?;
-    fs::write(&metadata, ffmetadata(markers)).map_err(|error| {
-        let _ = fs::remove_file(&temporary_audio);
-        BooksError::io(format!("writing {}", metadata.display()), error)
-    })?;
-    let mut command = Command::new(ffmpeg);
-    command
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&temporary_audio)
-        .args(["-f", "ffmetadata", "-i"])
-        .arg(&metadata)
-        .args(["-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1"]);
-    command.args(normalization_arguments(format, options));
-    command.args(encoding_arguments(format, options));
-    let result = command.arg(output).output();
-    let _ = fs::remove_file(&temporary_audio);
-    let _ = fs::remove_file(&metadata);
-    let process = result
-        .map_err(|error| BooksError::io(format!("running ffmpeg {}", ffmpeg.display()), error))?;
-    if !process.status.success() {
-        let _ = fs::remove_file(output);
-        return Err(BooksError::InvalidState(format!(
-            "ffmpeg failed with status {}: {}",
-            process.status,
-            String::from_utf8_lossy(&process.stderr).trim()
-        )));
-    }
-    if !output.is_file() {
-        return Err(BooksError::InvalidState(
-            "ffmpeg completed without creating the output file".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn normalization_arguments(format: ExportFormat, options: &ExportOptions) -> Vec<String> {
-    if options.use_loudnorm {
-        vec![
-            "-af".into(),
-            ffmpeg_loudness_filter(options.loudness_target_lufs, format),
-        ]
-    } else {
-        Vec::new()
-    }
-}
-
-fn encoding_arguments(format: ExportFormat, options: &ExportOptions) -> Vec<String> {
-    let mut arguments = Vec::new();
-    if matches!(format, ExportFormat::M4b | ExportFormat::Opus) {
-        arguments.extend([
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            options.channels.to_string(),
-        ]);
-    }
-    match format {
-        ExportFormat::Mp3 => arguments.extend([
-            "-c:a".into(),
-            "libmp3lame".into(),
-            "-q:a".into(),
-            "2".into(),
-        ]),
-        ExportFormat::Opus => {
-            arguments.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "96k".into()])
-        }
-        ExportFormat::Flac => arguments.extend(["-c:a".into(), "flac".into()]),
-        ExportFormat::M4b => arguments.extend([
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "128k".into(),
-            "-f".into(),
-            "ipod".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-        ]),
-        ExportFormat::Wav => unreachable!("WAV export does not invoke ffmpeg"),
-    }
-    arguments
-}
-
 pub fn ffmetadata(markers: &[ChapterMarker]) -> String {
     let mut output = String::from(";FFMETADATA1\n");
     for marker in markers {
@@ -439,8 +275,10 @@ fn escape_ffmetadata(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::export_stream::{encoding_arguments, normalization_arguments};
     use super::*;
     use crate::audiobook::assembly::ChapterAssembly;
+    use crate::audiobook::audio::AudioBuffer;
     use crate::audiobook::audio::{read_flac, read_wav, write_flac, write_wav};
     use crate::audiobook::cleanup::{cleanup_intermediate_files, IntermediateLease};
     use crate::audiobook::model::AudioSegmentRef;
@@ -584,7 +422,14 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(staging.len(), 1, "an unsuccessful export keeps its lease");
-        assert!(staging[0].join("00000000-00000000.flac").is_file());
+        assert!(staging[0].join("book.f32le").is_file());
+        assert!(fs::read_dir(&staging[0]).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "ffmeta")
+        }));
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -746,6 +591,100 @@ mod tests {
                 "resampling must follow loudnorm and precede encoding"
             );
         }
+    }
+
+    #[test]
+    fn streamed_multichapter_export_preserves_samples_gaps_and_markers() {
+        let directory = test_directory("streaming-equivalence");
+        let mut clips = Vec::new();
+        for index in 0..3_u16 {
+            let path = directory.join(format!("clip-{index}.wav"));
+            let audio =
+                AudioBuffer::new(vec![0.1 * f32::from(index + 1); 160], 8_000, 1).expect("clip");
+            write_wav(&path, &audio).expect("WAV");
+            clips.push(path);
+        }
+        let chapters = vec![
+            ExportChapter::new("One", clips[..2].to_vec()),
+            ExportChapter::new("Two", vec![clips[2].clone()]),
+        ];
+        let options = ExportOptions {
+            sample_rate: 8_000,
+            channels: 2,
+            paragraph_silence_ms: 10,
+            chapter_silence_ms: 20,
+            normalize: false,
+            use_loudnorm: false,
+            ..ExportOptions::default()
+        };
+        let output = directory.join("book.wav");
+        let lease = IntermediateLease::create(&output).expect("staging");
+        let (raw, markers, duration_ms) =
+            export_stream::assemble_chapters(&chapters, lease.directory(), &options)
+                .expect("stream chapters");
+        assert_eq!(duration_ms, 90);
+        assert_eq!(markers.len(), 2);
+        assert_eq!((markers[0].start_ms, markers[0].end_ms), (0, 50));
+        assert_eq!((markers[1].start_ms, markers[1].end_ms), (70, 90));
+        let metadata = ffmetadata(&markers);
+        assert!(metadata.contains("title=One"));
+        assert!(metadata.contains("title=Two"));
+        assert!(metadata.contains("START=70"));
+        let staged_bytes = fs::read(&raw).expect("raw audio");
+        let staged: &[f32] = bytemuck::cast_slice(&staged_bytes);
+        let expected: Vec<f32> = clips
+            .iter()
+            .enumerate()
+            .flat_map(|(index, path)| {
+                let mut samples = Vec::new();
+                if index == 1 {
+                    samples.extend(vec![0.0; 80 * 2]);
+                } else if index == 2 {
+                    samples.extend(vec![0.0; 160 * 2]);
+                }
+                samples.extend(
+                    read_wav(path)
+                        .expect("decoded clip")
+                        .samples
+                        .into_iter()
+                        .flat_map(|sample| [sample, sample]),
+                );
+                samples
+            })
+            .collect();
+        assert_eq!(staged.len(), expected.len());
+        assert_eq!(
+            staged
+                .iter()
+                .zip(expected.iter())
+                .position(|(actual, expected)| actual != expected),
+            None,
+            "staging stream differs at {:?}",
+            staged
+                .iter()
+                .zip(expected.iter())
+                .position(|(actual, expected)| actual != expected)
+                .map(|index| (index, staged[index], expected[index]))
+        );
+        lease.finish().expect("staging cleanup");
+
+        let result = execute_chapter_export(&chapters, &output, ExportFormat::Wav, options)
+            .expect("WAV export");
+        assert_eq!(result.duration_ms, 90);
+        assert_eq!(result.chapter_count, 2);
+        assert!(!result.used_ffmpeg);
+        let actual = read_wav(&output).expect("read output");
+        assert_eq!(actual.samples.len(), expected.len());
+        assert_eq!(
+            actual
+                .samples
+                .iter()
+                .zip(expected.iter())
+                .position(|(actual, expected)| actual != expected),
+            None,
+            "WAV PCM differs from the staged PCM"
+        );
+        fs::remove_dir_all(directory).expect("test cleanup");
     }
 
     #[test]

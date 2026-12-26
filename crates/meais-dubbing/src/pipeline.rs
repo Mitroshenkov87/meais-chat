@@ -22,8 +22,8 @@ use crate::{
     cleanup::cleanup_intermediate_audio,
     config::{DubbingJobConfig, SubtitleFormat, TimeStretchMode},
     media::{
-        audio_extraction_command, inspect_media, mix_dialogue_windows_command, mkv_mux_command,
-        run_command, stem_mix_command, CommandSpec, MediaProbeResult,
+        assemble_dialogue_timeline, audio_extraction_command, inspect_media, mix_ducked_dialogue,
+        mkv_mux_command, run_command, stem_mix_command, MediaProbeResult,
     },
     script::ScriptLine,
     segments::{
@@ -190,7 +190,21 @@ impl DubbingPipeline {
             state.save(&checkpoint)?;
             emit(progress.as_ref(), state.progress_event());
 
-            match self.run_stage(stage, &state, cancellation.clone()).await {
+            let result = self.run_stage(stage, &state, cancellation.clone()).await;
+            if result.is_err()
+                || matches!(
+                    stage,
+                    PipelineStage::StemSeparation
+                        | PipelineStage::AsrAndDiarization
+                        | PipelineStage::Translation
+                        | PipelineStage::VoiceClonedTts
+                )
+            {
+                // A single model stays warm throughout its stage, but different
+                // heavy models must not coexist on a 16 GB GPU.
+                self.worker.release_persistent_worker().await;
+            }
+            match result {
                 Ok(artifacts) => {
                     let audio_passthrough =
                         stage == PipelineStage::StemSeparation && artifacts.audio_passthrough;
@@ -610,13 +624,14 @@ impl DubbingPipeline {
         let aligned = &required_artifacts(state, PipelineStage::TimeStretchAlign)?.aligned_segments;
         let probe = required_probe(state)?;
         let dubbed_dialogue = state.config.work_dir.join("dubbed-dialogue.flac");
-        let timeline = dialogue_timeline_command(
+        assemble_dialogue_timeline(
             self.ffmpeg.clone(),
             aligned,
             &dubbed_dialogue,
             probe.duration_ms,
-        )?;
-        run_command(timeline, cancellation.clone()).await?;
+            cancellation.clone(),
+        )
+        .await?;
         let mixed_audio = state.config.work_dir.join("mixed-dub.flac");
         if let Some(accompaniment) = accompaniment {
             let mix = stem_mix_command(
@@ -641,15 +656,16 @@ impl DubbingPipeline {
                     )
                 })
                 .collect::<Vec<_>>();
-            let mix = mix_dialogue_windows_command(
+            mix_ducked_dialogue(
                 self.ffmpeg.clone(),
                 source_audio,
-                aligned,
+                &dubbed_dialogue,
                 &windows,
                 &mixed_audio,
                 state.config.mix,
-            )?;
-            run_command(mix, cancellation).await?;
+                cancellation,
+            )
+            .await?;
         }
         Ok(StageArtifacts {
             dubbed_dialogue: Some(dubbed_dialogue),
@@ -861,66 +877,6 @@ fn select_reference_clip(
         .next()
 }
 
-fn dialogue_timeline_command(
-    program: impl Into<PathBuf>,
-    segments: &[AlignedSegment],
-    output: impl AsRef<Path>,
-    source_duration_ms: u64,
-) -> Result<CommandSpec> {
-    if segments.is_empty() {
-        return Err(DubbingError::invalid_input(
-            "dialogue timeline",
-            "at least one aligned segment is required",
-        ));
-    }
-    for segment in segments {
-        segment.validate()?;
-    }
-    let duration_ms = source_duration_ms;
-    if duration_ms == 0 {
-        return Err(DubbingError::invalid_input(
-            "dialogue timeline",
-            "the output duration must be positive",
-        ));
-    }
-    let mut command = CommandSpec::new(program);
-    command.argv.extend(["-nostdin".into(), "-y".into()]);
-    for segment in segments {
-        command.argv.push("-i".into());
-        command.argv.push(segment.audio_path.as_os_str().into());
-    }
-    let mut filter = String::new();
-    for (index, segment) in segments.iter().enumerate() {
-        filter.push_str(&format!(
-            "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={}:all=1[a{index}];",
-            segment.start_ms
-        ));
-    }
-    for index in 0..segments.len() {
-        filter.push_str(&format!("[a{index}]"));
-    }
-    filter.push_str(&format!(
-        "amix=inputs={}:duration=longest:normalize=0,atrim=duration={:.3},apad=whole_dur={:.3}[dialogue]",
-        segments.len(),
-        duration_ms as f64 / 1_000.0,
-        duration_ms as f64 / 1_000.0
-    ));
-    command.argv.extend([
-        "-filter_complex".into(),
-        filter.into(),
-        "-map".into(),
-        "[dialogue]".into(),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-        "-c:a".into(),
-        "flac".into(),
-        output.as_ref().as_os_str().into(),
-    ]);
-    Ok(command)
-}
-
 fn sha256_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)
         .map_err(|error| DubbingError::io(format!("opening {}", path.display()), error))?;
@@ -946,10 +902,7 @@ mod tests {
     use meais_core::{gpu_lock::GpuLock, worker::WorkerSpec};
     use uuid::Uuid;
 
-    use super::{
-        dialogue_timeline_command, select_reference_clip, sha256_file, DubbingPipeline,
-        DEFAULT_CHECKPOINT_FILE,
-    };
+    use super::{select_reference_clip, sha256_file, DubbingPipeline, DEFAULT_CHECKPOINT_FILE};
     use crate::{
         config::{DubbingJobConfig, LanguageCode},
         segments::{AlignedSegment, DiarizedTranscript, ReferenceClip, SpeakerId, SpeakerProfile},
@@ -975,33 +928,6 @@ mod tests {
             shift_ms: 0,
             translated_text: "Translated dialogue".into(),
         }
-    }
-
-    #[test]
-    fn dialogue_timeline_places_segments_and_pads_to_source_duration() {
-        let segments = vec![
-            aligned(Uuid::new_v4(), 1_000, 2_000),
-            aligned(Uuid::new_v4(), 4_000, 5_500),
-        ];
-        let command = dialogue_timeline_command("ffmpeg", &segments, "dialogue.flac", 8_000)
-            .expect("timeline command");
-        let args: Vec<_> = command
-            .argv
-            .iter()
-            .map(|value| value.to_string_lossy())
-            .collect();
-        let filter = args
-            .windows(2)
-            .find(|pair| pair[0] == "-filter_complex")
-            .expect("filter")[1]
-            .as_ref();
-        assert!(filter.contains("adelay=1000:all=1"));
-        assert!(filter.contains("adelay=4000:all=1"));
-        assert!(filter.contains("amix=inputs=2"));
-        assert!(filter.contains("apad=whole_dur=8.000"));
-        assert!(filter.contains("atrim=duration=8.000"));
-        assert_eq!(args.last().map(AsRef::as_ref), Some("dialogue.flac"));
-        assert!(args.windows(2).any(|pair| pair == ["-c:a", "flac"]));
     }
 
     #[test]
@@ -1086,8 +1012,12 @@ mod tests {
             .expect("probe stage")
             .artifacts
             .probe = Some(probe);
-        let source_audio = work.join("source-audio.flac");
-        fs::write(&source_audio, "source").expect("source audio");
+        let source_audio = work.join("source-audio.wav");
+        crate::audio::write_wav(
+            &source_audio,
+            &crate::audio::WavAudio::new(vec![0.25; 16], 48_000, 2).expect("audio"),
+        )
+        .expect("source audio");
         state
             .stages
             .iter_mut()
@@ -1096,8 +1026,12 @@ mod tests {
             .artifacts
             .source_audio = Some(source_audio.clone());
         let mut segment = aligned(Uuid::new_v4(), 1_000, 2_000);
-        segment.audio_path = work.join("line.flac");
-        fs::write(&segment.audio_path, "line").expect("dialogue audio");
+        segment.audio_path = work.join("line.wav");
+        crate::audio::write_wav(
+            &segment.audio_path,
+            &crate::audio::WavAudio::new(vec![0.5; 16], 48_000, 2).expect("audio"),
+        )
+        .expect("dialogue audio");
         state
             .stages
             .iter_mut()
@@ -1131,11 +1065,11 @@ mod tests {
             .await
             .expect("fallback mix");
         let executed = fs::read_to_string(arguments).expect("arguments");
-        assert_eq!(executed.lines().filter(|line| *line == "---").count(), 2);
+        assert_eq!(executed.lines().filter(|line| *line == "---").count(), 4);
         assert!(executed.contains(source_audio.to_string_lossy().as_ref()));
         assert!(executed.contains("loudnorm=I=-16:TP=-1.5:LRA=11"));
-        assert!(executed.contains("volume="));
-        assert!(executed.contains("adelay=1000:all=1"));
+        assert!(executed.contains("alimiter=limit=0.98"));
+        assert!(!executed.contains("amix=inputs"));
     }
 
     #[cfg(unix)]

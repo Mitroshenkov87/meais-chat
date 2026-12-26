@@ -128,12 +128,14 @@ impl JobRuntime {
                         }
                     }
                     // Text preparation has returned and stopped its sidecar. Only TTS remains.
+                    let pool = Arc::new(PersistentWorkerPool::new().with_gpu_lock(lock.clone()));
                     let bridge = Qwen3TtsAdapter::new(
                         python_worker_spec("books_worker.py"),
                         &model_id,
                         lock,
                         0,
-                    );
+                    )
+                    .with_persistent_pool(pool.clone());
                     for job in &mut queue.jobs_mut() {
                         if let Some(voice) =
                             voices.iter().find(|voice| voice.id == job.request.voice_id)
@@ -164,8 +166,9 @@ impl JobRuntime {
                     });
                     let result = bridge
                         .narrate_queue(&mut queue, Some(progress), cancellation)
-                        .await
-                        .map_err(|error| error.to_string());
+                        .await;
+                    pool.release_all().await;
+                    let result = result.map_err(|error| error.to_string());
                     let _ = sender.send(BooksEvent::Finished(Box::new(result.map(|results| {
                         BooksResult::Narrated {
                             results,
