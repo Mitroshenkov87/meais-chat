@@ -731,7 +731,7 @@ mod tests {
             .expect("queue message");
 
         let loaded = store.load_session(&metadata.id).expect("persisted session");
-        assert_eq!(loaded.messages, [message.clone()]);
+        assert_eq!(loaded.messages.as_slice(), std::slice::from_ref(&message));
         assert_eq!(loaded.metadata.active_leaf_id, Some(message.id.clone()));
         let sessions = store.list_sessions().expect("session list");
         assert_eq!(sessions[0].active_leaf_id, Some(message.id));
