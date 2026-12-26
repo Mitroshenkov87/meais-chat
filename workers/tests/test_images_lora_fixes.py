@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -504,6 +505,223 @@ class TrainingContentRatingTests(unittest.TestCase):
                     output, _ = images_worker.train_lora("req", data)
                 self.assertEqual(output["content_rating"], expected)
                 self.assertEqual(train.call_args.args[2]["content_rating"], expected)
+
+
+class CompactNsfwBaseLoraAutoDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.models = self.root / "models"
+        self.models.mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {"MEAIS_MODELS_DIR": str(self.models), "MEAIS_HOME": str(self.home)},
+        )
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.temporary.cleanup()
+
+    def _install(self, base_dir, file_name="lora-nsfw1.safetensors", in_folder=True):
+        folder = base_dir / "z-image-turbo-nsfw-base-lora" if in_folder else base_dir
+        return write_safetensors_with_metadata(
+            folder / file_name,
+            {"transformer.layers.0.attention.to_q.lora_A.weight": (4, 8)},
+            {"meais.lora.content_rating": "nsfw"},
+        )
+
+    def test_discovery_locations_and_missing_preset(self):
+        self.assertIsNone(images_worker._discover_compact_nsfw_base_lora_path())
+        direct = self._install(self.models / "loras", in_folder=False)
+        self.assertEqual(images_worker._discover_compact_nsfw_base_lora_path(), direct)
+        direct.unlink()
+
+        folder = self.models / "loras"
+        other = self._install(folder, file_name="weights.safetensors")
+        self.assertEqual(images_worker._discover_compact_nsfw_base_lora_path(), other)
+        (folder / "z-image-turbo-nsfw-base-lora" / "weights.safetensors").unlink()
+
+        store = self._install(self.models, file_name="lora-nsfw1.safetensors")
+        self.assertEqual(images_worker._discover_compact_nsfw_base_lora_path(), store)
+
+    def test_resolver_gating_and_explicit_override(self):
+        preset = self._install(self.models / "loras")
+        explicit = write_safetensors_with_metadata(
+            self.root / "explicit.safetensors",
+            {"transformer.layers.0.attention.to_q.lora_A.weight": (4, 8)},
+            {"meais.lora.content_rating": "nsfw"},
+        )
+        resolve = images_worker._resolve_training_base_lora_path
+
+        self.assertEqual(resolve({"mode": "new", "nsfw_enabled": True}, {}), preset)
+        self.assertEqual(resolve({"mode": "new"}, {"nsfw_enabled": True}), preset)
+        self.assertIsNone(resolve({"mode": "new", "nsfw_enabled": False}, {}))
+        self.assertIsNone(resolve({"mode": "new"}, {"nsfw_enabled": False}))
+        self.assertIsNone(resolve({"mode": "new"}, {}))
+        self.assertIsNone(resolve({"mode": "new", "nsfw_enabled": "false"}, {}))
+
+        self.assertIsNone(resolve({"mode": "new", "nsfw_enabled": True, "use_base_lora": False}, {}))
+        self.assertIsNone(resolve({"mode": "new", "nsfw_enabled": True}, {"use_base_lora": False}))
+        self.assertIsNone(resolve({"mode": "new", "nsfw_enabled": True, "use_base_lora": "false"}, {}))
+
+        for mode in ("continue", "correct", "make_censored", "make_uncensored"):
+            self.assertIsNone(resolve({"mode": mode, "nsfw_enabled": True}, {}), mode)
+
+        self.assertEqual(
+            resolve(
+                {"mode": "new", "nsfw_enabled": True, "base_lora_path": str(explicit)},
+                {},
+            ),
+            explicit,
+        )
+        self.assertEqual(
+            resolve(
+                {
+                    "mode": "new",
+                    "nsfw_enabled": True,
+                    "use_base_lora": False,
+                    "base_lora_path": str(explicit),
+                },
+                {},
+            ),
+            explicit,
+        )
+
+    def _run_fake_diffusion(self, config, data_extra=None):
+        torch = FakeTorch()
+        functional = types.SimpleNamespace(
+            mse_loss=lambda prediction, _noise: FakeTensor(dtype="float32", device=prediction.device),
+        )
+        torch.nn = types.SimpleNamespace(
+            functional=functional,
+            utils=types.SimpleNamespace(clip_grad_norm_=lambda *_args, **_kwargs: None),
+        )
+        saved_metadata = {}
+        pipes = []
+
+        def fake_save_file(state, path, metadata=None):
+            saved_metadata.update(metadata or {})
+            header = {key: {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]} for key in state}
+            header["__metadata__"] = {str(k): str(v) for k, v in (metadata or {}).items()}
+            blob = json.dumps(header).encode("utf-8")
+            blob += b" " * ((-len(blob)) % 8)
+            Path(path).write_bytes(len(blob).to_bytes(8, "little") + blob + b"\x00" * (4 * len(state)))
+
+        def fake_load_file(path, device=None):
+            with Path(path).open("rb") as handle:
+                header_len = struct.unpack("<Q", handle.read(8))[0]
+                header = json.loads(handle.read(header_len))
+            return {
+                key: FakeTensor(shape=tuple(spec["shape"]))
+                for key, spec in header.items()
+                if key != "__metadata__"
+            }
+
+        adapter_state = {
+            "transformer.layers.0.attention.to_q.lora_A.weight": FakeTensor(shape=(4, 8)),
+            "transformer.layers.0.attention.to_q.lora_B.weight": FakeTensor(shape=(8, 4)),
+        }
+
+        def get_peft_model(network, _lora_config):
+            for parameter in network.parameters_list:
+                parameter.requires_grad_(False)
+            network.parameters_list.append(FakeParameter(dtype="bfloat16", requires_grad=True))
+            return network
+
+        dataset_dir = self.root / "dataset"
+        dataset_dir.mkdir(exist_ok=True)
+        if not list(dataset_dir.glob("*.png")):
+            for index in range(20):
+                image = make_portrait_on_bokeh(size=(512, 512), seed=index, contrast=14)
+                image.save(dataset_dir / f"img_{index:02d}.png", format="PNG")
+        pipe = FakeFusingPipeline()
+        pipes.append(pipe)
+
+        modules = {
+            "torch": torch,
+            "torch.nn": types.SimpleNamespace(),
+            "torch.nn.functional": functional,
+            "diffusers": types.SimpleNamespace(
+                DiffusionPipeline=type("Loader", (), {"from_pretrained": classmethod(lambda _cls, *_a, **_k: pipe)})
+            ),
+            "peft": types.SimpleNamespace(
+                LoraConfig=lambda **kwargs: types.SimpleNamespace(**kwargs),
+                get_peft_model=get_peft_model,
+                get_peft_model_state_dict=lambda _network: dict(adapter_state),
+                set_peft_model_state_dict=lambda *_args, **_kwargs: None,
+            ),
+            "PIL": types.SimpleNamespace(
+                Image=types.SimpleNamespace(
+                    open=lambda _path: FakeImage(),
+                    Resampling=types.SimpleNamespace(LANCZOS=1),
+                ),
+                ImageOps=types.SimpleNamespace(
+                    fit=lambda image, size, method=None, centering=None: image.resize(size, method)
+                ),
+            ),
+            "numpy": types.SimpleNamespace(asarray=lambda *_args, **_kwargs: FakeArray(), float32="float32"),
+            "safetensors": types.SimpleNamespace(),
+            "safetensors.torch": types.SimpleNamespace(load_file=fake_load_file, save_file=fake_save_file),
+        }
+        data = {"config": config, "dataset_root": str(dataset_dir)}
+        if data_extra:
+            data.update(data_extra)
+
+        with mock.patch.dict(sys.modules, modules), \
+                mock.patch.object(images_worker, "force_cpu", return_value=False), \
+                mock.patch.object(images_worker, "has_cuda", return_value=True), \
+                mock.patch.object(images_worker, "has_package", return_value=True), \
+                mock.patch.object(images_worker, "resolve_model_files", return_value=[Path("model.safetensors")]), \
+                mock.patch.object(images_worker, "resolve_model_dir", return_value=Path("model")), \
+                mock.patch.object(images_worker, "_discover_training_adapter_path", return_value=None), \
+                mock.patch.object(images_worker, "runtime_info", return_value={}), \
+                mock.patch.object(images_worker, "emit_progress"):
+            output, _ = images_worker.train_lora("auto-underlay-req", data)
+        return output, saved_metadata, pipes
+
+    def test_train_lora_auto_underlay_metadata_and_opt_out(self):
+        preset = self._install(self.models / "loras")
+        base_config = {
+            "mode": "new",
+            "base_model": "z-image-turbo-bf16-16gb",
+            "rank": 4,
+            "steps": 5,
+            "checkpoint_every": 2,
+            "gradient_checkpointing": False,
+            "optimizer": "adamw",
+            "output_path": str(self.root / "out-auto.safetensors"),
+            "nsfw_enabled": True,
+        }
+        output, metadata, pipes = self._run_fake_diffusion(dict(base_config))
+        self.assertEqual(metadata.get("meais.lora.base_lora"), preset.name)
+        self.assertEqual(metadata.get("meais.lora.base_lora_scale"), "1.0")
+        self.assertIn(("fuse", 1.0), pipes[0].fused)
+        self.assertEqual(output["content_rating"], "nsfw")
+
+        for label, cfg_extra, data_extra in [
+            ("use_false_cfg", {"use_base_lora": False}, None),
+            ("use_false_data", {}, {"use_base_lora": False}),
+            ("nsfw_off", {"nsfw_enabled": False}, {"nsfw_enabled": False}),
+        ]:
+            cfg = dict(base_config)
+            cfg.update(cfg_extra)
+            cfg["output_path"] = str(self.root / f"out-{label}.safetensors")
+            _, meta, pipe_list = self._run_fake_diffusion(cfg, data_extra=data_extra)
+            self.assertNotIn("meais.lora.base_lora", meta, label)
+            self.assertFalse(
+                any(entry[0] == "load" and entry[1] == "base_lora" for entry in pipe_list[0].fused),
+                label,
+            )
+
+        explicit = self._install(self.root / "explicit-dir", file_name="my-explicit.safetensors")
+        cfg = dict(base_config)
+        cfg["output_path"] = str(self.root / "out-explicit.safetensors")
+        cfg["base_lora_path"] = str(explicit)
+        _, meta, _ = self._run_fake_diffusion(cfg)
+        self.assertEqual(meta.get("meais.lora.base_lora"), explicit.name)
 
 
 if __name__ == "__main__":

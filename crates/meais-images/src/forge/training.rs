@@ -202,6 +202,8 @@ pub struct LoraTrainingConfig {
     pub base_lora_path: Option<PathBuf>,
     #[serde(default)]
     pub base_lora_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_base_lora: Option<bool>,
     #[serde(default)]
     pub content_rating: crate::forge::ContentRating,
     #[serde(default)]
@@ -241,6 +243,7 @@ impl Default for LoraTrainingConfig {
             training_adapter_path: None,
             base_lora_path: None,
             base_lora_scale: None,
+            use_base_lora: None,
             content_rating: crate::forge::ContentRating::Sfw,
             lora_name: String::new(),
             lora_description: String::new(),
@@ -1144,6 +1147,37 @@ mod tests {
         assert!(!config.adult_test_prompts.nude.is_empty());
         assert_eq!(config.seed_display(), config.training_seed.to_string());
         config.validate().expect("valid defaults");
+    }
+
+    #[test]
+    fn use_base_lora_opt_out_serializes_only_when_set() {
+        let mut config = LoraTrainingConfig::new("dataset", "output");
+        config.nsfw_enabled = true;
+        assert_eq!(config.use_base_lora, None);
+        let legacy: LoraTrainingConfig =
+            serde_json::from_str(r#"{"base_lora_path":null}"#).expect("legacy config");
+        assert_eq!(legacy.use_base_lora, None);
+        assert!(serde_json::to_value(&config)
+            .expect("serialize config")
+            .get("use_base_lora")
+            .is_none());
+        assert!(config
+            .worker_request()
+            .expect("default worker request")
+            .input
+            .get("use_base_lora")
+            .is_none());
+
+        config.use_base_lora = Some(false);
+        let serialized = serde_json::to_value(&config).expect("serialize opt-out");
+        assert_eq!(serialized["use_base_lora"], false);
+        assert_eq!(
+            config.worker_request().expect("opt-out worker request").input["use_base_lora"],
+            false
+        );
+        let round_trip: LoraTrainingConfig =
+            serde_json::from_value(serialized).expect("round-trip opt-out");
+        assert_eq!(round_trip.use_base_lora, Some(false));
     }
 
     #[test]

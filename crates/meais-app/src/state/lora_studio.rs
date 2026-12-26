@@ -149,6 +149,54 @@ pub type PromptImprovementTask = BackgroundTask<(
 
 pub const DEFAULT_DATASET_BLUR_THRESHOLD: f32 = 80.0;
 
+const NSFW_BASE_LORA_PRESET_ID: &str = "z-image-turbo-nsfw-base-lora";
+const NSFW_BASE_LORA_FILE: &str = "lora-nsfw1.safetensors";
+
+fn compact_nsfw_base_lora_in_root(root: &Path) -> Option<PathBuf> {
+    let folder = root.join(NSFW_BASE_LORA_PRESET_ID);
+    if folder.is_dir() {
+        let preferred = folder.join(NSFW_BASE_LORA_FILE);
+        if preferred.is_file() {
+            return Some(preferred);
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .ok()?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+            })
+            .collect();
+        files.sort();
+        if let Some(first) = files.into_iter().next() {
+            return Some(first);
+        }
+    }
+    let direct = root.join(NSFW_BASE_LORA_FILE);
+    direct.is_file().then_some(direct)
+}
+
+fn discover_compact_nsfw_base_lora(paths: Option<&MeaisPaths>) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = paths {
+        roots.push(standard_lora_dir_for(paths));
+        roots.push(paths.models().to_path_buf());
+    }
+    roots.push(standard_lora_dir());
+    if let Ok(resolved) = MeaisPaths::resolve() {
+        roots.push(resolved.models().to_path_buf());
+    }
+    for root in roots {
+        if let Some(found) = compact_nsfw_base_lora_in_root(&root) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 pub struct AutoDatasetState {
     pub input_dir: PathBuf,
@@ -231,6 +279,8 @@ pub struct ImagesViewState {
     hardware_capacity: Option<HardwareCapacity>,
     dataset_scan_root: PathBuf,
     dataset_scan_task: Option<BackgroundTask<Result<DatasetManifest, String>>>,
+    base_lora_opt_out: bool,
+    training_base_lora_auto: bool,
 }
 
 impl Default for ImagesViewState {
@@ -287,6 +337,8 @@ impl Default for ImagesViewState {
             hardware_capacity: None,
             dataset_scan_root: PathBuf::new(),
             dataset_scan_task: None,
+            base_lora_opt_out: false,
+            training_base_lora_auto: false,
         }
     }
 }
@@ -472,6 +524,10 @@ impl ImagesViewState {
     }
 
     pub fn set_nsfw_enabled(&mut self, enabled: bool) {
+        self.set_nsfw_enabled_for(enabled, None);
+    }
+
+    fn set_nsfw_enabled_for(&mut self, enabled: bool, paths: Option<&MeaisPaths>) {
         self.job.nsfw_enabled = enabled;
         self.training.nsfw_enabled = enabled;
         if !enabled {
@@ -494,6 +550,9 @@ impl ImagesViewState {
             self.job.base_lora_scale = None;
             self.training.base_lora_path = None;
             self.training.base_lora_scale = None;
+            self.training.use_base_lora = None;
+            self.base_lora_opt_out = false;
+            self.training_base_lora_auto = false;
             self.training.adult_context = AdultContext::General;
             if self.training.mode == LoraTrainingMode::MakeUncensored {
                 self.training.set_mode(LoraTrainingMode::New);
@@ -501,6 +560,57 @@ impl ImagesViewState {
             self.training.content_rating = meais_images::forge::ContentRating::Sfw;
         } else {
             self.training.content_rating = meais_images::forge::ContentRating::Nsfw;
+            self.sync_training_base_lora_underlay_for(paths);
+        }
+    }
+
+    pub fn sync_training_base_lora_underlay(&mut self) {
+        self.sync_training_base_lora_underlay_for(None);
+    }
+
+    fn sync_training_base_lora_underlay_for(&mut self, paths: Option<&MeaisPaths>) {
+        if !self.training.nsfw_enabled {
+            return;
+        }
+        if self.training.mode != LoraTrainingMode::New {
+            if self.training_base_lora_auto {
+                self.training.base_lora_path = None;
+                self.training.base_lora_scale = None;
+                self.training_base_lora_auto = false;
+            }
+            return;
+        }
+        if self.base_lora_opt_out || self.training.base_lora_path.is_some() {
+            return;
+        }
+        if let Some(preset) = discover_compact_nsfw_base_lora(paths) {
+            self.training.base_lora_scale = Some(1.0);
+            self.training.base_lora_path = Some(preset);
+            self.training_base_lora_auto = true;
+        }
+    }
+
+    pub fn set_training_base_lora_selected(&mut self, selected: bool) {
+        self.set_training_base_lora_selected_in(selected, None);
+    }
+
+    fn set_training_base_lora_selected_in(&mut self, selected: bool, paths: Option<&MeaisPaths>) {
+        if selected {
+            self.base_lora_opt_out = false;
+            self.training_base_lora_auto = false;
+            self.training.use_base_lora = None;
+            if self.training.nsfw_enabled && self.training.base_lora_path.is_none() {
+                if let Some(preset) = discover_compact_nsfw_base_lora(paths) {
+                    self.training.base_lora_path = Some(preset);
+                    self.training.base_lora_scale = Some(1.0);
+                }
+            }
+        } else {
+            self.base_lora_opt_out = true;
+            self.training_base_lora_auto = false;
+            self.training.base_lora_path = None;
+            self.training.base_lora_scale = None;
+            self.training.use_base_lora = Some(false);
         }
     }
 
@@ -1212,7 +1322,8 @@ impl ImagesViewState {
     }
 
     fn prepare_training_job_inner(&mut self, paths: Option<&MeaisPaths>) -> Option<TrainingJob> {
-        self.set_nsfw_enabled(self.training.nsfw_enabled);
+        self.set_nsfw_enabled_for(self.training.nsfw_enabled, paths);
+        self.training.use_base_lora = self.base_lora_opt_out.then_some(false);
         self.training.content_rating = self.training.resolved_content_rating();
         self.sync_lora_studio_identity();
         if !self.training.nsfw_enabled && self.training.adult_context != AdultContext::General {
@@ -2259,5 +2370,255 @@ mod tests {
             crate::i18n::t(crate::i18n::Language::Russian, "Individual LoRA"),
             "Индивидуальная LoRA"
         );
+    }
+
+    fn install_compact_preset(dir: &std::path::Path, file_name: &str) -> PathBuf {
+        let path = dir.join("z-image-turbo-nsfw-base-lora").join(file_name);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("preset dir");
+        std::fs::write(&path, b"preset weights").expect("preset file");
+        path
+    }
+
+    fn training_fixture(temp: &tempfile::TempDir) -> (MeaisPaths, PathBuf) {
+        let paths = MeaisPaths::from_home(temp.path().join("home"));
+        let dataset = temp.path().join("dataset");
+        std::fs::create_dir_all(&dataset).expect("dataset dir");
+        (paths, dataset)
+    }
+
+    #[test]
+    fn compact_nsfw_underlay_discovery_checks_lora_and_models_dirs() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (paths, _) = training_fixture(&temp);
+        let lora_root = standard_lora_dir_for(&paths);
+        let preset = install_compact_preset(&lora_root, "custom-name.safetensors");
+        assert_eq!(
+            super::compact_nsfw_base_lora_in_root(&lora_root),
+            Some(preset.clone())
+        );
+        assert_eq!(
+            super::discover_compact_nsfw_base_lora(Some(&paths)),
+            Some(preset)
+        );
+
+        let temp2 = tempfile::tempdir().expect("temp dir 2");
+        let (paths2, _) = training_fixture(&temp2);
+        let store_preset = install_compact_preset(paths2.models(), "lora-nsfw1.safetensors");
+        assert_eq!(
+            super::discover_compact_nsfw_base_lora(Some(&paths2)),
+            Some(store_preset)
+        );
+
+        let temp3 = tempfile::tempdir().expect("temp dir 3");
+        let (paths3, _) = training_fixture(&temp3);
+        let direct = lora_direct(&paths3);
+        assert_eq!(
+            super::compact_nsfw_base_lora_in_root(&standard_lora_dir_for(&paths3)),
+            Some(direct)
+        );
+    }
+
+    fn lora_direct(paths: &MeaisPaths) -> PathBuf {
+        let direct = standard_lora_dir_for(paths).join("lora-nsfw1.safetensors");
+        std::fs::create_dir_all(direct.parent().unwrap()).expect("lora dir");
+        std::fs::write(&direct, b"direct weights").expect("direct lora");
+        direct
+    }
+
+    #[test]
+    fn nsfw_new_mode_auto_attaches_installed_underlay_and_prepare_keeps_existing_scale() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (paths, dataset) = training_fixture(&temp);
+        let preset =
+            install_compact_preset(&standard_lora_dir_for(&paths), "lora-nsfw1.safetensors");
+        let mut state = ImagesViewState::default();
+        state.training.dataset_root = dataset;
+        state.set_nsfw_enabled_for(true, Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset.clone()));
+        assert_eq!(state.training.base_lora_scale, Some(1.0));
+
+        state.training.base_lora_scale = Some(0.7);
+        state.set_nsfw_enabled(true);
+        assert_eq!(state.training.base_lora_scale, Some(0.7));
+
+        let mut via_prepare = ImagesViewState::default();
+        via_prepare.training.dataset_root = temp.path().join("dataset");
+        via_prepare.training.nsfw_enabled = true;
+        let job = via_prepare
+            .prepare_training_job_in_library(&paths)
+            .expect("auto-filled preset file exists so validation passes");
+        assert_eq!(job.config.base_lora_path, Some(preset.clone()));
+        assert_eq!(job.config.base_lora_scale, Some(1.0));
+
+        let mut uninstalled = ImagesViewState::default();
+        uninstalled.training.dataset_root = temp.path().join("dataset");
+        uninstalled.set_nsfw_enabled(true);
+        assert_eq!(uninstalled.training.base_lora_path, None);
+        assert_eq!(uninstalled.training.base_lora_scale, None);
+        uninstalled.set_nsfw_enabled_for(
+            true,
+            Some(&MeaisPaths::from_home(temp.path().join("empty-home"))),
+        );
+        assert_eq!(uninstalled.training.base_lora_path, None);
+    }
+
+    #[test]
+    fn compact_underlay_opt_out_survives_nsfw_and_prepare_and_can_be_cleared() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (paths, dataset) = training_fixture(&temp);
+        let preset =
+            install_compact_preset(&standard_lora_dir_for(&paths), "lora-nsfw1.safetensors");
+        let mut state = ImagesViewState {
+            lora_name: "OptOutTest".into(),
+            ..Default::default()
+        };
+        state.training.dataset_root = dataset;
+        state.set_nsfw_enabled_for(true, Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset.clone()));
+
+        state.set_training_base_lora_selected_in(false, Some(&paths));
+        assert_eq!(state.training.base_lora_path, None);
+        assert_eq!(state.training.base_lora_scale, None);
+
+        state.set_nsfw_enabled_for(true, Some(&paths));
+        state.validate_training();
+        let job = state
+            .prepare_training_job_in_library(&paths)
+            .expect("training without underlay is still valid");
+        assert_eq!(job.config.base_lora_path, None);
+        assert_eq!(job.config.base_lora_scale, None);
+        assert_eq!(state.training.base_lora_path, None);
+
+        state.set_training_base_lora_selected_in(true, Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset));
+        assert_eq!(state.training.base_lora_scale, Some(1.0));
+    }
+
+    #[test]
+    fn opted_out_new_nsfw_worker_request_disables_base_lora_but_default_keeps_auto_discovery() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (paths, dataset) = training_fixture(&temp);
+        install_compact_preset(&standard_lora_dir_for(&paths), "lora-nsfw1.safetensors");
+
+        let mut opted_out = ImagesViewState {
+            lora_name: "OptOutRequest".into(),
+            ..Default::default()
+        };
+        opted_out.training.dataset_root = dataset.clone();
+        opted_out.set_nsfw_enabled_for(true, Some(&paths));
+        opted_out.set_training_base_lora_selected(false);
+        let opt_out_job = opted_out
+            .prepare_training_job_in_library(&paths)
+            .expect("opted-out training job is valid");
+        let opt_out_request = opt_out_job
+            .config
+            .worker_request()
+            .expect("opted-out worker request");
+        assert_eq!(opt_out_request.input["use_base_lora"], false);
+        assert!(opt_out_request.input["base_lora_path"].is_null());
+        assert_eq!(
+            serde_json::to_value(&opt_out_job.config).expect("job config json")["use_base_lora"],
+            false
+        );
+
+        let mut default_nsfw = ImagesViewState {
+            lora_name: "DefaultRequest".into(),
+            ..Default::default()
+        };
+        default_nsfw.training.dataset_root = dataset.clone();
+        default_nsfw.set_nsfw_enabled_for(true, Some(&paths));
+        let default_job = default_nsfw
+            .prepare_training_job_in_library(&paths)
+            .expect("default NSFW job is valid");
+        let default_request = default_job
+            .config
+            .worker_request()
+            .expect("default worker request");
+        assert!(default_request.input.get("use_base_lora").is_none());
+
+        let uninstalled_paths = MeaisPaths::from_home(temp.path().join("empty-home"));
+        let mut uninstalled = ImagesViewState {
+            lora_name: "UninstalledRequest".into(),
+            ..Default::default()
+        };
+        uninstalled.training.dataset_root = dataset;
+        uninstalled.set_nsfw_enabled_for(true, Some(&uninstalled_paths));
+        assert!(uninstalled.training.base_lora_path.is_none());
+        let uninstalled_job = uninstalled
+            .prepare_training_job_in_library(&uninstalled_paths)
+            .expect("uninstalled preset training job is valid");
+        let uninstalled_request = uninstalled_job
+            .config
+            .worker_request()
+            .expect("uninstalled worker request");
+        assert!(uninstalled_request.input.get("use_base_lora").is_none());
+        assert!(uninstalled_request.input["base_lora_path"].is_null());
+
+        opted_out.set_nsfw_enabled(false);
+        assert_eq!(opted_out.training.use_base_lora, None);
+        opted_out.set_nsfw_enabled(true);
+        assert_eq!(opted_out.training.use_base_lora, None);
+    }
+
+    #[test]
+    fn nsfw_off_clears_underlay_and_resets_opt_out_so_next_on_reattaches() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (paths, _) = training_fixture(&temp);
+        let preset =
+            install_compact_preset(&standard_lora_dir_for(&paths), "lora-nsfw1.safetensors");
+        let mut state = ImagesViewState::default();
+        state.set_nsfw_enabled_for(true, Some(&paths));
+        state.set_training_base_lora_selected_in(false, Some(&paths));
+        state.job.base_lora_path = Some(preset.clone());
+        state.job.base_lora_scale = Some(0.9);
+        state.training.base_lora_path = Some(preset.clone());
+        state.training.base_lora_scale = Some(0.9);
+
+        state.set_nsfw_enabled(false);
+        assert_eq!(state.job.base_lora_path, None);
+        assert_eq!(state.job.base_lora_scale, None);
+        assert_eq!(state.training.base_lora_path, None);
+        assert_eq!(state.training.base_lora_scale, None);
+
+        state.set_nsfw_enabled_for(true, Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset));
+        assert_eq!(state.training.base_lora_scale, Some(1.0));
+    }
+
+    #[test]
+    fn non_new_modes_only_drop_auto_underlay_and_keep_explicit_underlay() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (paths, _) = training_fixture(&temp);
+        let preset =
+            install_compact_preset(&standard_lora_dir_for(&paths), "lora-nsfw1.safetensors");
+        let mut state = ImagesViewState::default();
+        state.set_nsfw_enabled_for(true, Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset.clone()));
+
+        state.training.set_mode(LoraTrainingMode::Continue);
+        state.set_nsfw_enabled(true);
+        assert_eq!(state.training.base_lora_path, None);
+        assert_eq!(state.training.base_lora_scale, None);
+
+        state.training.set_mode(LoraTrainingMode::New);
+        state.sync_training_base_lora_underlay_for(Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset.clone()));
+
+        state.training.set_mode(LoraTrainingMode::Continue);
+        state.sync_training_base_lora_underlay_for(Some(&paths));
+        assert_eq!(state.training.base_lora_path, None);
+
+        state.set_training_base_lora_selected_in(true, Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset.clone()));
+        state.sync_training_base_lora_underlay_for(Some(&paths));
+        state.set_nsfw_enabled_for(true, Some(&paths));
+        assert_eq!(state.training.base_lora_path, Some(preset));
+
+        for mode in [LoraTrainingMode::Correct, LoraTrainingMode::MakeCensored] {
+            let mut other = ImagesViewState::default();
+            other.training.mode = mode;
+            other.set_nsfw_enabled_for(true, Some(&paths));
+            assert_eq!(other.training.base_lora_path, None);
+        }
     }
 }

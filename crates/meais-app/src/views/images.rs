@@ -444,7 +444,7 @@ fn canvas(
                 }
             }
 
-            base_lora_underlay(
+            let _ = base_lora_underlay(
                 ui,
                 language,
                 state.job.nsfw_enabled,
@@ -786,7 +786,8 @@ fn base_lora_underlay(
     library: &[meais_images::forge::LoraLibraryEntry],
     path: &mut Option<PathBuf>,
     scale: &mut Option<f32>,
-) {
+) -> Option<bool> {
+    let mut toggle = None;
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), 112.0),
         egui::Layout::top_down(egui::Align::Min),
@@ -817,10 +818,12 @@ fn base_lora_underlay(
                         .color(TEXT_PRIMARY),
                 )
                 .changed()
-                && !selected
             {
-                *path = None;
-                *scale = None;
+                toggle = Some(selected);
+                if !selected {
+                    *path = None;
+                    *scale = None;
+                }
             }
             if selected {
                 let mut value = path
@@ -879,6 +882,7 @@ fn base_lora_underlay(
             }
         },
     );
+    toggle
 }
 
 fn canvas_mode_label(language: Language, mode: GenerationMode) -> &'static str {
@@ -994,6 +998,7 @@ fn lora_studio(
             if state.training.mode != previous_mode {
                 state.training.set_mode(state.training.mode);
                 state.apply_lora_studio_quality(state.lora_studio_quality);
+                state.sync_training_base_lora_underlay();
             }
         });
 
@@ -1180,14 +1185,16 @@ fn lora_studio(
                         }
                     });
             });
-            base_lora_underlay(
+            if let Some(selected) = base_lora_underlay(
                 ui,
                 language,
                 state.training.nsfw_enabled,
                 &state.lora_library,
                 &mut state.training.base_lora_path,
                 &mut state.training.base_lora_scale,
-            );
+            ) {
+                state.set_training_base_lora_selected(selected);
+            }
         }
 
         if manual_settings {

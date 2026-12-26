@@ -567,6 +567,52 @@ def _resolve_base_lora_path(config, data):
     raise DomainError(f"base LoRA `{value}` not found")
 
 
+def _discover_compact_nsfw_base_lora_path():
+    root = models_dir()
+    search_dirs = [root / "loras", root]
+    meais_home = os.environ.get("MEAIS_HOME")
+    if meais_home:
+        extra_loras = Path(meais_home).expanduser() / "models" / "loras"
+        search_dirs.append(extra_loras)
+    seen = set()
+    for directory in search_dirs:
+        key = str(directory)
+        if key in seen:
+            continue
+        seen.add(key)
+        folder = directory / "z-image-turbo-nsfw-base-lora"
+        if folder.is_dir():
+            preferred = folder / "lora-nsfw1.safetensors"
+            if preferred.is_file():
+                return preferred
+            files = sorted(
+                (path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() == ".safetensors"),
+                key=lambda path: str(path),
+            )
+            if files:
+                return files[0]
+        direct = directory / "lora-nsfw1.safetensors"
+        if direct.is_file():
+            return direct
+    return None
+
+
+def _resolve_training_base_lora_path(config, data, mode=None):
+    explicit = _resolve_base_lora_path(config, data)
+    if explicit is not None:
+        return explicit
+    config = config if isinstance(config, dict) else {}
+    data = data if isinstance(data, dict) else {}
+    resolved_mode = mode if mode is not None else _lookup_option((config, data), "mode", default="new")
+    if resolved_mode != "new":
+        return None
+    if not _as_bool(_lookup_option((config, data), "nsfw_enabled", default=None), False):
+        return None
+    if not _as_bool(_lookup_option((config, data), "use_base_lora", default=None), True):
+        return None
+    return _discover_compact_nsfw_base_lora_path()
+
+
 def _apply_fused_lora(pipe, lora_path, scale=1.0, adapter_name="base_lora", load_file_fn=None):
     lora_path = Path(lora_path)
     if lora_path.suffix.lower() == ".safetensors":
@@ -1385,11 +1431,12 @@ def _train_diffusion(request_id, data, config, model_id, steps, checkpoint, mode
         raise DomainError("LoRA training found no dataset images")
     raw_trigger_word = config.get("trigger_word") or data.get("trigger_word")
     trigger_word = raw_trigger_word.strip() if isinstance(raw_trigger_word, str) else ""
-    base_lora_path = _resolve_base_lora_path(config, data)
+    base_lora_path = _resolve_training_base_lora_path(config, data, mode=mode)
     content_rating = _resolve_training_content_rating(
         config, data, base_lora_path=base_lora_path, source_lora=source_lora, mode=mode
     )
-    base_lora_scale = float(config.get("base_lora_scale", data.get("base_lora_scale", 1.0)))
+    raw_base_lora_scale = _lookup_option((config, data), "base_lora_scale", default=1.0)
+    base_lora_scale = float(1.0 if raw_base_lora_scale is None else raw_base_lora_scale)
     explicit_adapter = bool(_explicit_training_adapter_value(config, data))
     training_adapter_path = _resolve_training_adapter_path(config, data)
     training_adapter_auto = training_adapter_path is not None and not explicit_adapter
@@ -1686,7 +1733,11 @@ def train_lora(request_id, data, parameters=None):
     base_id = base.get("model_id") if isinstance(base, dict) else base
     model_id = request_model_id(data, parameters, "model_id", default=base_id or "z-image-turbo-bf16-16gb")
     mode, source_lora = _validate_training_request(config, data, model_id, checkpoint)
-    base_lora_path = _resolve_base_lora_path(config, data)
+    base_lora_path = _resolve_training_base_lora_path(config, data, mode=mode)
+    if base_lora_path is not None:
+        config["base_lora_path"] = str(base_lora_path)
+        if config.get("base_lora_scale") is None:
+            config["base_lora_scale"] = _lookup_option((data, config), "base_lora_scale", default=1.0)
     content_rating = _resolve_training_content_rating(
         config, data, base_lora_path=base_lora_path, source_lora=source_lora, mode=mode
     )
