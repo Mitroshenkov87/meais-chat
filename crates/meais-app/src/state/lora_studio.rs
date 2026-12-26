@@ -45,7 +45,7 @@ use meais_images::CancellationToken;
 use meais_images::QualityPreset;
 use serde::Deserialize;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{BackgroundTask, TaskPoll};
 
@@ -219,6 +219,9 @@ pub struct ImagesViewState {
     pub prompt_task: Option<PromptImprovementTask>,
     pub enhance_with_llm: bool,
     pub enhance_target_lang: String,
+    pub managed_prepared_dataset_dir: Option<PathBuf>,
+    train_after_prepare: bool,
+    train_after_scan: bool,
     lora_library_loaded: bool,
     hardware_capacity: Option<HardwareCapacity>,
     dataset_scan_root: PathBuf,
@@ -273,6 +276,9 @@ impl Default for ImagesViewState {
             prompt_task: None,
             enhance_with_llm: false,
             enhance_target_lang: "en".to_owned(),
+            managed_prepared_dataset_dir: None,
+            train_after_prepare: false,
+            train_after_scan: false,
             lora_library_loaded: false,
             hardware_capacity: None,
             dataset_scan_root: PathBuf::new(),
@@ -537,6 +543,16 @@ impl ImagesViewState {
     }
 
     pub fn set_lora_studio_dataset_root(&mut self, root: PathBuf) {
+        let is_managed_root = self
+            .managed_prepared_dataset_dir
+            .as_ref()
+            .is_some_and(|managed| managed == &root);
+        if !is_managed_root {
+            self.cleanup_managed_prepared_dataset();
+            if self.auto_dataset.input_dir != root {
+                self.auto_dataset.input_dir = root.clone();
+            }
+        }
         if self.training.dataset_root != root {
             self.dataset = None;
             self.captions = None;
@@ -545,6 +561,244 @@ impl ImagesViewState {
             self.training.resolution = dataset_prepared_resolution(&root);
         }
         self.training.dataset_root = root;
+    }
+
+    pub fn set_photos_for_training_dir(&mut self, dir: PathBuf) {
+        self.set_lora_studio_dataset_root(dir);
+    }
+
+    pub fn photos_input_dir(&self) -> PathBuf {
+        if !self.auto_dataset.input_dir.as_os_str().is_empty() {
+            self.auto_dataset.input_dir.clone()
+        } else {
+            self.training.dataset_root.clone()
+        }
+    }
+
+    pub fn derive_trigger_token(name: &str) -> String {
+        let mut slug = String::new();
+        let mut pending_sep = false;
+        for ch in name.trim().to_lowercase().chars() {
+            if ch.is_ascii_alphanumeric() {
+                if pending_sep && !slug.is_empty() {
+                    slug.push('_');
+                }
+                pending_sep = false;
+                slug.push(ch);
+                if slug.len() >= 48 {
+                    break;
+                }
+            } else {
+                pending_sep = true;
+            }
+        }
+        let trimmed = slug.trim_matches('_');
+        if trimmed.is_empty() {
+            "sks_subject".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub fn dataset_has_captions(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let mut has_image = false;
+        let mut has_caption = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match extension.as_str() {
+                "webp" | "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "avif" => {
+                    has_image = true;
+                }
+                "txt" => has_caption = true,
+                _ => {}
+            }
+            if has_image && has_caption {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_managed_prepared_dataset_path(dir: &Path) -> bool {
+        const PREFIX: &str = "meais-prepared-dataset-";
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(PREFIX) && name.len() > PREFIX.len())
+    }
+
+    pub fn create_managed_prepared_dataset_dir(&mut self) -> Result<PathBuf, String> {
+        self.cleanup_managed_prepared_dataset();
+        let dir = std::env::temp_dir().join(format!(
+            "meais-prepared-dataset-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            format!(
+                "Could not create temporary dataset folder {}: {error}",
+                dir.display()
+            )
+        })?;
+        self.managed_prepared_dataset_dir = Some(dir.clone());
+        Ok(dir)
+    }
+
+    pub fn cleanup_managed_prepared_dataset(&mut self) {
+        if let Some(dir) = self.managed_prepared_dataset_dir.take() {
+            if Self::is_managed_prepared_dataset_path(&dir) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    pub fn cleanup_managed_prepared_dataset_after_training(&mut self) {
+        if let Some(managed) = self.managed_prepared_dataset_dir.clone() {
+            if self.training.dataset_root == managed {
+                self.training.dataset_root = self.auto_dataset.input_dir.clone();
+                self.dataset = None;
+                self.captions = None;
+            }
+        }
+        self.cleanup_managed_prepared_dataset();
+    }
+
+    pub fn start_managed_dataset_preparation(
+        &mut self,
+        paths: &MeaisPaths,
+        runtime: &tokio::runtime::Runtime,
+        expert_mode: bool,
+    ) -> bool {
+        if self.auto_dataset_running() {
+            return false;
+        }
+        let input_dir = self.photos_input_dir();
+        if !input_dir.is_dir() {
+            self.auto_dataset.error = Some(format!(
+                "Photos folder does not exist: {}",
+                input_dir.display()
+            ));
+            return false;
+        }
+        self.sync_lora_studio_identity();
+        let output_dir = match self.create_managed_prepared_dataset_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.auto_dataset.error = Some(error);
+                return false;
+            }
+        };
+        self.configure_managed_preparation(input_dir, output_dir, expert_mode);
+        self.train_after_prepare = false;
+        self.train_after_scan = false;
+        self.start_auto_dataset(paths, runtime);
+        if !self.auto_dataset_running() {
+            self.cleanup_managed_prepared_dataset();
+            return false;
+        }
+        true
+    }
+
+    fn configure_managed_preparation(
+        &mut self,
+        input_dir: PathBuf,
+        output_dir: PathBuf,
+        expert_mode: bool,
+    ) {
+        self.auto_dataset.input_dir = input_dir;
+        self.auto_dataset.output_dir = output_dir.clone();
+        self.managed_prepared_dataset_dir = Some(output_dir);
+        if expert_mode {
+            if self.auto_dataset.trigger_token.trim().is_empty() {
+                self.auto_dataset.trigger_token = Self::derive_trigger_token(&self.lora_name);
+            }
+            if !meais_images::forge::PREPARE_DATASET_RESOLUTIONS
+                .contains(&self.auto_dataset.resolution)
+            {
+                self.auto_dataset.resolution = DEFAULT_PREPARE_RESOLUTION;
+            }
+            self.training.resolution = Some(self.auto_dataset.resolution);
+        } else {
+            self.auto_dataset.trigger_token = Self::derive_trigger_token(&self.lora_name);
+            self.auto_dataset.resolution = DEFAULT_PREPARE_RESOLUTION;
+        }
+    }
+
+    pub fn start_personal_lora_training(
+        &mut self,
+        paths: &MeaisPaths,
+        runtime: &tokio::runtime::Runtime,
+        expert_mode: bool,
+    ) -> Option<TrainingJob> {
+        if self.auto_dataset_running() || self.dataset_scanning {
+            return None;
+        }
+        let input_dir = self.photos_input_dir();
+        if !input_dir.is_dir() {
+            self.notice = Some("Choose a folder with photos for training".into());
+            return None;
+        }
+        self.sync_lora_studio_identity();
+        if !Self::dataset_has_captions(&input_dir) {
+            if self.start_managed_dataset_preparation(paths, runtime, expert_mode) {
+                self.train_after_prepare = true;
+                self.notice = Some("Preparing dataset automatically before training…".into());
+            }
+            return None;
+        }
+        self.set_lora_studio_dataset_root(input_dir);
+        if !expert_mode {
+            self.training.resolution = dataset_prepared_resolution(&self.training.dataset_root);
+        }
+        self.scan_lora_studio_dataset();
+        self.train_after_scan = true;
+        None
+    }
+
+    pub fn poll_personal_lora_training(&mut self, paths: &MeaisPaths) -> Option<TrainingJob> {
+        self.poll_auto_dataset();
+        self.poll_dataset_scan();
+        if self.train_after_prepare {
+            if self.auto_dataset_running() {
+                return None;
+            }
+            self.train_after_prepare = false;
+            if self.auto_dataset.error.is_some() || self.auto_dataset.report.is_none() {
+                self.cleanup_managed_prepared_dataset();
+                return None;
+            }
+            self.scan_lora_studio_dataset();
+            self.train_after_scan = true;
+            return None;
+        }
+        if self.train_after_scan {
+            if self.dataset_scanning {
+                return None;
+            }
+            self.train_after_scan = false;
+            if !self.has_lora_studio_dataset() {
+                self.notice = Some("No usable images found in the training dataset".into());
+                self.cleanup_managed_prepared_dataset();
+                return None;
+            }
+            return match self.prepare_training_job_with_models(paths) {
+                Some(job) => Some(job),
+                None => {
+                    self.cleanup_managed_prepared_dataset();
+                    None
+                }
+            };
+        }
+        None
     }
 
     pub fn set_auto_dataset_input_dir(&mut self, dir: PathBuf) {
@@ -904,7 +1158,11 @@ impl ImagesViewState {
     }
 
     pub fn training_validation_error(&self) -> Option<String> {
-        if self.training.mode == LoraTrainingMode::MakeUncensored && !self.has_lora_studio_dataset()
+        let photos_dir = self.photos_input_dir();
+        let has_dataset_dir = !photos_dir.as_os_str().is_empty() && photos_dir.is_dir();
+        if self.training.mode == LoraTrainingMode::MakeUncensored
+            && !self.has_lora_studio_dataset()
+            && !has_dataset_dir
         {
             return Some("Make uncensored requires a scanned dataset containing images".into());
         }
@@ -1595,5 +1853,166 @@ mod tests {
         state.training.resolution = Some(512);
         state.set_lora_studio_dataset_root(plain);
         assert_eq!(state.training.resolution, None);
+    }
+
+    #[test]
+    fn managed_prepared_dataset_is_created_in_temp_and_cleaned_after_training() {
+        let mut state = ImagesViewState::default();
+        let raw = tempfile::tempdir().expect("raw photos dir");
+        state.set_photos_for_training_dir(raw.path().to_path_buf());
+
+        let managed = state
+            .create_managed_prepared_dataset_dir()
+            .expect("create managed dir");
+        assert_eq!(
+            state.managed_prepared_dataset_dir.as_deref(),
+            Some(managed.as_path())
+        );
+        assert!(managed.is_dir());
+        assert!(managed.starts_with(std::env::temp_dir()));
+        assert!(ImagesViewState::is_managed_prepared_dataset_path(&managed));
+        assert_eq!(
+            managed
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("meais-prepared-dataset-")),
+            Some(true)
+        );
+
+        state.set_lora_studio_dataset_root(managed.clone());
+        assert_eq!(
+            state.managed_prepared_dataset_dir.as_deref(),
+            Some(managed.as_path()),
+            "wiring managed dir into training must keep tracking it"
+        );
+        assert_eq!(state.photos_input_dir(), raw.path());
+        std::fs::write(managed.join("1.txt"), "sks_subject portrait").expect("write caption");
+
+        state.cleanup_managed_prepared_dataset_after_training();
+        assert!(!managed.exists(), "managed temp folder deleted on success");
+        assert!(state.managed_prepared_dataset_dir.is_none());
+        assert_eq!(state.training.dataset_root, raw.path());
+        assert!(raw.path().exists(), "raw photos folder untouched");
+    }
+
+    #[test]
+    fn managed_cleanup_never_deletes_user_or_unprefixed_folders() {
+        let user_dir = tempfile::tempdir().expect("user folder");
+        std::fs::write(user_dir.path().join("photo.png"), b"png").expect("write image");
+
+        let mut state = ImagesViewState::default();
+        state.set_photos_for_training_dir(user_dir.path().to_path_buf());
+        assert!(state.managed_prepared_dataset_dir.is_none());
+        state.cleanup_managed_prepared_dataset();
+        state.cleanup_managed_prepared_dataset_after_training();
+        assert!(user_dir.path().exists());
+
+        state.managed_prepared_dataset_dir = Some(user_dir.path().to_path_buf());
+        state.cleanup_managed_prepared_dataset();
+        assert!(
+            user_dir.path().exists(),
+            "file_name guard blocks user folder deletion"
+        );
+        assert!(state.managed_prepared_dataset_dir.is_none());
+
+        let bare_prefix = std::env::temp_dir().join("meais-prepared-dataset-");
+        assert!(!ImagesViewState::is_managed_prepared_dataset_path(
+            &bare_prefix
+        ));
+        assert!(!ImagesViewState::is_managed_prepared_dataset_path(
+            user_dir.path()
+        ));
+    }
+
+    #[test]
+    fn changing_dataset_path_clears_managed_tracking_without_touching_user_folder() {
+        let user_a = tempfile::tempdir().expect("user A");
+        let user_b = tempfile::tempdir().expect("user B");
+        let mut state = ImagesViewState::default();
+        state.set_photos_for_training_dir(user_a.path().to_path_buf());
+        let managed = state
+            .create_managed_prepared_dataset_dir()
+            .expect("managed dir");
+
+        state.set_photos_for_training_dir(user_b.path().to_path_buf());
+        assert!(state.managed_prepared_dataset_dir.is_none());
+        assert_eq!(state.training.dataset_root, user_b.path());
+        assert_eq!(state.auto_dataset.input_dir, user_b.path());
+        assert!(user_a.path().exists() && user_b.path().exists());
+        let _ = std::fs::remove_dir_all(managed);
+    }
+
+    #[test]
+    fn trigger_token_derives_lowercase_ascii_slug_with_fallback() {
+        assert_eq!(
+            ImagesViewState::derive_trigger_token("Anna Portrait"),
+            "anna_portrait"
+        );
+        assert_eq!(
+            ImagesViewState::derive_trigger_token("  My Cool Model 2.0! "),
+            "my_cool_model_2_0"
+        );
+        assert_eq!(
+            ImagesViewState::derive_trigger_token("AnnaPortrait"),
+            "annaportrait"
+        );
+        assert_eq!(ImagesViewState::derive_trigger_token(""), "sks_subject");
+        assert_eq!(ImagesViewState::derive_trigger_token("   "), "sks_subject");
+        assert_eq!(ImagesViewState::derive_trigger_token("Анна"), "sks_subject");
+        assert_eq!(ImagesViewState::derive_trigger_token("!!!"), "sks_subject");
+    }
+
+    #[test]
+    fn dataset_has_captions_detects_sidecars_alongside_images() {
+        let dir = tempfile::tempdir().expect("dataset dir");
+        assert!(!ImagesViewState::dataset_has_captions(dir.path()));
+
+        std::fs::write(dir.path().join("1.png"), b"png").expect("write png");
+        assert!(
+            !ImagesViewState::dataset_has_captions(dir.path()),
+            "raw photos have no captions"
+        );
+
+        std::fs::write(dir.path().join("1.txt"), "sks_subject").expect("write caption");
+        assert!(ImagesViewState::dataset_has_captions(dir.path()));
+
+        let txt_only = tempfile::tempdir().expect("txt only dir");
+        std::fs::write(txt_only.path().join("1.txt"), "caption").expect("write txt");
+        assert!(!ImagesViewState::dataset_has_captions(txt_only.path()));
+        assert!(!ImagesViewState::dataset_has_captions(
+            &dir.path().join("missing")
+        ));
+    }
+
+    #[test]
+    fn normal_mode_preparation_uses_derived_trigger_and_768_while_expert_keeps_custom() {
+        let raw = tempfile::tempdir().expect("raw dir");
+        let mut state = ImagesViewState {
+            lora_name: "My Anna LoRA".into(),
+            ..Default::default()
+        };
+        state.auto_dataset.trigger_token = "custom_tok".into();
+        state.auto_dataset.resolution = 1024;
+        let managed = std::env::temp_dir().join("meais-prepared-dataset-test-cfg");
+
+        state.configure_managed_preparation(raw.path().to_path_buf(), managed.clone(), false);
+        assert_eq!(state.auto_dataset.trigger_token, "my_anna_lora");
+        assert_eq!(state.auto_dataset.resolution, 768);
+        assert_eq!(state.auto_dataset.output_dir, managed);
+        let config = state.build_auto_dataset_config().expect("valid config");
+        assert_eq!(config.trigger_token, "my_anna_lora");
+        assert_eq!(config.resolution, 768);
+        assert_eq!(config.input_dir, raw.path());
+
+        state.auto_dataset.trigger_token = "custom_tok".into();
+        state.auto_dataset.resolution = 1024;
+        state.configure_managed_preparation(raw.path().to_path_buf(), managed.clone(), true);
+        assert_eq!(state.auto_dataset.trigger_token, "custom_tok");
+        assert_eq!(state.auto_dataset.resolution, 1024);
+        assert_eq!(state.training.resolution, Some(1024));
+        assert_eq!(
+            state.managed_prepared_dataset_dir.as_deref(),
+            Some(managed.as_path())
+        );
     }
 }

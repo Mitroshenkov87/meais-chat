@@ -1265,7 +1265,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Style, character, trigger words or notes", "Стиль, персонаж, ключевые слова или заметки"),
     ("Text to image", "Из текста в изображение"),
     ("Train", "Обучить"),
-    ("e.g. Anna portrait", "Например, портрет Анны"),
+    ("Model name", "Название модели"),
     ("Generate images", "Генерация изображений"),
     ("Create images from text — quality and LoRA are ready by default", "Создавайте изображения по тексту — качество и LoRA уже настроены"),
     ("Optimal for your hardware", "Оптимальное под ваше железо"),
@@ -1340,6 +1340,16 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Editable captions", "Редактируемые описания"),
     ("Save caption", "Сохранить описание"),
     ("Saved", "Сохранено"),
+    ("Expert settings", "Расширенные настройки"),
+    ("Adult content context", "Контекст контента 18+"),
+    (
+        "Folder already contains captions — ready to train directly",
+        "Папка уже содержит описания — можно сразу обучать",
+    ),
+    (
+        "Folder will be filtered and captioned automatically",
+        "Папка будет автоматически отобрана и снабжена описаниями",
+    ),
 ];
 
 #[cfg(test)]

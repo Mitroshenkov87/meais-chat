@@ -388,6 +388,9 @@ impl JobRuntime {
                                     progress.set_step("Checkpoint saved");
                                     progress.complete(Instant::now());
                                 }
+                                state
+                                    .images
+                                    .cleanup_managed_prepared_dataset_after_training();
                                 state.success_toast("LoRA training completed");
                             }
                             Err(error) => {
@@ -1683,6 +1686,59 @@ mod tests {
     use crate::jobs::JobsState;
     use meais_chat_engine::CancellationToken;
     use meais_core::export::{ExportKind, ExportProjectRequest};
+
+    #[test]
+    fn lora_completion_deletes_only_managed_prepared_dataset_folder() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = AppState::new(meais_core::MeaisPaths::from_home(
+            directory.path().join("home"),
+        ));
+        let raw = directory.path().join("raw-photos");
+        std::fs::create_dir_all(&raw).expect("raw dir");
+        state.images.set_photos_for_training_dir(raw.clone());
+
+        let managed = state
+            .images
+            .create_managed_prepared_dataset_dir()
+            .expect("managed dir");
+        state.images.set_lora_studio_dataset_root(managed.clone());
+
+        let (sender, receiver) = mpsc::unbounded_channel();
+        sender
+            .send(LoraEvent::Finished(Ok(TrainingResult {
+                job_id: Uuid::new_v4(),
+                checkpoints: vec![directory.path().join("out.safetensors")],
+                previews: Vec::new(),
+                output: Value::Null,
+            })))
+            .expect("send result");
+
+        let mut jobs = JobRuntime {
+            lora: Some(ActiveJob {
+                receiver,
+                parameters: Value::Null,
+            }),
+            ..JobRuntime::default()
+        };
+        jobs.poll_lora(&mut state);
+
+        assert!(!managed.exists());
+        assert!(state.images.managed_prepared_dataset_dir.is_none());
+        assert_eq!(state.images.training.dataset_root, raw);
+        assert!(raw.exists());
+
+        let user_folder = directory.path().join("user-prepared");
+        std::fs::create_dir_all(&user_folder).expect("user folder");
+        state
+            .images
+            .set_photos_for_training_dir(user_folder.clone());
+        state.images.managed_prepared_dataset_dir = Some(user_folder.clone());
+        state
+            .images
+            .cleanup_managed_prepared_dataset_after_training();
+        assert!(user_folder.exists());
+        assert!(state.images.managed_prepared_dataset_dir.is_none());
+    }
 
     #[test]
     fn export_runtime_writes_an_archive_and_persistent_history() {

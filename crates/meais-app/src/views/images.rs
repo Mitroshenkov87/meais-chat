@@ -23,7 +23,7 @@ use crate::ui::{
     thumbnail_tile, training_dashboard, DropSelection, DropTarget, EmptyState, ThumbnailCache,
     ValidationRow, ValidationStatus,
 };
-use crate::views::{notice, path_editor};
+use crate::views::{native_pick_folder, notice, path_edit_row, path_editor};
 
 #[derive(Default)]
 pub struct LoraStudioOutput {
@@ -146,7 +146,9 @@ pub fn show_lora_studio(
     match state.lora_studio_tab {
         LoraStudioTab::Image => {
             state.ensure_lora_studio_storage(paths);
-            super::auto_dataset::show(ui, language, state, paths, runtime);
+            if let Some(job) = state.poll_personal_lora_training(paths) {
+                jobs.start_lora(job);
+            }
             let mut action = None;
             lora_studio(
                 ui,
@@ -170,7 +172,7 @@ pub fn show_lora_studio(
                         let notice =
                             drop_notice(language, &selection, t(language, "dataset folder"));
                         if let Some(path) = selection.path {
-                            state.set_lora_studio_dataset_root(path);
+                            state.set_photos_for_training_dir(path);
                             state.scan_lora_studio_dataset();
                         }
                         if let Some(outcome) = state.notice.take() {
@@ -181,8 +183,13 @@ pub fn show_lora_studio(
                     }
                     LoraStudioAction::InspectSource => state.inspect_training_source(),
                     LoraStudioAction::ValidateTraining => state.validate_training(),
+                    LoraStudioAction::PrepareDataset => {
+                        state.start_managed_dataset_preparation(paths, runtime, true);
+                    }
                     LoraStudioAction::StartTraining => {
-                        if let Some(job) = state.prepare_training_job_with_models(paths) {
+                        if let Some(job) =
+                            state.start_personal_lora_training(paths, runtime, manual_settings)
+                        {
                             jobs.start_lora(job);
                         }
                     }
@@ -669,7 +676,8 @@ fn base_lora_underlay(
             if ui
                 .checkbox(
                     &mut selected,
-                    t(language, "Use compact base NSFW LoRA underlay"),
+                    RichText::new(t(language, "Use compact base NSFW LoRA underlay"))
+                        .color(TEXT_PRIMARY),
                 )
                 .changed()
                 && !selected
@@ -824,7 +832,9 @@ fn lora_studio(
             ui.label(RichText::new(tr("Training mode")).color(TEXT_PRIMARY));
             let previous_mode = state.training.mode;
             ComboBox::from_id_salt("lora-training-mode")
-                .selected_text(t(language, state.training.mode.label()))
+                .selected_text(
+                    RichText::new(t(language, state.training.mode.label())).color(TEXT_PRIMARY),
+                )
                 .show_ui(ui, |ui| {
                     for mode in [
                         LoraTrainingMode::New,
@@ -840,7 +850,7 @@ fn lora_studio(
                         ui.selectable_value(
                             &mut state.training.mode,
                             mode,
-                            t(language, mode.label()),
+                            RichText::new(t(language, mode.label())).color(TEXT_PRIMARY),
                         );
                     }
                 });
@@ -849,19 +859,11 @@ fn lora_studio(
                 state.apply_lora_studio_quality(state.lora_studio_quality);
             }
         });
-        base_lora_underlay(
-            ui,
-            language,
-            state.training.nsfw_enabled,
-            &state.lora_library,
-            &mut state.training.base_lora_path,
-            &mut state.training.base_lora_scale,
-        );
 
         ui.label(RichText::new(tr("LoRA name")).strong().color(TEXT_PRIMARY));
         ui.add(
             TextEdit::singleline(&mut state.lora_name)
-                .hint_text(tr("e.g. Anna portrait"))
+                .hint_text(tr("Model name"))
                 .desired_width(f32::INFINITY),
         );
         ui.label(RichText::new(tr("Description / notes")).color(TEXT_PRIMARY));
@@ -905,77 +907,73 @@ fn lora_studio(
         ) {
             *action = Some(LoraStudioAction::DatasetDrop(selection));
         }
-        ui.horizontal_wrapped(|ui| {
-            if icon_text_button(ui, OrbIcon::Folder, tr("Choose dataset folder")).clicked() {
-                state.lora_studio_dataset_picker_open = !state.lora_studio_dataset_picker_open;
-            }
-            let has_dataset_path = !state.training.dataset_root.as_os_str().is_empty();
-            if ui
-                .add_enabled_ui(has_dataset_path, |ui| {
-                    icon_text_button(ui, OrbIcon::Scan, tr("Scan"))
-                })
-                .inner
-                .clicked()
-            {
-                *action = Some(LoraStudioAction::Scan);
-            }
-            if !state.training.dataset_root.as_os_str().is_empty() {
+        let mut folder_path = state.photos_input_dir();
+        let initial_folder = folder_path.clone();
+        let mut picked_folder = None;
+        let folder_response =
+            path_edit_row(ui, &mut folder_path, tr("Photos for training"), |ui| {
+                if ui.button(tr("Choose folder...")).clicked() {
+                    picked_folder = native_pick_folder(&initial_folder);
+                }
+            });
+        if let Some(dir) = picked_folder {
+            state.set_photos_for_training_dir(dir);
+        } else if folder_response.changed() {
+            state.set_photos_for_training_dir(folder_path);
+        }
+        if manual_settings && !state.photos_input_dir().as_os_str().is_empty() {
+            ui.label(
+                RichText::new(
+                    if ImagesViewState::dataset_has_captions(&state.photos_input_dir()) {
+                        tr("Folder already contains captions — ready to train directly")
+                    } else {
+                        tr("Folder will be filtered and captioned automatically")
+                    },
+                )
+                .small()
+                .color(TEXT_SECONDARY),
+            );
+        }
+
+        super::auto_dataset::show_preparation_status(ui, language, state, manual_settings);
+
+        if manual_settings {
+            ui.add_space(SPACE_2);
+            let custom_output = state.is_custom_lora_output(paths);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(short_folder_label(&state.training.dataset_root))
+                    RichText::new(if custom_output {
+                        tr("Custom LoRA folder")
+                    } else {
+                        tr("Saves to the standard LoRA library")
+                    })
+                    .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(short_folder_label(&state.training.output_directory))
                         .small()
                         .color(TEXT_SECONDARY),
                 );
-            }
-        });
-        if state.lora_studio_dataset_picker_open || manual_settings {
-            ui.label(RichText::new(tr("Dataset directory")).color(TEXT_SECONDARY));
-            let mut text = state.training.dataset_root.to_string_lossy().into_owned();
-            if ui
-                .add(TextEdit::singleline(&mut text).desired_width(f32::INFINITY))
-                .changed()
-            {
-                state.set_lora_studio_dataset_root(PathBuf::from(text.trim()));
-            }
-        }
-
-        ui.add_space(SPACE_2);
-        let custom_output = state.is_custom_lora_output(paths);
-        ui.horizontal_wrapped(|ui| {
+            });
+            ui.horizontal_wrapped(|ui| {
+                if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
+                    state.lora_studio_output_picker_open = !state.lora_studio_output_picker_open;
+                }
+                if custom_output
+                    && icon_text_button(ui, OrbIcon::Refresh, tr("Reset to default folder"))
+                        .clicked()
+                {
+                    state.reset_lora_output_to_default(paths);
+                }
+            });
+            ui.label(RichText::new(tr("Output directory")).color(TEXT_SECONDARY));
+            path_editor(ui, &mut state.training.output_directory);
             ui.label(
-                RichText::new(if custom_output {
-                    tr("Custom LoRA folder")
-                } else {
-                    tr("Saves to the standard LoRA library")
-                })
-                .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new(short_folder_label(&state.training.output_directory))
+                RichText::new(state.training.resolved_output_path().display().to_string())
+                    .monospace()
                     .small()
                     .color(TEXT_SECONDARY),
             );
-        });
-        ui.horizontal_wrapped(|ui| {
-            if icon_text_button(ui, OrbIcon::Folder, tr("Choose folder...")).clicked() {
-                state.lora_studio_output_picker_open = !state.lora_studio_output_picker_open;
-            }
-            if custom_output
-                && icon_text_button(ui, OrbIcon::Refresh, tr("Reset to default folder")).clicked()
-            {
-                state.reset_lora_output_to_default(paths);
-            }
-        });
-        if state.lora_studio_output_picker_open || manual_settings {
-            ui.label(RichText::new(tr("Output directory")).color(TEXT_SECONDARY));
-            path_editor(ui, &mut state.training.output_directory);
-            if manual_settings {
-                ui.label(
-                    RichText::new(state.training.resolved_output_path().display().to_string())
-                        .monospace()
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-            }
         }
 
         match state.training.mode {
@@ -1010,30 +1008,32 @@ fn lora_studio(
             }
         }
 
-        ui.add_space(SPACE_2);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr("Quality")).strong().color(TEXT_PRIMARY));
-            let previous = state.lora_studio_quality;
-            ComboBox::from_id_salt("lora-studio-quality")
-                .selected_text(t(language, state.lora_studio_quality.label()))
-                .show_ui(ui, |ui| {
-                    for preset in QualityPreset::ALL {
-                        ui.selectable_value(
-                            &mut state.lora_studio_quality,
-                            preset,
-                            t(language, preset.label()),
-                        );
-                    }
-                });
-            if state.lora_studio_quality != previous {
-                state.apply_lora_studio_quality(state.lora_studio_quality);
-            }
-        });
+        if manual_settings {
+            ui.add_space(SPACE_2);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Quality")).strong().color(TEXT_PRIMARY));
+                let previous = state.lora_studio_quality;
+                ComboBox::from_id_salt("lora-studio-quality")
+                    .selected_text(t(language, state.lora_studio_quality.label()))
+                    .show_ui(ui, |ui| {
+                        for preset in QualityPreset::ALL {
+                            ui.selectable_value(
+                                &mut state.lora_studio_quality,
+                                preset,
+                                t(language, preset.label()),
+                            );
+                        }
+                    });
+                if state.lora_studio_quality != previous {
+                    state.apply_lora_studio_quality(state.lora_studio_quality);
+                }
+            });
+        }
 
         state.sync_model_age_input();
         let show_model_age = manual_settings
             || state.training.mode == LoraTrainingMode::MakeUncensored
-            || state.training.adult_context.is_sexual();
+            || (state.training.nsfw_enabled && state.training.adult_context.is_sexual());
         if show_model_age {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(tr("Model age")).color(TEXT_PRIMARY));
@@ -1053,6 +1053,108 @@ fn lora_studio(
         }
 
         if manual_settings {
+            ui.add_space(SPACE_2);
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(tr("Expert settings"))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tr("Trigger token")).color(TEXT_PRIMARY));
+                    let trigger_hint = ImagesViewState::derive_trigger_token(&state.lora_name);
+                    ui.add(
+                        TextEdit::singleline(&mut state.auto_dataset.trigger_token)
+                            .hint_text(trigger_hint)
+                            .desired_width(220.0),
+                    );
+                    ui.label(RichText::new(tr("Resolution")).color(TEXT_PRIMARY));
+                    let selected_resolution = state.training.resolved_resolution();
+                    ComboBox::from_id_salt("lora-studio-resolution")
+                        .selected_text(format!("{selected_resolution} × {selected_resolution}"))
+                        .show_ui(ui, |ui| {
+                            for resolution in TRAINING_RESOLUTIONS {
+                                if ui
+                                    .selectable_label(
+                                        selected_resolution == resolution,
+                                        RichText::new(format!("{resolution} × {resolution}"))
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .clicked()
+                                {
+                                    state.training.resolution = Some(resolution);
+                                    state.auto_dataset.resolution = resolution;
+                                }
+                            }
+                        });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let can_prepare = !state.auto_dataset_running()
+                        && !state.photos_input_dir().as_os_str().is_empty();
+                    if ui
+                        .add_enabled(
+                            can_prepare,
+                            egui::Button::new(
+                                RichText::new(tr("Prepare Dataset"))
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        *action = Some(LoraStudioAction::PrepareDataset);
+                    }
+                    if !state.photos_input_dir().as_os_str().is_empty()
+                        && icon_text_button(ui, OrbIcon::Scan, tr("Scan")).clicked()
+                    {
+                        *action = Some(LoraStudioAction::Scan);
+                    }
+                });
+
+                if state.training.nsfw_enabled {
+                    ui.add_space(SPACE_2);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tr("Adult content context")).color(TEXT_PRIMARY));
+                        let selected_label = if state.training.adult_context.is_sexual() {
+                            tr("Restricted adult")
+                        } else {
+                            tr("General")
+                        };
+                        ComboBox::from_id_salt("lora-studio-adult-context")
+                            .selected_text(RichText::new(selected_label).color(TEXT_PRIMARY))
+                            .show_ui(ui, |ui| {
+                                for (context, label) in [
+                                    (AdultContext::General, tr("General")),
+                                    (AdultContext::Sexual, tr("Restricted adult")),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            state.training.adult_context == context,
+                                            RichText::new(label).color(TEXT_PRIMARY),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.training.adult_context = context;
+                                        state.training.content_rating = if context.is_sexual() {
+                                            meais_images::forge::ContentRating::Nsfw
+                                        } else {
+                                            meais_images::forge::ContentRating::Sfw
+                                        };
+                                    }
+                                }
+                            });
+                    });
+                    base_lora_underlay(
+                        ui,
+                        language,
+                        true,
+                        &state.lora_library,
+                        &mut state.training.base_lora_path,
+                        &mut state.training.base_lora_scale,
+                    );
+                }
+            });
+
             CollapsingHeader::new(tr("Advanced"))
                 .default_open(true)
                 .show(ui, |ui| {
@@ -1107,19 +1209,6 @@ fn lora_studio(
                                 .range(1..=1024),
                         );
                         ui.add(DragValue::new(&mut state.training.training_seed).prefix("Seed "));
-                        ui.label(RichText::new(tr("Resolution")).color(TEXT_PRIMARY));
-                        let selected_resolution = state.training.resolved_resolution();
-                        ComboBox::from_id_salt("lora-studio-training-resolution")
-                            .selected_text(format!("{selected_resolution} × {selected_resolution}"))
-                            .show_ui(ui, |ui| {
-                                for resolution in TRAINING_RESOLUTIONS {
-                                    ui.selectable_value(
-                                        &mut state.training.resolution,
-                                        Some(resolution),
-                                        format!("{resolution} × {resolution}"),
-                                    );
-                                }
-                            });
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(tr("Dataset")).color(TEXT_PRIMARY));
@@ -1190,9 +1279,12 @@ fn lora_studio(
                 .progress
                 .as_ref()
                 .is_some_and(|progress| progress.is_running());
+            let preparing = state.auto_dataset_running();
             let training_error = state.training_validation_error();
             let start_reason = if running {
                 Some(tr("LoRA training is already running").into())
+            } else if preparing {
+                Some(tr("Preparing dataset…").into())
             } else {
                 training_error
                     .as_deref()
@@ -1200,7 +1292,7 @@ fn lora_studio(
             };
             if action_with_disabled_reason(
                 ui,
-                !running && training_error.is_none(),
+                !running && !preparing && training_error.is_none(),
                 tr("Train"),
                 start_reason.as_deref(),
                 |ui| primary_action_button(ui, tr("Train")),
@@ -1211,16 +1303,18 @@ fn lora_studio(
             }
         });
 
-        ui.add_space(SPACE_2);
-        section_header(ui, tr("Validation checklist"), None);
-        lora_studio_checklist(
-            ui,
-            language,
-            &lora_studio_validation_rows(state),
-            manual_settings,
-        );
+        if manual_settings {
+            ui.add_space(SPACE_2);
+            section_header(ui, tr("Validation checklist"), None);
+            lora_studio_checklist(
+                ui,
+                language,
+                &lora_studio_validation_rows(state),
+                manual_settings,
+            );
+        }
 
-        if let Some(dataset) = &state.dataset {
+        if let Some(dataset) = state.dataset.as_ref().filter(|_| manual_settings) {
             ui.horizontal_wrapped(|ui| {
                 pill(ui, format!("{}: {}", tr("Images"), dataset.entries.len()));
                 if manual_settings {
@@ -1493,6 +1587,7 @@ enum LoraStudioAction {
     DatasetDrop(DropSelection),
     InspectSource,
     ValidateTraining,
+    PrepareDataset,
     StartTraining,
     LoadRecord,
     VerifySignature,
