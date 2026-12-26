@@ -209,6 +209,11 @@ pub struct ModelsViewState {
     pub verify_requested: Option<String>,
     pub license_gate: LicenseGate,
     pub notice: Option<String>,
+    pub trained_loras: crate::state::TrainedLoraLibrary,
+    pub trained_lora_delete: Option<String>,
+    pub trained_lora_export: Option<String>,
+    pub trained_lora_task: Option<BackgroundTask<Result<String, String>>>,
+    pub trained_lora_last_nsfw: Option<bool>,
     models_dir: PathBuf,
     verify_task: Option<BackgroundTask<(String, String)>>,
     bundled_download_tasks: Vec<(
@@ -242,9 +247,37 @@ impl ModelsViewState {
             verify_requested: None,
             license_gate: LicenseGate::default(),
             notice: catalog_error,
+            trained_loras: crate::state::TrainedLoraLibrary::default(),
+            trained_lora_delete: None,
+            trained_lora_export: None,
+            trained_lora_task: None,
+            trained_lora_last_nsfw: None,
             models_dir: paths.models().to_path_buf(),
             verify_task: None,
             bundled_download_tasks: Vec::new(),
+        }
+    }
+
+    pub fn poll_trained_lora_task(&mut self) {
+        let Some(outcome) = self.trained_lora_task.as_ref().map(|task| task.poll()) else {
+            return;
+        };
+        if matches!(outcome, TaskPoll::Pending) {
+            return;
+        }
+        self.trained_lora_task = None;
+        self.trained_lora_export = None;
+        match outcome {
+            TaskPoll::Ready(result) => {
+                self.notice = Some(match result {
+                    Ok(message) => message,
+                    Err(error) => error,
+                })
+            }
+            TaskPoll::Disconnected => {
+                self.notice = Some("The LoRA export stopped unexpectedly".into())
+            }
+            TaskPoll::Pending => unreachable!(),
         }
     }
 

@@ -470,6 +470,12 @@ impl JobRuntime {
             WorkerSupervisor::new(spec).with_gpu_lock(GpuLock::from_paths(&state.paths));
         let dataset_source = request.config.dataset_dir.clone();
         let prepare_target_fallback = request.output_dir.join("dataset");
+        let mdl_model_id = request
+            .output_dir
+            .strip_prefix(&models_root)
+            .expect("Voice output must be inside the managed model library")
+            .to_string_lossy()
+            .replace('\\', "/");
         let ui_language = state.settings.language;
         let voice_name = request.config.voice_name.clone();
         let base_model_id = request.config.base_model_id.clone();
@@ -479,7 +485,7 @@ impl JobRuntime {
             input: serde_json::json!({
                 "dataset": dataset_source,
                 "output_dir": request.output_dir,
-                "voice_id": voice_name,
+                "voice_id": mdl_model_id,
                 "voice_name": voice_name,
                 "models_dir": models_root.to_string_lossy().to_string(),
                 "base_model_id": base_model_id,
@@ -687,6 +693,10 @@ impl JobRuntime {
             finish_voice_error(state, "The voice training worker disconnected");
         }
         if finished || disconnected {
+            state
+                .models
+                .trained_loras
+                .refresh(&state.paths, state.settings.nsfw_enabled);
             record_history(
                 state,
                 "voice",
@@ -867,6 +877,15 @@ impl JobRuntime {
             }
         }
         if finished || disconnected {
+            if let Ok(job) =
+                DubbingJobState::load(parameters["checkpoint_path"].as_str().unwrap_or_default())
+            {
+                if let Err(error) =
+                    meais_dubbing::cleanup::cleanup_intermediate_audio_after_job(&job)
+                {
+                    state.error_toast(format!("Dub Studio temporary-file cleanup failed: {error}"));
+                }
+            }
             record_history(
                 state,
                 "dubbing",
@@ -1503,6 +1522,20 @@ impl JobRuntime {
         }
         for id in completed {
             self.downloads.remove(&id);
+        }
+        let active = state
+            .jobs
+            .downloads
+            .values()
+            .filter(|download| download.progress.is_running())
+            .map(|download| download.job.destination.clone())
+            .collect::<Vec<_>>();
+        if let Err(error) = meais_core::cleanup::cleanup_partial_downloads(
+            state.paths.models(),
+            &active,
+            meais_core::cleanup::DEFAULT_ORPHAN_AGE,
+        ) {
+            state.error_toast(format!("Download temporary-file cleanup failed: {error}"));
         }
     }
 }

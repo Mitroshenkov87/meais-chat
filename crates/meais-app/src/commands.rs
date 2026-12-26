@@ -497,7 +497,7 @@ impl AppState {
                 let parameters: crate::jobs::VoiceJobParameters = parse_job_parameters(&entry)?;
                 self.voices.config = parameters.config;
                 self.jobs
-                    .start_voice(self.voices.config.clone(), parameters.output_root)?;
+                    .start_voice(self.voices.config.clone(), &self.paths)?;
                 let id = self
                     .jobs
                     .voice
@@ -607,8 +607,10 @@ impl AppState {
             }
             AppAction::CancelLora => self.jobs.cancel_lora(),
             AppAction::StartVoice => {
-                let output = self.paths.state().join("voice-training");
-                if let Err(error) = self.jobs.start_voice(self.voices.config.clone(), output) {
+                if let Err(error) = self
+                    .jobs
+                    .start_voice(self.voices.config.clone(), &self.paths)
+                {
                     self.voices.error = Some(error);
                 }
             }

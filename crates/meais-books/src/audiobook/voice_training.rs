@@ -82,6 +82,10 @@ pub struct VoiceTrainingConfig {
     pub tempo_tags: bool,
 }
 
+pub fn adapter_dir(output_dir: &Path) -> PathBuf {
+    output_dir.to_path_buf()
+}
+
 impl Default for VoiceTrainingConfig {
     fn default() -> Self {
         Self {

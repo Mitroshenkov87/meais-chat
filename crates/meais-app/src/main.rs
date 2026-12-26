@@ -22,6 +22,7 @@ fn main() -> eframe::Result<()> {
         .with_target(false)
         .try_init()
         .ok();
+    meais_core::cleanup::spawn_orphan_sweep();
 
     let paths = MeaisPaths::resolve().unwrap_or_else(|error| {
         eprintln!("Unable to resolve MEAIS paths: {error}");

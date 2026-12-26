@@ -38,6 +38,7 @@ pub struct MeaisApp {
     last_active_tab: StudioTab,
     tab_fade: Fade,
     overlay_fade: OverlayFade<Overlay>,
+    last_overlay: Option<Overlay>,
     control_receiver: Receiver<PendingControl>,
     _control_server: ControlServer,
 }
@@ -97,6 +98,7 @@ impl MeaisApp {
             last_active_tab,
             tab_fade: Fade::finished(now, TAB_CHANGE),
             overlay_fade: OverlayFade::new(now),
+            last_overlay: None,
             control_receiver,
             _control_server: control_server,
         })
@@ -352,7 +354,9 @@ impl MeaisApp {
                 );
             });
         if self.state.settings.nsfw_enabled != nsfw_enabled {
-            self.state.images.set_nsfw_enabled(nsfw_enabled);
+            self.state
+                .images
+                .set_nsfw_enabled(self.state.settings.nsfw_enabled);
         }
         if self.state.right_panel.hf_needs_repaint() {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -639,6 +643,18 @@ impl MeaisApp {
             Overlay::Models | Overlay::JobLog | Overlay::Settings | Overlay::About => {}
         }
         let language = self.state.settings.language;
+        if overlay == Overlay::Models
+            && (self.last_overlay != Some(Overlay::Models)
+                || self.state.models.trained_lora_last_nsfw
+                    != Some(self.state.settings.nsfw_enabled))
+        {
+            self.state
+                .models
+                .trained_loras
+                .refresh(&self.state.paths, self.state.settings.nsfw_enabled);
+            self.state.models.trained_lora_last_nsfw = Some(self.state.settings.nsfw_enabled);
+        }
+        self.last_overlay = Some(overlay);
         let mut open = true;
         let title = match overlay {
             Overlay::Models => t(language, "Model Manager"),
@@ -682,6 +698,7 @@ impl MeaisApp {
                         &mut self.state,
                         reduced_motion,
                         manual_settings,
+                        &self.runtime,
                     ),
                     Overlay::JobLog => views::job_log::show(ui, &mut self.state),
                     Overlay::Settings => {

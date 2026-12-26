@@ -3,6 +3,7 @@ mod books;
 mod chat;
 mod lora_studio;
 mod models;
+mod trained_loras;
 mod viewer;
 
 #[cfg(test)]
@@ -19,4 +20,5 @@ pub use lora_studio::{
     LoraMergeEntryState, LoraMergeState, LoraStudioTab, VoiceTrainingState,
 };
 pub use models::{AutomaticTask, ModelsViewState, RightPanelViewState};
+pub use trained_loras::{TrainedLoraEntry, TrainedLoraKind, TrainedLoraLibrary};
 pub use viewer::ViewerViewState;

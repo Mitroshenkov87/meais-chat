@@ -1035,8 +1035,7 @@ fn start_voice_training(state: &mut AppState, name: &str) -> Result<Value, Strin
     let config = state.voices.config.clone();
     let needs_preparation =
         dataset_needs_preparation(&config.dataset_dir) || config.dataset_dir.is_file();
-    let output_root = state.paths.state().join("voice-training");
-    if let Err(error) = state.jobs.start_voice(config.clone(), output_root) {
+    if let Err(error) = state.jobs.start_voice(config.clone(), &state.paths) {
         return fail_with_voice_error(state, error);
     }
     state.voices.error = None;

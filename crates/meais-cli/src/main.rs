@@ -79,6 +79,7 @@ async fn main() {
         .with_target(false)
         .try_init()
         .ok();
+    meais_core::cleanup::spawn_orphan_sweep();
 
     let cli = Cli::parse();
     let json = cli.json;
