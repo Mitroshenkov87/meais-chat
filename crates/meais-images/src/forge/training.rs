@@ -1172,7 +1172,10 @@ mod tests {
         let serialized = serde_json::to_value(&config).expect("serialize opt-out");
         assert_eq!(serialized["use_base_lora"], false);
         assert_eq!(
-            config.worker_request().expect("opt-out worker request").input["use_base_lora"],
+            config
+                .worker_request()
+                .expect("opt-out worker request")
+                .input["use_base_lora"],
             false
         );
         let round_trip: LoraTrainingConfig =
