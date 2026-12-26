@@ -568,7 +568,16 @@ impl ChatViewState {
                     request.preset,
                     None,
                 );
-                self.queue_append(store, request.session_id.clone(), message);
+                let queued = self.queue_append(store, request.session_id.clone(), message);
+                if !queued
+                    || !self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.metadata.id == request.session_id)
+                {
+                    self.select(store, &request.session_id);
+                    self.refresh(store);
+                }
             }
             Ok(_) => {
                 self.notice = Some("The local model returned an empty response".into());

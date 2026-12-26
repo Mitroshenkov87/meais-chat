@@ -185,10 +185,13 @@ struct AppendWriter {
     worker: std::sync::Mutex<Option<thread::JoinHandle<()>>>,
 }
 
-struct AppendJob {
-    session_id: String,
-    message: StoredMessage,
-    result: Sender<Result<StoredMessage>>,
+enum AppendJob {
+    Append {
+        session_id: String,
+        message: StoredMessage,
+        result: Sender<Result<StoredMessage>>,
+    },
+    Flush(Sender<()>),
 }
 
 impl AppendWriter {
@@ -202,8 +205,19 @@ impl AppendWriter {
                     appends: None,
                 };
                 while let Ok(job) = receiver.recv() {
-                    let result = store.append_message(&job.session_id, job.message);
-                    let _ = job.result.send(result);
+                    match job {
+                        AppendJob::Append {
+                            session_id,
+                            message,
+                            result,
+                        } => {
+                            let append_result = store.append_message(&session_id, message);
+                            let _ = result.send(append_result);
+                        }
+                        AppendJob::Flush(result) => {
+                            let _ = result.send(());
+                        }
+                    }
                 }
             })
             .expect("start chat persistence worker");
@@ -255,13 +269,32 @@ impl ChatStore {
             .and_then(|appends| appends.sender.lock().ok())
             .and_then(|sender| sender.as_ref().cloned())
             .ok_or_else(|| ChatEngineError::Store("chat persistence is shut down".into()))?
-            .send(AppendJob {
+            .send(AppendJob::Append {
                 session_id: session_id.into(),
                 message,
                 result,
             })
             .map_err(|_| ChatEngineError::Store("chat persistence is shut down".into()))?;
         Ok(receiver)
+    }
+
+    /// Wait until appends queued before this call have finished on disk.
+    fn flush_pending_appends(&self) -> Result<()> {
+        let Some(appends) = self.appends.as_ref() else {
+            return Ok(());
+        };
+        let (result, receiver) = mpsc::channel();
+        appends
+            .sender
+            .lock()
+            .ok()
+            .and_then(|sender| sender.as_ref().cloned())
+            .ok_or_else(|| ChatEngineError::Store("chat persistence is shut down".into()))?
+            .send(AppendJob::Flush(result))
+            .map_err(|_| ChatEngineError::Store("chat persistence is shut down".into()))?;
+        receiver
+            .recv()
+            .map_err(|_| ChatEngineError::Store("chat persistence worker stopped".into()))
     }
 
     pub fn root(&self) -> &Path {
@@ -317,6 +350,7 @@ impl ChatStore {
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionMetadata>> {
+        self.flush_pending_appends()?;
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -348,6 +382,7 @@ impl ChatStore {
     }
 
     pub fn load_session(&self, session_id: &str) -> Result<StoredSession> {
+        self.flush_pending_appends()?;
         let directory = self.session_dir(session_id)?;
         let metadata: SessionMetadata = read_json(&directory.join(SESSION_FILE))?;
         if metadata.id != session_id {
@@ -685,6 +720,21 @@ mod tests {
             .load_session(&metadata.id)
             .expect("valid legacy append");
         assert_eq!(loaded.messages.len(), 2);
+    }
+
+    #[test]
+    fn reads_wait_for_previously_queued_appends() {
+        let (_directory, store, metadata) = store();
+        let message = StoredMessage::new(ChatRole::User, "hello", None);
+        let _receiver = store
+            .append_message_deferred(&metadata.id, message.clone())
+            .expect("queue message");
+
+        let loaded = store.load_session(&metadata.id).expect("persisted session");
+        assert_eq!(loaded.messages, [message.clone()]);
+        assert_eq!(loaded.metadata.active_leaf_id, Some(message.id.clone()));
+        let sessions = store.list_sessions().expect("session list");
+        assert_eq!(sessions[0].active_leaf_id, Some(message.id));
     }
 
     #[test]
