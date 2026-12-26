@@ -1,6 +1,7 @@
 pub mod auto_dataset;
 pub mod caption;
 pub mod catalog;
+pub mod cleanup;
 pub mod crops;
 pub mod dataset;
 pub mod export;
@@ -24,6 +25,10 @@ pub use catalog::{
     z_image_turbo_nsfw_base_lora_preset, CompactLoraPreset, ContentRating,
     Z_IMAGE_TURBO_NSFW_BASE_LORA_PRESET,
 };
+pub use cleanup::{
+    is_managed_temp_dir, is_managed_temp_dir_name, remove_managed_temp_dir,
+    remove_managed_temp_dir_in_temp, MANAGED_LORA_TEMP_PREFIXES,
+};
 pub use crops::{
     image_id, import_photo, prepare_dataset, prepare_dataset_with_hints, prepared_path, probe_webp,
     CropKind, FaceHint, ImportedPhoto, PhotoSource, PrepareReport, PreparedCrop, PreparedFormat,
@@ -32,8 +37,10 @@ pub use crops::{
 pub use dataset::{scan_dataset, DatasetEntry, DatasetManifest, DatasetMode, TechnicalIssue};
 pub use export::{export_lora, LoraExport, LoraExportManifest, LoraExportProject};
 pub use library::{
-    discover_lora_library, manifest_path_for_lora, sanitize_model_id, standard_lora_dir,
-    standard_lora_dir_for, LoraLibraryEntry, LoraManifest,
+    discover_lora_library, manifest_path_for_lora, merged_lora_stem, rating_sidecar_path_for_lora,
+    register_merged_lora, sanitize_model_id, standard_lora_dir, standard_lora_dir_for,
+    unique_lora_path, write_lora_rating_sidecar, LoraLibraryEntry, LoraManifest,
+    LORA_MANIFEST_SCHEMA,
 };
 pub use likeness::{
     evaluate_checkpoints, CheckpointEvaluation, CheckpointQualityReport, EvaluationVariant,

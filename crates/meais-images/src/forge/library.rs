@@ -6,8 +6,12 @@ use chrono::{DateTime, Utc};
 use meais_core::mdl::{ModelKind, ModelStore};
 use meais_core::MeaisPaths;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use walkdir::WalkDir;
 
+use crate::canvas::spec::DEFAULT_BASE_MODEL_ID;
+use crate::forge::catalog::{lora_content_rating, ContentRating};
+use crate::forge::merge::{LoraMergeConfig, LoraMergeInput};
 use crate::forge::training::LoraTrainingConfig;
 use crate::{ImagesError, Result};
 
@@ -25,6 +29,8 @@ pub struct LoraManifest {
     pub rank: u32,
     pub training_seed: u64,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub content_rating: ContentRating,
 }
 
 impl LoraManifest {
@@ -44,12 +50,12 @@ impl LoraManifest {
             rank: config.rank,
             training_seed: config.training_seed,
             created_at: Utc::now(),
+            content_rating: config.content_rating,
         }
     }
 
-    pub fn write_for_config(config: &LoraTrainingConfig) -> Result<PathBuf> {
-        let manifest = Self::from_config(config);
-        let output_dir = manifest
+    pub fn write(&self) -> Result<PathBuf> {
+        let output_dir = self
             .lora_file
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -57,11 +63,15 @@ impl LoraManifest {
         fs::create_dir_all(output_dir).map_err(|error| {
             ImagesError::io(format!("creating {}", output_dir.display()), error)
         })?;
-        let path = manifest_path_for_lora(&manifest.lora_file);
-        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        let path = manifest_path_for_lora(&self.lora_file);
+        let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(&path, bytes)
             .map_err(|error| ImagesError::io(format!("writing {}", path.display()), error))?;
         Ok(path)
+    }
+
+    pub fn write_for_config(config: &LoraTrainingConfig) -> Result<PathBuf> {
+        Self::from_config(config).write()
     }
 
     pub fn read_for_lora(lora_path: impl AsRef<Path>) -> Option<Self> {
@@ -94,6 +104,164 @@ pub fn standard_lora_dir() -> PathBuf {
     MeaisPaths::resolve()
         .map(|paths| standard_lora_dir_for(&paths))
         .unwrap_or_else(|_| PathBuf::from("loras"))
+}
+
+pub fn rating_sidecar_path_for_lora(lora_path: impl AsRef<Path>) -> PathBuf {
+    let lora_path = lora_path.as_ref();
+    PathBuf::from(format!("{}.meais-model.json", lora_path.display()))
+}
+
+pub fn write_lora_rating_sidecar(
+    lora_path: impl AsRef<Path>,
+    rating: ContentRating,
+    name: &str,
+) -> Result<PathBuf> {
+    let lora_path = lora_path.as_ref();
+    let path = rating_sidecar_path_for_lora(lora_path);
+    let file_name = lora_path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut descriptor = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let object = descriptor.as_object_mut().expect("descriptor object");
+    if let Some(existing_files) = object.get("files").and_then(Value::as_array) {
+        if !existing_files.is_empty()
+            && !existing_files.iter().any(|entry| {
+                entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|listed| listed == file_name)
+            })
+        {
+            return Ok(path);
+        }
+    }
+    object.insert("schema".into(), json!("meais-model/1"));
+    object.entry("id").or_insert_with(|| {
+        let stem = lora_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "lora".into());
+        json!(sanitize_model_id(if name.trim().is_empty() {
+            &stem
+        } else {
+            name.trim()
+        }))
+    });
+    if !name.trim().is_empty() {
+        object.insert("name".into(), json!(name.trim()));
+    }
+    object.entry("version").or_insert_with(|| json!("1"));
+    object.insert("kind".into(), json!("lora"));
+    object
+        .entry("license")
+        .or_insert_with(|| json!({"spdx": "Apache-2.0"}));
+    object.insert("files".into(), json!([{"path": file_name}]));
+
+    let mut tags: Vec<Value> = object
+        .get("tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tag| {
+            tag.as_str().is_none_or(|tag| {
+                !tag.trim().eq_ignore_ascii_case("sfw") && !tag.trim().eq_ignore_ascii_case("nsfw")
+            })
+        })
+        .cloned()
+        .collect();
+    tags.push(json!(rating.as_str()));
+    object.insert("tags".into(), Value::Array(tags));
+
+    let mut metadata = object
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    metadata.insert("content_rating".into(), json!(rating.as_str()));
+    object.insert("metadata".into(), Value::Object(metadata));
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| ImagesError::io(format!("creating {}", parent.display()), error))?;
+    }
+    let bytes = serde_json::to_vec_pretty(&descriptor)?;
+    fs::write(&path, bytes)
+        .map_err(|error| ImagesError::io(format!("writing {}", path.display()), error))?;
+    Ok(path)
+}
+
+pub fn merged_lora_stem(name: Option<&str>, loras: &[LoraMergeInput]) -> String {
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        return sanitize_model_id(name);
+    }
+    if let Some(stem) = loras
+        .first()
+        .and_then(|input| input.path.file_stem())
+        .map(|stem| stem.to_string_lossy())
+        .filter(|stem| !stem.trim().is_empty())
+    {
+        return sanitize_model_id(&stem);
+    }
+    "merged-lora".to_owned()
+}
+
+pub fn unique_lora_path(dir: &Path, stem: &str) -> PathBuf {
+    let base = sanitize_model_id(stem);
+    let mut candidate = dir.join(format!("{base}.safetensors"));
+    let mut suffix = 2u32;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        candidate = dir.join(format!("{base}-{suffix}.safetensors"));
+        suffix = suffix.saturating_add(1);
+    }
+    candidate
+}
+
+pub fn register_merged_lora(
+    output_path: impl AsRef<Path>,
+    config: &LoraMergeConfig,
+    base_model_id: Option<&str>,
+) -> Result<(PathBuf, PathBuf)> {
+    let output_path = output_path.as_ref();
+    let rating = lora_content_rating(output_path);
+    let fallback_stem = output_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "merged-lora".into());
+    let name = config
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&fallback_stem)
+        .to_owned();
+    let manifest = LoraManifest {
+        schema: LORA_MANIFEST_SCHEMA.into(),
+        name: name.clone(),
+        description: String::new(),
+        lora_file: output_path.to_path_buf(),
+        base_model_id: base_model_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_BASE_MODEL_ID)
+            .to_owned(),
+        steps: 0,
+        rank: config.rank,
+        training_seed: 0,
+        created_at: Utc::now(),
+        content_rating: rating,
+    };
+    let manifest_path = manifest.write()?;
+    let sidecar_path = write_lora_rating_sidecar(output_path, rating, &name)?;
+    Ok((manifest_path, sidecar_path))
 }
 
 pub fn sanitize_model_id(raw: &str) -> String {
@@ -296,5 +464,90 @@ mod tests {
         assert_eq!(sanitize_model_id("Портрет: Анна"), "lora");
         assert_eq!(sanitize_model_id("Anna's LoRA v2"), "anna-s-lora-v2");
         assert!(meais_core::mdl::types::validate_model_id(&sanitize_model_id("Портрет")).is_ok());
+    }
+
+    #[test]
+    fn rating_sidecar_uses_catalog_conventions_and_preserves_tags() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let lora = directory.path().join("portrait.safetensors");
+        fs::write(&lora, b"weights").expect("lora stub");
+        let sidecar =
+            write_lora_rating_sidecar(&lora, ContentRating::Nsfw, "Portrait").expect("sidecar");
+        assert_eq!(lora_content_rating(&lora), ContentRating::Nsfw);
+        let value: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(value["files"][0]["path"], "portrait.safetensors");
+        assert_eq!(value["metadata"]["content_rating"], "nsfw");
+        assert!(value["tags"].as_array().unwrap().contains(&json!("nsfw")));
+
+        write_lora_rating_sidecar(&lora, ContentRating::Sfw, "Portrait").expect("update sidecar");
+        assert_eq!(lora_content_rating(&lora), ContentRating::Sfw);
+        let updated: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        let tags = updated["tags"].as_array().unwrap();
+        assert!(tags.contains(&json!("sfw")));
+        assert!(!tags.contains(&json!("nsfw")));
+    }
+
+    #[test]
+    fn merged_names_derive_from_name_or_input_and_avoid_collisions() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let inputs = vec![
+            LoraMergeInput::new(directory.path().join("Style A.safetensors"), 1.0),
+            LoraMergeInput::new(directory.path().join("b.safetensors"), 1.0),
+        ];
+        assert_eq!(merged_lora_stem(Some("My Merge"), &inputs), "my-merge");
+        assert_eq!(merged_lora_stem(None, &inputs), "style-a");
+        assert_eq!(merged_lora_stem(Some("  "), &inputs), "style-a");
+        assert_eq!(merged_lora_stem(None, &[]), "merged-lora");
+
+        let first = unique_lora_path(directory.path(), "my-merge");
+        assert_eq!(
+            first.file_name().unwrap().to_string_lossy(),
+            "my-merge.safetensors"
+        );
+        fs::write(&first, b"existing").expect("existing lora");
+        let second = unique_lora_path(directory.path(), "my-merge");
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "my-merge-2.safetensors"
+        );
+        fs::write(&second, b"existing 2").expect("second lora");
+        let third = unique_lora_path(directory.path(), "my-merge");
+        assert_eq!(
+            third.file_name().unwrap().to_string_lossy(),
+            "my-merge-3.safetensors"
+        );
+
+        fs::write(&third, b"").expect("merged output");
+        let config = LoraMergeConfig {
+            loras: inputs,
+            output_path: third.clone(),
+            rank: 16,
+            name: Some("My Merge".into()),
+            content_rating: crate::forge::merge::LoraMergeContentRating::Nsfw,
+            ..Default::default()
+        };
+        write_lora_rating_sidecar(&third, ContentRating::Nsfw, "My Merge").expect("rating sidecar");
+        let (manifest_path, sidecar_path) =
+            register_merged_lora(&third, &config, Some("z-image-turbo-bf16-16gb"))
+                .expect("register merged");
+        assert_eq!(manifest_path, manifest_path_for_lora(&third));
+        assert!(sidecar_path.is_file());
+        let manifest = LoraManifest::read_for_lora(&third).expect("manifest");
+        assert_eq!(manifest.name, "My Merge");
+        assert_eq!(manifest.rank, 16);
+        assert_eq!(manifest.content_rating, ContentRating::Nsfw);
+
+        let models_dir = directory.path().join("models");
+        let library_dir = models_dir.join("loras");
+        fs::create_dir_all(&library_dir).expect("library dir");
+        let lib_lora = library_dir.join("lib.safetensors");
+        fs::write(&lib_lora, b"weights").expect("lib lora");
+        write_lora_rating_sidecar(&lib_lora, ContentRating::Sfw, "Lib LoRA").expect("lib sidecar");
+        let mut lib_config = LoraTrainingConfig::new(directory.path(), &library_dir);
+        lib_config.lora_name = "Lib LoRA".into();
+        lib_config.output_path = lib_lora.clone();
+        LoraManifest::write_for_config(&lib_config).expect("lib manifest");
+        let entries = discover_lora_library(&models_dir, &[]);
+        assert!(entries.iter().any(|entry| entry.name == "Lib LoRA"));
     }
 }

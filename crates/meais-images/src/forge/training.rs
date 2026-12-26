@@ -208,6 +208,8 @@ pub struct LoraTrainingConfig {
     pub lora_name: String,
     #[serde(default)]
     pub lora_description: String,
+    #[serde(default)]
+    pub cleanup_intermediates: bool,
 }
 
 impl Default for LoraTrainingConfig {
@@ -242,6 +244,7 @@ impl Default for LoraTrainingConfig {
             content_rating: crate::forge::ContentRating::Sfw,
             lora_name: String::new(),
             lora_description: String::new(),
+            cleanup_intermediates: false,
         }
     }
 }

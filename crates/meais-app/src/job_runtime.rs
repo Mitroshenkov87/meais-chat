@@ -375,11 +375,27 @@ impl JobRuntime {
                                     result.previews.clone(),
                                     &result.output,
                                 );
-                                state.images.lora_file_path = result
-                                    .checkpoints
-                                    .first()
+                                let final_checkpoint = result
+                                    .output
+                                    .get("checkpoint_path")
+                                    .and_then(Value::as_str)
+                                    .map(PathBuf::from)
+                                    .or_else(|| result.checkpoints.first().cloned());
+                                state.images.lora_file_path = final_checkpoint
+                                    .as_ref()
                                     .map(|path| path.to_string_lossy().into_owned())
                                     .unwrap_or_default();
+                                if let Some(lora_path) = final_checkpoint.as_ref() {
+                                    let rating =
+                                        meais_images::forge::lora_content_rating(lora_path);
+                                    if let Some(mut manifest) =
+                                        meais_images::forge::LoraManifest::read_for_lora(lora_path)
+                                    {
+                                        manifest.content_rating = rating;
+                                        let _ = manifest.write();
+                                    }
+                                }
+                                state.images.reload_lora_library();
                                 state.images.notice = Some(format!(
                                     "LoRA training completed · {} checkpoint(s)",
                                     result.checkpoints.len()
@@ -388,9 +404,6 @@ impl JobRuntime {
                                     progress.set_step("Checkpoint saved");
                                     progress.complete(Instant::now());
                                 }
-                                state
-                                    .images
-                                    .cleanup_managed_prepared_dataset_after_training();
                                 state.success_toast("LoRA training completed");
                             }
                             Err(error) => {
@@ -420,6 +433,9 @@ impl JobRuntime {
             );
         }
         if finished || disconnected {
+            state
+                .images
+                .cleanup_managed_prepared_dataset_after_training();
             record_history(
                 state,
                 "lora",
@@ -1738,6 +1754,66 @@ mod tests {
             .cleanup_managed_prepared_dataset_after_training();
         assert!(user_folder.exists());
         assert!(state.images.managed_prepared_dataset_dir.is_none());
+    }
+
+    #[test]
+    fn lora_failure_cancel_and_disconnect_clean_managed_temp_but_keep_unmanaged() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for outcome in 0..3 {
+            let mut state = AppState::new(meais_core::MeaisPaths::from_home(
+                directory.path().join(format!("home-{outcome}")),
+            ));
+            let raw = directory.path().join(format!("raw-photos-{outcome}"));
+            std::fs::create_dir_all(&raw).expect("raw dir");
+            state.images.set_photos_for_training_dir(raw.clone());
+
+            let managed = state
+                .images
+                .create_managed_prepared_dataset_dir()
+                .expect("managed dir");
+            state.images.set_lora_studio_dataset_root(managed.clone());
+
+            let user_unmanaged = std::env::temp_dir().join(format!(
+                "user-unmanaged-lora-{}-{outcome}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&user_unmanaged).expect("unmanaged user folder");
+            state.images.training.dataset_root = raw.clone();
+
+            let (sender, receiver) = mpsc::unbounded_channel();
+            match outcome {
+                0 => {
+                    sender
+                        .send(LoraEvent::Finished(Err(
+                            "training failed: CUDA OOM".to_owned()
+                        )))
+                        .expect("send failure");
+                }
+                1 => {
+                    sender
+                        .send(LoraEvent::Finished(Err("cancelled".to_owned())))
+                        .expect("send cancel");
+                }
+                _ => drop(sender),
+            }
+
+            let mut jobs = JobRuntime {
+                lora: Some(ActiveJob {
+                    receiver,
+                    parameters: Value::Null,
+                }),
+                ..JobRuntime::default()
+            };
+            jobs.poll_lora(&mut state);
+
+            assert!(!managed.exists(), "managed temp cleaned on terminal path");
+            assert!(state.images.managed_prepared_dataset_dir.is_none());
+            assert!(state.images.training.dataset_root != managed);
+            assert!(raw.exists(), "user photos folder untouched");
+            assert!(user_unmanaged.exists(), "unmanaged folder untouched");
+            assert!(jobs.lora.is_none());
+            let _ = std::fs::remove_dir_all(&user_unmanaged);
+        }
     }
 
     #[test]

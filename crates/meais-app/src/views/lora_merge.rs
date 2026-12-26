@@ -4,7 +4,11 @@ use egui::{ComboBox, DragValue, RichText, ScrollArea, TextEdit};
 use meais_core::worker::{
     WorkerEnvelope, WorkerEvent, WorkerExitCode, WorkerMessage, WorkerSupervisor,
 };
-use meais_images::forge::{LoraMergeConfig, LoraMergeContentRating, LoraMergeInput};
+use meais_core::MeaisPaths;
+use meais_images::forge::{
+    merged_lora_stem, register_merged_lora, standard_lora_dir_for, unique_lora_path,
+    LoraMergeConfig, LoraMergeContentRating, LoraMergeInput,
+};
 use tokio::runtime::Runtime;
 
 use crate::i18n::{t, Language};
@@ -21,6 +25,7 @@ pub fn show(
     ui: &mut egui::Ui,
     language: Language,
     images: &mut ImagesViewState,
+    paths: &MeaisPaths,
 ) -> Option<MergeAction> {
     let mut action = None;
     show_card(ui, |ui| {
@@ -129,11 +134,6 @@ pub fn show(
             ui.label(t(language, "Name (optional)"));
             ui.add(TextEdit::singleline(&mut images.merge.name).desired_width(180.0));
         });
-        ui.add(
-            TextEdit::singleline(&mut images.merge.output_path)
-                .hint_text(t(language, "Merged output .safetensors"))
-                .desired_width(f32::INFINITY),
-        );
         ComboBox::from_id_salt("merge-content-rating")
             .selected_text(images.merge.content_rating.as_str())
             .show_ui(ui, |ui| {
@@ -167,7 +167,7 @@ pub fn show(
                 ui.label(t(language, "Merging locally…"));
             }
         });
-        if let Err(error) = config(&images.merge)
+        if let Err(error) = config(&images.merge, paths)
             .and_then(|config| config.worker_request().map_err(|error| error.to_string()))
         {
             ui.label(RichText::new(error).small().color(ERROR));
@@ -185,8 +185,13 @@ pub fn show(
     action
 }
 
-pub fn run_action(action: MergeAction, images: &mut ImagesViewState, runtime: &Runtime) {
-    let config = match config(&images.merge) {
+pub fn run_action(
+    action: MergeAction,
+    images: &mut ImagesViewState,
+    paths: &MeaisPaths,
+    runtime: &Runtime,
+) {
+    let config = match config(&images.merge, paths) {
         Ok(config) => config,
         Err(error) => {
             images.notice = Some(error);
@@ -207,6 +212,7 @@ pub fn run_action(action: MergeAction, images: &mut ImagesViewState, runtime: &R
         images.notice = Some("Merge plan validated; no files were changed".into());
         return;
     }
+    images.merge.output_path = config.output_path.to_string_lossy().into_owned();
     images.merge.task = Some(crate::state::BackgroundTask::from_runtime(
         runtime,
         execute(config),
@@ -226,14 +232,42 @@ pub fn poll(images: &mut ImagesViewState) {
         }
         TaskPoll::Ready(Ok(result)) => {
             images.merge.task = None;
-            images.notice = Some(format!(
-                "LoRA merge complete: {}",
-                result
-                    .output
-                    .get("output_path")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(&images.merge.output_path)
-            ));
+            let output_path = result
+                .output
+                .get("output_path")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(images.merge.output_path.trim()));
+            let merge_config = LoraMergeConfig {
+                loras: images
+                    .merge
+                    .inputs
+                    .iter()
+                    .filter(|input| !input.path.trim().is_empty())
+                    .map(|input| LoraMergeInput::new(input.path.trim(), input.weight))
+                    .collect(),
+                output_path: output_path.clone(),
+                rank: images.merge.rank,
+                alpha: images.merge.alpha.trim().parse::<u32>().ok(),
+                name: (!images.merge.name.trim().is_empty())
+                    .then(|| images.merge.name.trim().to_owned()),
+                content_rating: images.merge.content_rating,
+            };
+            let base_model_id = result
+                .output
+                .get("base_model_id")
+                .and_then(|value| value.as_str());
+            match register_merged_lora(&output_path, &merge_config, base_model_id) {
+                Ok(_) => {
+                    images.notice = Some(format!("LoRA merge complete: {}", output_path.display()));
+                }
+                Err(error) => {
+                    images.notice = Some(format!(
+                        "LoRA merge complete: {} (metadata warning: {error})",
+                        output_path.display()
+                    ));
+                }
+            }
             images.reload_lora_library();
         }
         TaskPoll::Ready(Err(error)) => {
@@ -243,7 +277,7 @@ pub fn poll(images: &mut ImagesViewState) {
     }
 }
 
-fn config(state: &LoraMergeState) -> Result<LoraMergeConfig, String> {
+fn config(state: &LoraMergeState, paths: &MeaisPaths) -> Result<LoraMergeConfig, String> {
     let alpha = if state.alpha.trim().is_empty() {
         None
     } else {
@@ -255,22 +289,28 @@ fn config(state: &LoraMergeState) -> Result<LoraMergeConfig, String> {
                 .map_err(|error| format!("Alpha must be a positive integer: {error}"))?,
         )
     };
-    let output_path = if state.output_path.trim().is_empty() {
-        meais_images::forge::standard_lora_dir().join("merged-lora.safetensors")
-    } else {
-        PathBuf::from(state.output_path.trim())
-    };
+    let loras: Vec<LoraMergeInput> = state
+        .inputs
+        .iter()
+        .filter(|input| !input.path.trim().is_empty())
+        .map(|input| LoraMergeInput::new(input.path.trim(), input.weight))
+        .collect();
+    let name = (!state.name.trim().is_empty()).then(|| state.name.trim().to_owned());
+    let library_dir = standard_lora_dir_for(paths);
+    std::fs::create_dir_all(&library_dir).map_err(|error| {
+        format!(
+            "Could not create LoRA library folder {}: {error}",
+            library_dir.display()
+        )
+    })?;
+    let stem = merged_lora_stem(name.as_deref(), &loras);
+    let output_path = unique_lora_path(&library_dir, &stem);
     Ok(LoraMergeConfig {
-        loras: state
-            .inputs
-            .iter()
-            .filter(|input| !input.path.trim().is_empty())
-            .map(|input| LoraMergeInput::new(input.path.trim(), input.weight))
-            .collect(),
+        loras,
         output_path,
         rank: state.rank,
         alpha,
-        name: (!state.name.trim().is_empty()).then(|| state.name.trim().to_owned()),
+        name,
         content_rating: state.content_rating,
     })
 }
@@ -306,4 +346,75 @@ async fn execute(config: LoraMergeConfig) -> Result<meais_core::worker::WorkerRe
         }
     }
     Err("Merge worker disconnected".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::LoraMergeEntryState;
+    use meais_images::forge::manifest_path_for_lora;
+
+    #[test]
+    fn merge_output_always_uses_library_and_uniquifies_name_ignoring_persisted_path() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = MeaisPaths::from_home(temp.path().join("home"));
+        let first = temp.path().join("alpha.safetensors");
+        let second = temp.path().join("beta.safetensors");
+        std::fs::write(&first, b"a").expect("input a");
+        std::fs::write(&second, b"b").expect("input b");
+
+        let stale_custom = temp
+            .path()
+            .join("stale-custom")
+            .join("merged.safetensors")
+            .to_string_lossy()
+            .into_owned();
+        let state = LoraMergeState {
+            inputs: vec![
+                LoraMergeEntryState {
+                    path: first.to_string_lossy().into_owned(),
+                    weight: 1.0,
+                },
+                LoraMergeEntryState {
+                    path: second.to_string_lossy().into_owned(),
+                    weight: 0.5,
+                },
+            ],
+            output_path: stale_custom.clone(),
+            name: "Studio Mix".into(),
+            ..Default::default()
+        };
+
+        let resolved = config(&state, &paths).expect("merge config");
+        resolved.validate().expect("valid merge config");
+        let library = standard_lora_dir_for(&paths);
+        assert_eq!(resolved.output_path.parent(), Some(library.as_path()));
+        assert_eq!(
+            resolved.output_path.file_name().unwrap().to_string_lossy(),
+            "studio-mix.safetensors"
+        );
+
+        std::fs::write(&resolved.output_path, b"other lora").expect("occupy name");
+        let next = config(&state, &paths).expect("next config");
+        assert_eq!(
+            next.output_path.file_name().unwrap().to_string_lossy(),
+            "studio-mix-2.safetensors"
+        );
+        assert_ne!(next.output_path, PathBuf::from(&stale_custom));
+
+        let fallback = LoraMergeState {
+            name: String::new(),
+            ..state.clone()
+        };
+        let derived = config(&fallback, &paths).expect("derived config");
+        assert_eq!(
+            derived.output_path.file_name().unwrap().to_string_lossy(),
+            "alpha.safetensors"
+        );
+        assert!(manifest_path_for_lora(&next.output_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".lora-manifest.json"));
+    }
 }
