@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -143,33 +144,40 @@ impl GpuLock {
         metadata.heartbeat_at = metadata.acquired_at;
         let started = tokio::time::Instant::now();
         loop {
-            if let Some(parent) = self.path.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    MeaisError::io(format!("creating {}", parent.display()), error)
-                })?;
-            }
-            let lock_file = GpuLockFile {
-                schema: GPU_LOCK_SCHEMA.into(),
-                metadata: metadata.clone(),
-                waiting: Vec::new(),
-            };
-            let bytes = serde_json::to_vec_pretty(&lock_file)?;
-            match write_new_file_atomically(&self.path, &bytes) {
-                Ok(()) => {
-                    return Ok(GpuLockGuard {
-                        path: self.path.clone(),
-                        metadata,
-                        released: false,
-                    });
+            {
+                let _fs_guard = lock_filesystem();
+                if let Some(parent) = self.path.parent() {
+                    fs::create_dir_all(parent).map_err(|error| {
+                        MeaisError::io(format!("creating {}", parent.display()), error)
+                    })?;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    self.recover_stale()?;
-                }
-                Err(error) => {
-                    return Err(MeaisError::io(
-                        format!("opening {}", self.path.display()),
-                        error,
-                    ))
+                let lock_file = GpuLockFile {
+                    schema: GPU_LOCK_SCHEMA.into(),
+                    metadata: metadata.clone(),
+                    waiting: Vec::new(),
+                };
+                let bytes = serde_json::to_vec_pretty(&lock_file)?;
+                match write_new_file_atomically(&self.path, &bytes) {
+                    Ok(()) => {
+                        return Ok(GpuLockGuard {
+                            path: self.path.clone(),
+                            metadata,
+                            released: false,
+                        });
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists
+                            || (cfg!(windows)
+                                && error.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    {
+                        self.recover_stale()?;
+                    }
+                    Err(error) => {
+                        return Err(MeaisError::io(
+                            format!("opening {}", self.path.display()),
+                            error,
+                        ))
+                    }
                 }
             }
             if started.elapsed() >= timeout {
@@ -230,7 +238,7 @@ impl GpuLock {
 
     fn remove_if_unchanged(&self, expected: &[u8]) -> Result<()> {
         let quarantine = sidecar_temp_path(&self.path, "removing");
-        match fs::rename(&self.path, &quarantine) {
+        match retry_transient_fs(|| fs::rename(&self.path, &quarantine)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
@@ -244,16 +252,13 @@ impl GpuLock {
             .map(|current| current == expected)
             .unwrap_or(false);
         if unchanged {
-            let removed = fs::remove_file(&quarantine).map_err(|error| {
+            return retry_transient_fs(|| fs::remove_file(&quarantine)).map_err(|error| {
                 MeaisError::io(format!("removing {}", quarantine.display()), error)
             });
-            if let Err(error) = removed {
-                let _ = fs::hard_link(&quarantine, &self.path);
-                return Err(error);
-            }
-            return Ok(());
         }
-        if let Err(error) = fs::hard_link(&quarantine, &self.path) {
+        let restored = retry_transient_fs(|| fs::hard_link(&quarantine, &self.path));
+        let _ = retry_transient_fs(|| fs::remove_file(&quarantine));
+        if let Err(error) = restored {
             if error.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(MeaisError::io(
                     format!("restoring {}", self.path.display()),
@@ -261,7 +266,6 @@ impl GpuLock {
                 ));
             }
         }
-        let _ = fs::remove_file(&quarantine);
         Ok(())
     }
 }
@@ -290,6 +294,7 @@ impl GpuLockGuard {
         if self.released {
             return Ok(());
         }
+        let _fs_guard = lock_filesystem();
         self.metadata.heartbeat_at = Utc::now();
         let current = fs::read(&self.path)
             .map_err(|error| MeaisError::io(format!("reading {}", self.path.display()), error))?;
@@ -312,6 +317,15 @@ impl GpuLockGuard {
         if self.released {
             return Ok(());
         }
+        {
+            let _fs_guard = lock_filesystem();
+            self.release_locked()?;
+        }
+        self.released = true;
+        Ok(())
+    }
+
+    fn release_locked(&mut self) -> Result<()> {
         match fs::read(&self.path) {
             Ok(bytes) => {
                 if let Ok(lock_file) = serde_json::from_slice::<GpuLockFile>(&bytes) {
@@ -328,7 +342,6 @@ impl GpuLockGuard {
                 ))
             }
         }
-        self.released = true;
         Ok(())
     }
 }
@@ -346,7 +359,7 @@ fn same_holder(left: &GpuLockMetadata, right: &GpuLockMetadata) -> bool {
 fn write_new_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = sidecar_temp_path(path, "lock");
     let result = write_temp_and_link(&temp, path, bytes);
-    let _ = fs::remove_file(&temp);
+    let _ = retry_transient_fs(|| fs::remove_file(&temp));
     result
 }
 
@@ -355,7 +368,7 @@ fn write_temp_and_link(temp: &Path, target: &Path, bytes: &[u8]) -> std::io::Res
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::hard_link(temp, target)
+    retry_transient_fs(|| fs::hard_link(temp, target))
 }
 
 fn write_file_atomically_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -368,12 +381,48 @@ fn write_file_atomically_replace(path: &Path, bytes: &[u8]) -> std::io::Result<(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        retry_transient_fs(|| fs::rename(&temp, path))
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        let _ = retry_transient_fs(|| fs::remove_file(&temp));
     }
     result
+}
+
+fn lock_filesystem() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(windows)]
+fn retry_transient_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut result = op();
+    for _ in 0..10 {
+        if !result.as_ref().is_err_and(is_transient_windows_fs_error) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        result = op();
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn retry_transient_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    op()
+}
+
+#[cfg(windows)]
+fn is_transient_windows_fs_error(error: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_DELETE_PENDING: i32 = 303;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DELETE_PENDING)
+    )
 }
 
 fn sidecar_temp_path(path: &Path, kind: &str) -> PathBuf {

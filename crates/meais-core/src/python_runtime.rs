@@ -194,6 +194,11 @@ fn worker_cache() -> &'static Mutex<HashMap<String, ResolvedPython>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn worker_resolution_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 pub fn clear_python_cache() {
     if let Ok(mut cache) = worker_cache().lock() {
         cache.clear();
@@ -211,12 +216,20 @@ pub fn resolve_python_worker() -> Result<ResolvedPython, String> {
 
 pub fn resolve_python_for_worker(worker: &str) -> Result<ResolvedPython, String> {
     let key = normalize_python_worker_name(worker);
-    if let Some(cached) = worker_cache()
+    let cached = || {
+        worker_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+    };
+    if let Some(resolved) = cached() {
+        return Ok(resolved);
+    }
+    let _resolution_guard = worker_resolution_lock()
         .lock()
-        .ok()
-        .and_then(|cache| cache.get(&key).cloned())
-    {
-        return Ok(cached);
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(resolved) = cached() {
+        return Ok(resolved);
     }
     let resolved = resolve_python_for_worker_uncached(&key)?;
     if let Ok(mut cache) = worker_cache().lock() {
@@ -239,7 +252,7 @@ fn resolve_python_for_worker_uncached(worker: &str) -> Result<ResolvedPython, St
     let path = std::env::var_os("PATH");
     let tools = MeaisPaths::resolve().ok().map(|paths| paths.tools());
     let extensions = executable_extensions();
-    let candidates = worker_python_candidates_with(
+    let mut candidates = worker_python_candidates_with(
         worker,
         home.as_deref(),
         |name| std::env::var_os(name),
@@ -251,6 +264,8 @@ fn resolve_python_for_worker_uncached(worker: &str) -> Result<ResolvedPython, St
         },
         &extensions,
     );
+    candidates
+        .sort_by_key(|candidate| is_windows_store_stub_path(&candidate.program.to_string_lossy()));
     let probe = probe_candidates_with(candidates, probe_candidate_version);
     probe.interpreter.clone().ok_or_else(|| {
         worker_resolution_error(
